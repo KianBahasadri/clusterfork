@@ -604,10 +604,11 @@ class Symphony:
             description = with_plan(issue["description"], plan)
             if proposed_plan(description) != plan:
                 raise ValueError("Use level-three headings within the Proposed Plan.")
-            await self.linear.update(issue["id"], description=description)
+            updated = await self.linear.update(issue["id"], description=description)
             self.request_issue_refresh()
             title = issue.get("title") or ""
-            plan_hash = hashlib.sha256(plan.encode()).hexdigest()
+            saved_plan = proposed_plan((updated or {}).get("description") or "") or plan
+            plan_hash = hashlib.sha256(saved_plan.encode()).hexdigest()
             label = f": {title}" if title else ""
             self.runner.chat(
                 "system",

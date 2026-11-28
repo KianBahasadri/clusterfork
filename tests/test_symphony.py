@@ -1767,17 +1767,23 @@ else:
             "state": {"name": "Backlog", "type": "backlog"},
             "project": {"id": "project"}, "description": "Original body",
         }
+        plan = "### Steps\n\n- Ship it.\n- Verify it."
+        saved_plan = "### Steps\n\n* Ship it.\n* Verify it."
 
         async def fake_update(_id, *, description):
-            live_issue["description"] = description
+            normalized = description.replace("\n- ", "\n* ")
+            live_issue["description"] = normalized
+            return {**live_issue, "description": normalized}
 
         app.repos[REPO] = [{"id": "project", "name": "Fixture"}]
         with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos), \
              patch.object(app.linear, "issue", new_callable=AsyncMock, return_value=live_issue), \
              patch.object(app.linear, "update", side_effect=fake_update):
-            await app.tool("set_plan", {"issue_id": ISSUE, "plan": "### Steps\n\n1. Ship it."})
+            await app.tool("set_plan", {"issue_id": ISSUE, "plan": plan})
 
-        expected_hash = hashlib.sha256(b"### Steps\n\n1. Ship it.").hexdigest()
+        expected_hash = hashlib.sha256(saved_plan.encode()).hexdigest()
+        self.assertNotEqual(expected_hash, hashlib.sha256(plan.encode()).hexdigest())
+        self.assertEqual(proposed_plan(live_issue["description"]), saved_plan)
         msgs = (await app.state(0, project="project"))["messages"]
         self.assertEqual(msgs[-1]["meta"], {
             "kind": "plan_proposal", "issue": ISSUE, "title": "Proposal card", "planHash": expected_hash,
