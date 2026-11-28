@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from email.message import Message
 import hashlib
@@ -1965,7 +1966,8 @@ else:
             with self.subTest(trigger=expected_trigger):
                 task_id = f"ADHOC-{index}"
                 self.runner.enqueue_adhoc(REPO, f"Task {index}")
-                timeout_patch = patch("symphony.runner.FLASH_TIMEOUT_SECONDS", 0.25 if expected_trigger == "timeout" else 900)
+                timeout_patch = (patch("symphony.runner.FLASH_TIMEOUT_SECONDS", 0.25)
+                                 if expected_trigger == "timeout" else nullcontext())
                 with timeout_patch, \
                      patch.dict(os.environ, env_patch), \
                      patch("symphony.runner.ci_runs", AsyncMock(return_value=[

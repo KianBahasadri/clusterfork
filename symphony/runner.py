@@ -20,7 +20,7 @@ from .services import (
 
 
 WORKER_LIMIT = 3
-FLASH_TIMEOUT_SECONDS = 900
+FLASH_TIMEOUT_SECONDS = 30 * 60
 ESCALATION_TIMEOUT_SECONDS = 1200
 NOTES_LINES = 120
 NOTES_BYTES = 24000
@@ -1235,7 +1235,7 @@ class Runner:
             await self.park(issue, str(error))
             return
 
-        # --- Tier 1: DeepSeek-V4.1-Flash (OpenCode Go, 15m cap) ---
+        # --- Tier 1: DeepSeek-V4.1-Flash (OpenCode Go) ---
         env = self.opencode_auth_env()
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(WORKER_CONFIG)
         flash_model = os.environ.get("SYMPHONY_WORKER_MODEL", WORKER_MODEL)

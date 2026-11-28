@@ -205,7 +205,7 @@ or oversized shared file prevents startup or appears as a viewer error.
 
 1. **Tier 1 (Flash):** Every queued Linear `Todo` or `ADHOC-N` task starts on
    OpenCode Go (`opencode-go/deepseek-v4.1-flash#max`) in a fresh Git worktree
-   reset to `origin/main` with a 15-minute safety timeout. Workers receive
+   reset to `origin/main` with a 30-minute safety timeout. Workers receive
    Context7 (`https://mcp.context7.com/mcp`) and Exa (`https://mcp.exa.ai/mcp`)
    remote MCP servers via `OPENCODE_CONFIG_CONTENT`, while built-in `websearch`,
    `git push`, `gh pr create`, and subagents are denied. Worker environments
