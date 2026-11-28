@@ -244,6 +244,7 @@ with (fixture_root / "agy-calls.jsonl").open("a") as stream:
         "linear": "LINEAR_API_KEY" in os.environ,
         "internal": "SYMPHONY_INTERNAL_TOKEN" in os.environ,
         "pythonpath": os.environ.get("PYTHONPATH", ""),
+        "account": json.loads(token_path.read_text()).get("email") if token_path.exists() else "",
     }) + "\n")
 
 if not token_path.exists():
@@ -260,7 +261,7 @@ if not token_path.exists():
     token_path.parent.mkdir(parents=True, exist_ok=True)
     token_path.write_text(json.dumps({
         "token": {"access_token": "fixture-access-token", "refresh_token": "fixture-refresh-token"},
-        "email": "kian@example.test",
+        "email": code.removeprefix("email:") if code.startswith("email:") else "kian@example.test",
     }))
     os.chmod(token_path, 0o600)
     print(json.dumps({"conversation_id": "conv-login", "status": "SUCCESS", "response": "ok\n"}))
@@ -268,6 +269,13 @@ if not token_path.exists():
 
 prompt = sys.argv[sys.argv.index("--print") + 1] if "--print" in sys.argv else ""
 conv = sys.argv[sys.argv.index("--conversation") + 1] if "--conversation" in sys.argv else "conv-1"
+
+email = json.loads(token_path.read_text()).get("email", "")
+if os.environ.get("FIXTURE_AGY_QUOTA_ACCOUNT") in {email, "*"}:
+    print(json.dumps({"event": "result", "result": {
+        "conversation_id": "conv-quota", "status": "ERROR", "error": "RESOURCE_EXHAUSTED: quota exceeded",
+    }}), flush=True)
+    sys.exit(1)
 
 if os.environ.get("FIXTURE_AGY_SLEEP"):
     print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Working..."}}), flush=True)
@@ -388,12 +396,12 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
     def git(cwd, *args):
         return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE, text=True).strip()
 
-    def seed_agy_token(self, home=None):
+    def seed_agy_token(self, home=None, *, email="kian@example.test"):
         target = (home or self.home) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps({
             "token": {"access_token": "fixture-access", "refresh_token": "fixture-refresh"},
-            "email": "kian@example.test",
+            "email": email,
         }))
         target.chmod(0o600)
         return target
@@ -825,6 +833,276 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             result = await turn_task
         self.assertEqual(result, "interrupted")
         self.assertFalse((await app.state(0, project="project"))["canInterrupt"])
+
+    async def add_agy_account(self, agy, email):
+        await agy.login()
+        await agy.complete_login("email:" + email)
+        return agy.active_account
+
+    async def test_antigravity_saved_accounts_survive_login_failures_refresh_restart_and_removal(self):
+        self.seed_agy_token()
+        app = self.app()
+        agy = app.coordinator
+        await agy.connect()
+        first = agy.active_account
+        second = await self.add_agy_account(agy, "second@example.test")
+        self.assertEqual(len(agy.accounts), 2)
+        self.assertNotEqual(first, second)
+        self.assertEqual(agy.accounts_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(agy.token_path.stat().st_mode & 0o777, 0o600)
+        cfg = await app.config_state()
+        self.assertEqual(len(cfg["antigravity"]["accounts"]), 2)
+        self.assertNotIn("access_token", json.dumps(cfg))
+        self.assertNotIn("refresh_token", json.dumps(cfg))
+
+        # Adding an account leaves the previous login available, including on failure/cancel.
+        pending = await app.update_config({"action": "antigravity_login"})
+        self.assertIsNotNone(pending["antigravity"]["login"])
+        with self.assertRaisesRegex(RuntimeError, "did not complete"):
+            await app.update_config({"action": "antigravity_complete_login", "code": "bad-code"})
+        self.assertEqual(agy._read_token_data()["email"], "second@example.test")
+        await agy.login()
+        await agy.cancel_login()
+        self.assertEqual(agy._read_token_data()["email"], "second@example.test")
+
+        # agy refreshes its own native token; switching must snapshot the latest value.
+        data = agy._read_token_data()
+        data["token"]["access_token"] = "refreshed-canary"
+        agy.token_path.write_text(json.dumps(data))
+        await app.update_config({"action": "antigravity_select_account", "accountId": first})
+        await app.update_config({"action": "antigravity_select_account", "accountId": second})
+        self.assertEqual(agy._read_token_data()["token"]["access_token"], "refreshed-canary")
+        agy.token_path.unlink()  # Simulate restart during an unfinished add-account flow.
+        restarted = Antigravity(self.runner, None, home_dir=self.home)
+        await restarted.connect()
+        self.assertEqual(restarted.active_account, second)
+        self.assertEqual(restarted._read_token_data()["token"]["access_token"], "refreshed-canary")
+        await restarted.logout()
+        self.assertEqual(restarted.active_account, first)
+        self.assertEqual(restarted._read_token_data()["email"], "kian@example.test")
+        self.assertNotIn(second, restarted.accounts)
+
+    async def test_antigravity_rotates_by_model_quota_and_waits_for_active_jobs(self):
+        self.seed_agy_token()
+        app = self.app()
+        agy = app.coordinator
+        await agy.connect()
+        first = agy.active_account
+        second = await self.add_agy_account(agy, "second@example.test")
+        third = await self.add_agy_account(agy, "third@example.test")
+        future = int(time.time()) + 3600
+        agy.accounts[second]["limits"] = {"weekly": {"left": 0, "resetsAt": future}}
+        agy.select_account(first)
+        agy.rate_limits = {"5h": {"left": 0, "resetsAt": future},
+                           "other5h": {"left": 80, "resetsAt": future}}
+        self.assertFalse(agy.rotate_account("claude-sonnet-5-5-high"))
+        agy.account_users = 1
+        self.assertFalse(agy.rotate_account())
+        with self.assertRaises(BusyError):
+            await app.update_config({"action": "antigravity_select_account", "accountId": third})
+        with self.assertRaises(BusyError):
+            await agy.login()
+        with self.assertRaises(BusyError):
+            await agy.logout()
+        agy.account_users = 0
+        self.assertTrue(agy.rotate_account())
+        self.assertEqual(agy.active_account, third)
+
+        # Quota errors without reset metadata have a bounded cooldown that survives restart.
+        agy.record_usage_error("quota exceeded")
+        agy._save_accounts()
+        restarted = Antigravity(self.runner, None, home_dir=self.home)
+        await restarted.connect()
+        self.assertFalse(restarted.rotate_account())  # All three accounts unavailable.
+        with self.assertRaisesRegex(RuntimeError, "saved accounts"):
+            restarted.prepare_account(restarted.current_model())
+        restarted.accounts[first]["limits"]["5h"]["resetsAt"] = time.time() - 1
+        self.assertTrue(restarted.rotate_account())
+        self.assertEqual(restarted.active_account, first)
+
+    async def test_antigravity_quota_response_cannot_cross_account_switches(self):
+        self.seed_agy_token()
+        agy = self.app().coordinator
+        await agy.connect()
+        first = agy.active_account
+        second = await self.add_agy_account(agy, "second@example.test")
+        started = threading.Event()
+        release = threading.Event()
+
+        def fetch(_):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("Fixture quota fetch stalled.")
+            return {"5h": {"left": 0, "resetsAt": time.time() + 3600}}, "Wrong plan"
+
+        with patch("symphony.antigravity.fetch_code_assist_quota", side_effect=fetch):
+            pending = asyncio.create_task(agy.refresh_quota())
+            try:
+                async with asyncio.timeout(3):
+                    while not started.is_set():
+                        await asyncio.sleep(0.01)
+                agy.select_account(first)
+                agy.select_account(second)  # Even switching away and back invalidates the response.
+            finally:
+                release.set()
+                await asyncio.wait_for(pending, 5)
+        self.assertEqual(agy.rate_limits, {})
+        self.assertNotEqual(agy.account_info.get("plan"), "Wrong plan")
+        started.clear()
+        release.clear()
+        with patch("symphony.antigravity.fetch_code_assist_quota", side_effect=fetch):
+            pending = asyncio.create_task(agy.refresh_quota())
+            try:
+                async with asyncio.timeout(3):
+                    while not started.is_set():
+                        await asyncio.sleep(0.01)
+                await agy.logout()
+                await agy.logout()
+            finally:
+                release.set()
+                await asyncio.wait_for(pending, 5)
+        self.assertEqual(agy.accounts, {})
+        self.assertEqual(agy.rate_limits, {})
+
+    async def test_antigravity_quota_failure_resumes_once_per_account_without_replaying_request(self):
+        self.seed_agy_token()
+        agy = self.app().coordinator
+        await agy.connect()
+        first = agy.active_account
+        second = await self.add_agy_account(agy, "second@example.test")
+        agy.select_account(first)
+        (self.root / "agy-calls.jsonl").unlink(missing_ok=True)
+        with patch.dict(os.environ, {"FIXTURE_AGY_QUOTA_ACCOUNT": "kian@example.test"}):
+            self.assertEqual(await agy.respond(REPO, "Perform this action exactly once", self.repo), "completed")
+        calls = [json.loads(line) for line in (self.root / "agy-calls.jsonl").read_text().splitlines()]
+        self.assertEqual([c["account"] for c in calls], ["kian@example.test", "second@example.test"])
+        self.assertEqual(calls[1]["args"][-2:], ["--conversation", "conv-quota"])
+        retry_prompt = calls[1]["args"][calls[1]["args"].index("--print") + 1]
+        self.assertIn("Continue the previous request", retry_prompt)
+        self.assertNotIn("Perform this action exactly once", retry_prompt)
+        self.assertEqual(agy.active_account, second)
+        self.assertEqual(agy.account_users, 0)
+
+        # Both accounts now reject requests: bounded attempts, no rotation loop.
+        agy.accounts[first]["blocked"] = {}
+        (self.root / "agy-calls.jsonl").unlink()
+        with patch.dict(os.environ, {"FIXTURE_AGY_QUOTA_ACCOUNT": "*"}):
+            with self.assertRaisesRegex(RuntimeError, "RESOURCE_EXHAUSTED"):
+                await asyncio.wait_for(agy.respond(REPO, "More work", self.repo), 5)
+        self.assertEqual(len((self.root / "agy-calls.jsonl").read_text().splitlines()), 2)
+        self.assertEqual(agy.account_users, 0)
+
+    async def test_antigravity_escalation_resumes_on_next_account_and_releases_pin(self):
+        self.seed_agy_token()
+        agy = self.app().coordinator
+        await agy.connect()
+        first = agy.active_account
+        second = await self.add_agy_account(agy, "second@example.test")
+        agy.select_account(first)
+        issue = self.runner.enqueue_adhoc(REPO, "Test worker")["issue"]
+        with patch.dict(os.environ, {"FIXTURE_AGY_QUOTA_ACCOUNT": "kian@example.test"}):
+            with BytesIO() as log:
+                result = await agy.run_escalation_worker(issue, REPO, "Worker task", self.repo, log, timeout=5)
+        self.assertEqual(result, ESCALATION_MODEL)
+        self.assertEqual(agy.active_account, second)
+        self.assertEqual(agy.account_users, 0)
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def running(*args, **kwargs):
+            entered.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return ESCALATION_MODEL
+
+        with patch.object(agy, "_run_escalation_worker", side_effect=running):
+            task = asyncio.create_task(agy.run_escalation_worker(issue, REPO, "Worker task", self.repo, BytesIO(), timeout=5))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                with self.assertRaises(BusyError):
+                    agy.select_account(first)
+                self.assertTrue(agy.accounts_busy())
+            finally:
+                release.set()
+                await asyncio.wait_for(task, 5)
+        self.assertFalse(agy.accounts_busy())
+
+    async def test_antigravity_login_expiry_restores_account_and_spawn_failure_releases_pin(self):
+        self.seed_agy_token()
+        agy = self.app().coordinator
+        await agy.connect()
+        await agy.login()
+        process = agy.login_process
+        agy.login_expires = time.monotonic() - 1
+        with patch.object(agy, "refresh_models", new_callable=AsyncMock), \
+             patch.object(agy, "refresh_quota", new_callable=AsyncMock):
+            poll = asyncio.create_task(agy.poll_status())
+            try:
+                async with asyncio.timeout(3):
+                    while agy.login_pending or agy.login_process is not None:
+                        await asyncio.sleep(0.01)
+            finally:
+                poll.cancel()
+                await asyncio.gather(poll, return_exceptions=True)
+        self.assertIsNotNone(process.returncode)
+        self.assertEqual(agy._read_token_data()["email"], "kian@example.test")
+        with patch("symphony.antigravity.asyncio.create_subprocess_exec", side_effect=OSError("spawn failed")):
+            with self.assertRaisesRegex(OSError, "spawn failed"):
+                await agy.respond(REPO, "Test", self.repo)
+        self.assertFalse(agy.accounts_busy())
+
+    async def test_antigravity_missing_conversation_never_replays_a_failed_action(self):
+        self.seed_agy_token()
+        agy = self.app().coordinator
+        await agy.connect()
+        first = agy.active_account
+        await self.add_agy_account(agy, "second@example.test")
+        agy.select_account(first)
+        with patch.dict(os.environ, {"FIXTURE_AGY_ERROR": "quota exceeded"}):
+            with self.assertRaisesRegex(RuntimeError, "quota exceeded"):
+                await agy.respond(REPO, "Perform an action", self.repo)
+        self.assertIsNone(self.runner.thread(REPO))
+        self.assertEqual(agy.active_account, first)
+        self.assertTrue(agy.rotate_account())
+
+    async def test_antigravity_poll_does_not_restore_old_token_while_login_finishes(self):
+        self.seed_agy_token()
+        agy = self.app().coordinator
+        await agy.connect()
+        await agy.login()
+        process = agy.login_process
+        at_eof = asyncio.Event()
+        release = asyncio.Event()
+        polled = asyncio.Event()
+        read_chunk = agy._read_pty_chunk
+
+        async def hold_eof(fd):
+            chunk = await read_chunk(fd)
+            if chunk is None:
+                await asyncio.wait_for(process.wait(), 3)
+                at_eof.set()
+                await asyncio.wait_for(release.wait(), 3)
+            return chunk
+
+        with patch.object(agy, "_read_pty_chunk", side_effect=hold_eof), \
+             patch.object(agy, "refresh_models", new_callable=AsyncMock), \
+             patch.object(agy, "refresh_quota", side_effect=lambda: polled.set()):
+            completing = asyncio.create_task(agy.complete_login("email:second@example.test"))
+            poll = None
+            try:
+                await asyncio.wait_for(at_eof.wait(), 3)
+                poll = asyncio.create_task(agy.poll_status())
+                await asyncio.wait_for(polled.wait(), 3)
+                self.assertTrue(agy.login_pending)
+                self.assertEqual(agy._read_token_data()["email"], "second@example.test")
+            finally:
+                release.set()
+                await asyncio.wait_for(completing, 5)
+                if poll:
+                    poll.cancel()
+                    await asyncio.gather(poll, return_exceptions=True)
+        self.assertEqual(agy.account_info["email"], "second@example.test")
+        self.assertEqual(len(agy.accounts), 2)
 
     async def test_antigravity_quota_parsing_and_80_percent_escalation_guard(self):
         future_short = "2099-01-01T00:00:00Z"

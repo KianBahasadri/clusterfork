@@ -35,6 +35,8 @@ const configAntigravitySubmit = byId("config-antigravity-submit");
 const configAntigravitySignin = byId("config-antigravity-signin");
 const configAntigravityCancel = byId("config-antigravity-cancel");
 const configAntigravitySignout = byId("config-antigravity-signout");
+const configAntigravityAccounts = byId("config-antigravity-accounts");
+const configAntigravityAccountsRow = byId("config-antigravity-accounts-row");
 const configAntigravityFeedback = byId("config-antigravity-feedback");
 const configContent = byId("config-agents-content");
 const configStatus = byId("config-agents-status");
@@ -221,12 +223,13 @@ function renderConfigProviders() {
     configAntigravityCancel.hidden = true;
     configAntigravitySignout.hidden = true;
     configAntigravitySignin.disabled = true;
+    configAntigravityAccountsRow.hidden = true;
     return;
   }
   const account = agyCfg.account || {};
   const busy = Boolean(agyCfg.busy);
   configAntigravityStatus.textContent = (agyCfg.signedIn ? "Signed in." : "Signed out.")
-    + (busy ? " Coordinator turn active; account changes wait until idle." : "");
+    + (busy ? " Antigravity job active; account changes wait until idle." : "");
   const parts = [account.email, account.plan].filter(Boolean);
   configAntigravityDetails.textContent = parts.join(" · ");
   configAntigravityDetails.hidden = !parts.length;
@@ -247,12 +250,25 @@ function renderConfigProviders() {
     configAntigravityCodeForm.hidden = true;
   }
   const agyDisabled = configPending || busy;
-  configAntigravitySignin.hidden = Boolean(agyCfg.signedIn || agyCfg.login);
+  const accounts = agyCfg.accounts || [];
+  configAntigravityAccountsRow.hidden = !accounts.length;
+  const accountOptions = accounts.map((saved) => {
+    const limits = saved.rateLimits || {};
+    const quota = ["5h", "weekly"].filter((key) => limits[key])
+      .map((key) => key + " " + limits[key].left + "%");
+    const option = element("option", [saved.email || saved.id, saved.plan, ...quota].filter(Boolean).join(" · "));
+    option.value = saved.id;
+    option.selected = saved.active;
+    return option;
+  });
+  configAntigravityAccounts.replaceChildren(...accountOptions);
+  configAntigravityAccounts.disabled = agyDisabled || Boolean(agyCfg.login);
+  configAntigravitySignin.hidden = Boolean(agyCfg.login);
   configAntigravityCancel.hidden = !agyCfg.login;
   configAntigravitySignout.hidden = !agyCfg.signedIn;
   configAntigravitySignin.disabled = agyDisabled;
   configAntigravityCancel.disabled = agyDisabled;
-  configAntigravitySignout.disabled = agyDisabled;
+  configAntigravitySignout.disabled = agyDisabled || Boolean(agyCfg.login);
   configAntigravityCode.disabled = agyDisabled;
   configAntigravitySubmit.disabled = agyDisabled;
 }
@@ -1592,6 +1608,9 @@ function formatTurnDuration(seconds) {
 
 function showCoordinatorStatus() {
   byId("status-model").textContent = [coordinator.model || "No model selected", coordinator.effort].filter(Boolean).join(" ");
+  byId("status-model").title = coordinator.account || "";
+  byId("status-account").textContent = coordinator.account || "";
+  byId("status-account").hidden = !coordinator.account;
   const context = byId("status-context");
   context.hidden = coordinator.contextUsed == null;
   if (!context.hidden) context.textContent = "Context " + coordinator.contextUsed + "% used";
@@ -1835,7 +1854,7 @@ async function poll() {
     byId("paused").hidden = !state.paused;
     byId("paused").textContent = state.paused ? "Dispatch paused. " + state.paused : "";
     showLogin(state);
-    const nextAuthKey = JSON.stringify([Boolean(state.signedIn), state.login?.url || ""]);
+    const nextAuthKey = JSON.stringify([Boolean(state.signedIn), state.login?.url || "", state.coordinator?.account || ""]);
     if (nextAuthKey !== configAuthKey) {
       configAuthKey = nextAuthKey;
       if (configDialog.open) loadConfigState();
@@ -2182,12 +2201,19 @@ configAntigravityCancel.addEventListener("click", () => {
   mutateConfig({action: "antigravity_cancel_login"}, configAntigravityFeedback, "Antigravity sign-in canceled.", true);
 });
 configAntigravitySignout.addEventListener("click", () => {
-  mutateConfig({action: "antigravity_logout"}, configAntigravityFeedback, "Signed out of Antigravity.", true);
+  mutateConfig({action: "antigravity_logout"}, configAntigravityFeedback, "Account removed.", true);
+});
+configAntigravityAccounts.addEventListener("change", () => {
+  mutateConfig(
+    {action: "antigravity_select_account", accountId: configAntigravityAccounts.value},
+    configAntigravityFeedback,
+    "Active account changed.",
+  );
 });
 configDialog.addEventListener("keydown", (event) => {
   if (event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
   const controls = [...configDialog.querySelectorAll(
-    "button:not([disabled]), input:not([disabled]), a[href], [tabindex='0']"
+    "button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex='0']"
   )].filter((control) => control.checkVisibility());
   const first = controls[0];
   const last = controls.at(-1);

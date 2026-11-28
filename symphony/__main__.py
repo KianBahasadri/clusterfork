@@ -701,7 +701,7 @@ class Symphony:
         return ""
 
     def active_login(self):
-        if (not self.login or self.coordinator.account
+        if (not self.login
                 or not self.coordinator.login_pending
                 or (self.coordinator.login_process and self.coordinator.login_process.returncode is not None)
                 or time.monotonic() >= self.login["expires"]):
@@ -710,7 +710,7 @@ class Symphony:
         return self.login
 
     def coordinator_busy(self):
-        return bool(self.busy or self.coordinator.any_turn() or self.messages)
+        return bool(self.busy or self.coordinator.accounts_busy() or self.messages)
 
     async def start_antigravity_login(self):
         current = self.active_login()
@@ -730,6 +730,7 @@ class Symphony:
             "antigravity": {
                 "signedIn": bool(self.coordinator.account),
                 "account": dict(self.coordinator.account_info),
+                "accounts": self.coordinator.saved_accounts(),
                 "login": {"url": login["url"]} if login else None,
                 "busy": self.coordinator_busy(),
             },
@@ -751,14 +752,14 @@ class Symphony:
         elif action == "antigravity_login":
             if set(body) != {"action"}:
                 raise ValueError("Unsupported config fields.")
-            async with self.auth_config_lock:
+            async with asyncio.timeout(50), self.auth_config_lock:
                 if self.coordinator_busy():
-                    raise BusyError("Cannot start Antigravity sign-in while a coordinator turn is active.")
+                    raise BusyError("Cannot start Antigravity sign-in while an Antigravity job is active.")
                 await self.start_antigravity_login()
         elif action == "antigravity_complete_login":
             if set(body) != {"action", "code"}:
                 raise ValueError("Unsupported config fields.")
-            async with self.auth_config_lock:
+            async with asyncio.timeout(50), self.auth_config_lock:
                 if self.coordinator_busy():
                     raise BusyError("Cannot complete Antigravity sign-in while a coordinator turn is active.")
                 await self.coordinator.complete_login(body["code"])
@@ -766,7 +767,7 @@ class Symphony:
         elif action == "antigravity_cancel_login":
             if set(body) != {"action"}:
                 raise ValueError("Unsupported config fields.")
-            async with self.auth_config_lock:
+            async with asyncio.timeout(50), self.auth_config_lock:
                 if self.coordinator_busy():
                     raise BusyError("Cannot cancel Antigravity sign-in while a coordinator turn is active.")
                 await self.coordinator.cancel_login()
@@ -774,11 +775,18 @@ class Symphony:
         elif action == "antigravity_logout":
             if set(body) != {"action"}:
                 raise ValueError("Unsupported config fields.")
-            async with self.auth_config_lock:
+            async with asyncio.timeout(50), self.auth_config_lock:
                 if self.coordinator_busy():
                     raise BusyError("Cannot sign out of Antigravity while a coordinator turn is active.")
                 await self.coordinator.logout()
                 self.login = None
+        elif action == "antigravity_select_account":
+            if set(body) != {"action", "accountId"}:
+                raise ValueError("Unsupported config fields.")
+            async with asyncio.timeout(5), self.auth_config_lock:
+                if self.coordinator_busy():
+                    raise BusyError("Account changes wait until Antigravity jobs finish.")
+                self.coordinator.select_account(body["accountId"])
         else:
             raise ValueError("Unsupported config action.")
         return await self.config_state()

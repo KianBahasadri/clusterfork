@@ -146,6 +146,19 @@ a quota/rate-limit error, Symphony displays an alert banner with the reset
 time, posts a one-shot chat notice, highlights `document.title`, optionally
 fires one background browser `Notification`, and clears the alert automatically
 once quota recovers or the account changes.
+The status line also identifies the active account. Symphony keeps one active
+account across repositories and rotates to the next saved account when that
+model group's five-hour or weekly allowance is exhausted. It skips unavailable
+accounts, tracks Gemini and partner-model allowances separately, and switches
+only after all running Antigravity jobs finish. Escalation selection retains the
+20% quota reserve. Each job can try each saved account at most once. A quota
+failure with a saved conversation resumes that conversation on the next account
+without replaying the original request; if no conversation was saved or another
+Antigravity job still pins the account, the failed request is surfaced normally
+and subsequent work can rotate once idle. If every account is exhausted, work
+stops with the existing quota alert. Quota errors without a known reset time
+hold that account's model group for five minutes, unless a fresh quota check
+confirms recovery.
 
 The coordinator can manage per-repository quick prompt buttons above the
 composer (`attach` or `send` mode) and display Mermaid diagrams in a dedicated
@@ -166,15 +179,23 @@ of `agents/AGENTS.md` without starting a coordinator turn:
   `OPENCODE_GO_API_KEY` from the environment. Mutations return `409` while a
   worker is active; when unconfigured, queued work waits without consuming
   attempts.
-- **Antigravity:** Sign-in runs `agy` headless with
+- **Antigravity:** **Add account** runs `agy` headless with
   `DBUS_SESSION_BUS_ADDRESS=unix:path=<home>/.no-dbus` so `agy` writes
   `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` (mode `0600`) on the
-  PVC with no D-Bus or keyring daemon. Clicking **Sign in** surfaces the Google
+  PVC with no D-Bus or keyring daemon. Adding an account surfaces the Google
   OAuth URL and an authorization-code paste form (both in Config and in the
   inline login banner); pasting the code completes sign-in and persists the
-  refresh token across restarts. Sign-out removes the token while preserving
-  saved SQLite conversation IDs. Mutations return `409` while the coordinator is
-  busy.
+  refresh token across restarts. The existing login is saved automatically.
+  Saved credentials, quota snapshots, and the active selection live in private
+  `home/.gemini/antigravity-cli/symphony-accounts.json` (mode `0600`) on the PVC;
+  the CLI's native token is updated only between jobs, preserving tokens that
+  `agy` refreshes. Config lists saved accounts with their last observed Gemini
+  quotas and supports manual selection and **Remove active account** (which
+  selects another saved account when available). Adding, failing, timing out,
+  or canceling a login preserves the other saved accounts. Login sessions expire
+  after 60 seconds. Conversation IDs and chat history survive account changes.
+  Mutations return `409` while a coordinator or escalation job is using the
+  account. Antigravity jobs cannot start during an unfinished sign-in.
 
 Symphony links `agents/AGENTS.md` into `worker-config/opencode/AGENTS.md` so
 OpenCode workers discover the shared defaults natively. A missing, unreadable,

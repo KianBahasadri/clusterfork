@@ -182,6 +182,7 @@
         <div class="composer-meta">
           <div id="coordinator-status" role="group" aria-label="Antigravity status">
             <span id="status-model">No model selected</span>
+            <span id="status-account" hidden></span>
             <span id="status-context" hidden></span>
             <span id="status-5h" hidden></span>
             <span id="status-weekly" hidden></span>
@@ -231,6 +232,11 @@
         <h2 id="config-antigravity-heading">Antigravity</h2>
         <p id="config-antigravity-status" role="status"></p>
         <div id="config-antigravity-details" class="config-details muted" hidden></div>
+        <label class="config-controls" id="config-antigravity-accounts-row" hidden>
+          Saved accounts
+          <select id="config-antigravity-accounts" aria-label="Active Antigravity account"></select>
+        </label>
+        <p class="muted">Automatically switches accounts when the active allowance runs out, after running Antigravity jobs finish.</p>
         <div id="config-antigravity-login" class="config-login" hidden></div>
         <form id="config-antigravity-code-form" class="config-controls" hidden>
           <label class="sr-only" for="config-antigravity-code">Google authorization code</label>
@@ -238,9 +244,9 @@
           <button id="config-antigravity-submit" type="submit">Complete sign-in</button>
         </form>
         <div class="config-controls">
-          <button id="config-antigravity-signin" type="button">Sign in</button>
+          <button id="config-antigravity-signin" type="button">Add account</button>
           <button id="config-antigravity-cancel" type="button" hidden>Cancel sign-in</button>
-          <button id="config-antigravity-signout" type="button" hidden>Sign out</button>
+          <button id="config-antigravity-signout" type="button" hidden>Remove active account</button>
         </div>
         <p id="config-antigravity-feedback" class="config-feedback muted" role="status"></p>
       </section>

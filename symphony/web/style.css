@@ -686,7 +686,7 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 .config-section h2 { margin-bottom: 6px; }
 .config-note { margin-bottom: 8px; }
 .config-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
-.config-controls input {
+.config-controls input, .config-controls select {
   flex: 1 1 220px;
   min-width: 0;
   min-height: 34px;

@@ -1990,7 +1990,7 @@ class ChatBrowserTests(unittest.TestCase):
         self.page.evaluate("""() => {
           window.__cfg = {
             opencodeGo: {configured: false, malformed: false, busy: false},
-            antigravity: {signedIn: false, account: {}, login: null, busy: false},
+            antigravity: {signedIn: false, account: {}, accounts: [], login: null, busy: false},
           };
           window.__cfgPosts = [];
           window.__failNextKey = true;
@@ -2013,12 +2013,26 @@ class ChatBrowserTests(unittest.TestCase):
                 } else if (body.action === "antigravity_complete_login") {
                   window.__cfg.antigravity.login = null;
                   window.__cfg.antigravity.signedIn = true;
-                  window.__cfg.antigravity.account = {type: "antigravity"};
+                  const accounts = window.__cfg.antigravity.accounts;
+                  accounts.forEach((account) => { account.active = false; });
+                  const account = {id: body.code, email: body.code, active: true, rateLimits: {
+                    "5h": {left: 75}, weekly: {left: 90},
+                  }};
+                  accounts.push(account);
+                  window.__cfg.antigravity.account = {type: "antigravity", email: account.email};
                 } else if (body.action === "antigravity_cancel_login") {
                   window.__cfg.antigravity.login = null;
+                } else if (body.action === "antigravity_select_account") {
+                  window.__cfg.antigravity.accounts.forEach((account) => {
+                    account.active = account.id === body.accountId;
+                    if (account.active) window.__cfg.antigravity.account = {email: account.email};
+                  });
                 } else if (body.action === "antigravity_logout") {
-                  window.__cfg.antigravity.signedIn = false;
-                  window.__cfg.antigravity.account = {};
+                  const accounts = window.__cfg.antigravity.accounts.filter((account) => !account.active);
+                  window.__cfg.antigravity.accounts = accounts;
+                  window.__cfg.antigravity.signedIn = accounts.length > 0;
+                  if (accounts.length) accounts[0].active = true;
+                  window.__cfg.antigravity.account = accounts.length ? {email: accounts[0].email} : {};
                 }
                 return {ok: true, json: async () => window.__cfg};
               }
@@ -2050,6 +2064,29 @@ class ChatBrowserTests(unittest.TestCase):
         self.page.locator("#config-antigravity-cancel").click()
         self.page.wait_for_function(
             "document.getElementById('config-antigravity-login').hidden === true")
+        for email in ("one@example.test", "two@example.test"):
+            self.page.locator("#config-antigravity-signin").click(timeout=3000)
+            self.page.fill("#config-antigravity-code", email, timeout=3000)
+            self.page.locator("#config-antigravity-submit").click(timeout=3000)
+            self.page.wait_for_function(
+                "email => document.getElementById('config-antigravity-details').textContent.includes(email)",
+                arg=email, timeout=3000,
+            )
+        self.assertEqual(self.page.locator("#config-antigravity-accounts option").count(), 2)
+        self.assertIn("5h 75%", self.page.locator("#config-antigravity-accounts").text_content())
+        self.page.locator("#config-antigravity-accounts").select_option("one@example.test", timeout=3000)
+        self.page.wait_for_function(
+            "window.__cfg.antigravity.account.email === 'one@example.test'", timeout=3000)
+        self.assertEqual(self.page.evaluate("window.__cfgPosts.at(-1)"), {
+            "action": "antigravity_select_account", "accountId": "one@example.test",
+        })
+        self.page.evaluate("window.__cfg.antigravity.busy = true; configData = window.__cfg; renderConfigProviders();")
+        self.assertTrue(self.page.locator("#config-antigravity-accounts").is_disabled())
+        self.assertTrue(self.page.locator("#config-antigravity-signin").is_disabled())
+        self.page.evaluate("window.__cfg.antigravity.busy = false; renderConfigProviders();")
+        self.page.locator("#config-antigravity-signout").click(timeout=3000)
+        self.page.wait_for_function("window.__cfg.antigravity.accounts.length === 1", timeout=3000)
+        self.assertEqual(self.page.locator("#config-antigravity-accounts").input_value(), "two@example.test")
         self.page.keyboard.press("Escape")
         self.assertEqual(self.page.input_value("#message"), "Keep composer draft")
 

@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .services import stop_process
+from .runner import BusyError
 
 
 DEFAULT_CHAT_MODEL = "gemini-4-neon-high"
@@ -157,6 +158,12 @@ STRIP_WORKER_ENV = STRIP_COMMON_ENV | {
     "SYMPHONY_INTERNAL_TOKEN",
     "SYMPHONY_INTERNAL_URL",
 }
+
+
+class UsageLimitError(RuntimeError):
+    def __init__(self, message, conversation_id=""):
+        super().__init__(message)
+        self.conversation_id = conversation_id
 
 
 def is_usage_error(message):
@@ -321,6 +328,7 @@ class Antigravity:
         self.account = ""
         self.account_info = {}
         self.login_pending = False
+        self.login_completing = False
         self.login_process = None
         self.login_master_fd = None
         self.login_url = ""
@@ -341,6 +349,141 @@ class Antigravity:
         self._notified_usage_key = ""
         self.turn_token_usage = {}
         self.status_wake = asyncio.Event()
+        self.accounts = {}
+        self.active_account = ""
+        self.account_users = 0
+        self.accounts_loaded = False
+        self.login_expires = 0
+        self.account_revision = 0
+
+    @property
+    def accounts_path(self):
+        return self.home_dir / ".gemini" / "antigravity-cli" / "symphony-accounts.json"
+
+    def _write_private_json(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        # Create with private permissions before writing credentials.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(data, stream)
+            stream.write("\n")
+        tmp.replace(path)
+
+    def _save_accounts(self):
+        self._write_private_json(self.accounts_path, {
+            "active": self.active_account, "accounts": self.accounts,
+        })
+
+    def _remember_account(self):
+        data = self._read_token_data()
+        if not data or not _has_stored_token(data):
+            return
+        email = str(data.get("email") or "").strip()
+        token = data.get("token") if isinstance(data.get("token"), dict) else data
+        identity = email.lower() or token.get("refresh_token") or _extract_access_token(data)
+        account_id = sha256(identity.encode()).hexdigest()[:16]
+        entry = self.accounts.setdefault(account_id, {"limits": {}, "blocked": {}})
+        entry.update(token=data, email=email)
+        if account_id == self.active_account:
+            entry["limits"] = self.rate_limits
+            entry["plan"] = self.account_info.get("plan", "")
+        self.active_account = account_id
+        self._save_accounts()
+
+    def _load_accounts(self):
+        if self.accounts_loaded:
+            return
+        if self.accounts_path.exists():
+            if (self.accounts_path.is_symlink() or not S_ISREG(self.accounts_path.stat().st_mode)
+                    or self.accounts_path.stat().st_size > 1048576):
+                raise ValueError("Antigravity saved accounts file is invalid.")
+            saved = json.loads(self.accounts_path.read_text(encoding="utf-8"))
+            accounts = saved.get("accounts") if isinstance(saved, dict) else None
+            if (not isinstance(accounts, dict) or saved.get("active", "") not in {"", *accounts}
+                    or any(not isinstance(entry, dict) or not _has_stored_token(entry.get("token"))
+                           for entry in accounts.values())):
+                raise ValueError("Antigravity saved accounts file is invalid.")
+            self.accounts = accounts
+            self.active_account = saved.get("active", "")
+            entry = accounts.get(self.active_account, {})
+            self.rate_limits = entry.get("limits", {})
+            self.account_info = {"plan": entry.get("plan", "")}
+            # Restore the previous account if a login was interrupted by restart.
+            if not self._read_token_data() and entry:
+                self._write_private_json(self.token_path, entry["token"])
+        self.accounts_loaded = True
+        self._remember_account()
+
+    def accounts_busy(self):
+        return bool(self.account_users or self.any_turn())
+
+    def saved_accounts(self):
+        return [{
+            "id": key, "email": entry.get("email", ""), "plan": entry.get("plan", ""),
+            "active": key == self.active_account, "rateLimits": entry.get("limits", {}),
+        } for key, entry in self.accounts.items()]
+
+    def select_account(self, account_id):
+        if self.accounts_busy() or self.login_pending:
+            raise BusyError("Account changes wait until Antigravity jobs and sign-in finish.")
+        if not isinstance(account_id, str) or account_id not in self.accounts:
+            raise ValueError("Choose a saved Antigravity account.")
+        self._remember_account()  # Preserve tokens refreshed by agy.
+        entry = self.accounts[account_id]
+        self._write_private_json(self.token_path, entry["token"])
+        self.active_account = account_id
+        self.account_revision += 1
+        self.rate_limits = entry.get("limits", {})
+        self.account_info = {"plan": entry.get("plan", "")}
+        self.models = dict(DEFAULT_MODELS)
+        self.models_fetched = False
+        self.clear_usage_alert()
+        self.read_account()
+        self._save_accounts()
+        self.status_wake.set()
+        self.runner.wake.set()
+
+    def account_available(self, entry, model, reserve=0):
+        group = "partner" if partner_model(model) else "gemini"
+        if entry.get("blocked", {}).get(group, 0) > time.time():
+            return False
+        keys = PARTNER_QUOTA_WINDOWS if partner_model(model) else QUOTA_WINDOWS
+        return all(limit.get("left", 100) > reserve
+                   or (limit.get("resetsAt") or entry.get("checkedAt", time.time()) + 300) <= time.time()
+                   for key in keys if isinstance(limit := entry.get("limits", {}).get(key), dict))
+
+    def rotate_account(self, model=None, *, reserve=0, repo=""):
+        model = model or self.current_model()
+        if self.accounts_busy() or self.login_pending or not self.active_account:
+            return False
+        current = self.accounts[self.active_account]
+        current["limits"] = self.rate_limits
+        if self.account_available(current, model, reserve):
+            return False
+        keys = list(self.accounts)
+        start = keys.index(self.active_account)
+        for key in keys[start + 1:] + keys[:start]:
+            if self.account_available(self.accounts[key], model, reserve):
+                self.select_account(key)
+                label = self.account_info.get("email") or key
+                self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
+                return True
+        return False
+
+    def prepare_account(self, model, repo="", *, reserve=0):
+        if self.login_pending:
+            raise BusyError("Finish or cancel Antigravity sign-in before starting a job.")
+        self.read_account()
+        if not self.account:
+            raise ValueError("Antigravity needs sign-in. Open Config or type /login.")
+        if self.active_account:
+            self.accounts[self.active_account]["limits"] = self.rate_limits
+        self.rotate_account(model, reserve=reserve, repo=repo)
+        entry = self.accounts.get(self.active_account)
+        if entry and not self.account_available(entry, model, reserve):
+            raise RuntimeError("Antigravity quota unavailable on saved accounts. Wait for running jobs or a quota reset, or add an account in Config.")
 
     @property
     def token_path(self):
@@ -406,6 +549,8 @@ class Antigravity:
         return data if isinstance(data, dict) else None
 
     def read_account(self):
+        if self.login_pending:
+            return
         data = self._read_token_data()
         if data and _has_stored_token(data):
             self.account = "antigravity"
@@ -425,6 +570,7 @@ class Antigravity:
     async def connect(self):
         self.home_dir.mkdir(parents=True, exist_ok=True)
         self.install_mcp_config()
+        self._load_accounts()
         self.read_account()
         self.ready = True
         self.status_wake.set()
@@ -451,8 +597,14 @@ class Antigravity:
         return self.turn_token_usage.pop(repo, None)
 
     def can_auto_escalate(self):
+        self.rotate_account(ESCALATION_MODEL, reserve=ESCALATION_QUOTA_MIN_LEFT)
+        if self.login_pending:
+            return False, "Antigravity sign-in is in progress."
         if not self.account:
             return False, "Antigravity is not signed in."
+        if self.active_account and not self.account_available(
+                self.accounts[self.active_account], ESCALATION_MODEL, ESCALATION_QUOTA_MIN_LEFT):
+            return False, "Saved Antigravity accounts have no Gemini allowance above the 20% reserve."
         if self.usage_error and not partner_model(self.usage_error["model"]):
             return False, self.usage_error.get("detail") or "Antigravity quota exhausted."
         for window in QUOTA_WINDOWS:
@@ -485,6 +637,7 @@ class Antigravity:
         display = self.models.get(name, name)
         return {
             "model": display,
+            "account": self.account_info.get("email", ""),
             "effort": "",
             "contextUsed": self.context_usages.get(repo),
             "rateLimits": self.model_rate_limits(name),
@@ -554,6 +707,14 @@ class Antigravity:
     def record_usage_error(self, message, repo="", model=None):
         detail = str(message or "").strip()[:500] or "Antigravity usage limit reached."
         self.usage_error = {"detail": detail, "model": model or self.current_model(), "at": time.time()}
+        if self.active_account:
+            group = "partner" if partner_model(self.usage_error["model"]) else "gemini"
+            limits = self.model_rate_limits(self.usage_error["model"])
+            resets = [limit["resetsAt"] for limit in limits.values()
+                      if limit.get("left") == 0 and isinstance(limit.get("resetsAt"), (int, float))
+                      and limit["resetsAt"] > time.time()]
+            self.accounts[self.active_account].setdefault("blocked", {})[group] = max(resets) if resets else time.time() + 300
+            self._remember_account()
         posted = self._sync_usage_notice(repo=repo)
         self.status_wake.set()
         return posted
@@ -596,14 +757,23 @@ class Antigravity:
 
     async def login(self):
         await self.cancel_login()
+        if self.accounts_busy():
+            raise BusyError("Account changes wait until Antigravity jobs finish.")
+        self._load_accounts()
+        self._remember_account()
+        self.login_pending = True
+        self.login_expires = time.monotonic() + 60
+        self.account_revision += 1
+        self.status_wake.set()
         self.home_dir.mkdir(parents=True, exist_ok=True)
         # Remove stale token so agy initiates a clean OAuth code-paste flow.
         with suppress(OSError):
             self.token_path.unlink(missing_ok=True)
-        master_fd, slave_fd = pty.openpty()
-        with suppress(OSError):
-            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 4096, 0, 0))
+        master_fd = slave_fd = None
         try:
+            master_fd, slave_fd = pty.openpty()
+            with suppress(OSError):
+                fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 4096, 0, 0))
             process = await asyncio.create_subprocess_exec(
                 self.agy_bin, "--print", "reply with ok",
                 "--model", LOGIN_MODEL,
@@ -615,17 +785,20 @@ class Antigravity:
                 stderr=slave_fd,
                 start_new_session=True,
             )
-        except Exception:
+        except BaseException:
             with suppress(OSError):
-                os.close(master_fd)
+                if master_fd is not None:
+                    os.close(master_fd)
+            self.login_pending = False
+            self._restore_account()
             raise
         finally:
             with suppress(OSError):
-                os.close(slave_fd)
+                if slave_fd is not None:
+                    os.close(slave_fd)
         os.set_blocking(master_fd, False)
         self.login_process = process
         self.login_master_fd = master_fd
-        self.login_pending = True
         self.login_url = ""
         captured = bytearray()
         try:
@@ -645,7 +818,7 @@ class Antigravity:
                     if match:
                         self.login_url = match.group(1)
                         return {"url": self.login_url}
-        except (OSError, RuntimeError, TimeoutError):
+        except BaseException:
             await self.cancel_login()
             raise
 
@@ -658,15 +831,16 @@ class Antigravity:
         if not process or master_fd is None or process.returncode is not None:
             await self.cancel_login()
             raise ValueError("No active Antigravity sign-in session. Start sign-in again.")
+        self.login_completing = True
         try:
-            payload = (cleaned + "\n").encode("utf-8")
-            written = 0
-            while written < len(payload):
-                try:
-                    written += os.write(master_fd, payload[written:])
-                except BlockingIOError:
-                    await asyncio.sleep(0.01)
             async with asyncio.timeout(30):
+                payload = (cleaned + "\n").encode("utf-8")
+                written = 0
+                while written < len(payload):
+                    try:
+                        written += os.write(master_fd, payload[written:])
+                    except BlockingIOError:
+                        await asyncio.sleep(0.01)
                 while True:
                     chunk = await self._read_pty_chunk(master_fd)
                     if chunk is None:
@@ -675,19 +849,29 @@ class Antigravity:
         except (OSError, TimeoutError):
             await self.cancel_login()
             raise RuntimeError("Antigravity sign-in timed out. Start sign-in again.") from None
+        except asyncio.CancelledError:
+            await self.cancel_login()
+            raise
         finally:
             self._close_login_fd()
             await stop_process(process)
             self.login_process = None
             self.login_pending = False
+            self.login_completing = False
             self.login_url = ""
-        self.read_account()
-        if not self.account:
+        data = self._read_token_data()
+        if not data or not _has_stored_token(data):
+            self._restore_account()
             raise RuntimeError("Antigravity did not complete sign-in. Check the code and try again.")
         with suppress(OSError):
             os.chmod(self.token_path, 0o600)
         self.models_fetched = False
         self.rate_limits = {}
+        self.account_info = {}
+        self._remember_account()
+        self.accounts[self.active_account].update(limits={}, blocked={}, plan="")
+        self._save_accounts()
+        self.read_account()
         self.clear_usage_alert()
         self.status_wake.set()
         self.runner.chat("system", "Antigravity signed in.")
@@ -695,16 +879,30 @@ class Antigravity:
         return {"signedIn": True}
 
     async def cancel_login(self):
+        pending = self.login_pending
         process = self.login_process
         self.login_process = None
-        self.login_pending = False
         self.login_url = ""
         self._close_login_fd()
         if process is not None:
             await stop_process(process)
+        self.login_pending = False
+        if pending:
+            self._restore_account()
+
+    def _restore_account(self):
+        if self.active_account in self.accounts:
+            self._write_private_json(self.token_path, self.accounts[self.active_account]["token"])
+        else:
+            self.token_path.unlink(missing_ok=True)
+        self.read_account()
+        self.status_wake.set()
 
     async def logout(self):
+        if self.accounts_busy():
+            raise BusyError("Account changes wait until Antigravity jobs finish.")
         await self.cancel_login()
+        self.account_revision += 1
         with suppress(OSError):
             self.token_path.unlink(missing_ok=True)
         self.account = ""
@@ -713,10 +911,17 @@ class Antigravity:
         self.models = dict(DEFAULT_MODELS)
         self.models_fetched = False
         self.clear_usage_alert()
+        self.accounts.pop(self.active_account, None)
+        self.active_account = ""
+        if self.accounts:
+            self.select_account(next(iter(self.accounts)))
+        self._save_accounts()
+        self.status_wake.set()
 
     async def refresh_models(self):
-        if not self.account:
+        if not self.account or self.login_pending:
             return
+        self.account_users += 1
         try:
             process = await asyncio.create_subprocess_exec(
                 self.agy_bin, "models",
@@ -734,6 +939,7 @@ class Antigravity:
         finally:
             if "process" in locals():
                 await stop_process(process)
+            self.account_users -= 1
         if process.returncode:
             return
         parsed = {}
@@ -747,6 +953,10 @@ class Antigravity:
             self.models_fetched = True
 
     async def refresh_quota(self):
+        if self.login_pending:
+            return
+        account_id = self.active_account
+        revision = self.account_revision
         data = self._read_token_data()
         token = _extract_access_token(data)
         if not token:
@@ -755,25 +965,40 @@ class Antigravity:
             limits, tier = await asyncio.to_thread(fetch_code_assist_quota, token)
         except (HTTPError, URLError, OSError, RuntimeError, ValueError):
             return
+        if revision != self.account_revision or self.login_pending:
+            return  # A response for the previous account must never overwrite the current one.
         if limits:
             self.rate_limits = limits
+            if account_id:
+                self.accounts[account_id]["checkedAt"] = time.time()
             error_limits = self.model_rate_limits(self.usage_error["model"]) if self.usage_error else {}
             if error_limits and all(limit["left"] > 0 for limit in error_limits.values()):
                 self.usage_error = None
             self._sync_usage_notice()
         if tier:
             self.account_info["plan"] = tier
+        if account_id:
+            entry = self.accounts[account_id]
+            for group, keys in (("gemini", QUOTA_WINDOWS), ("partner", PARTNER_QUOTA_WINDOWS)):
+                if all(key in limits and limits[key]["left"] > 0 for key in keys):
+                    entry.setdefault("blocked", {}).pop(group, None)
+            self._remember_account()
+        self.rotate_account()
 
     async def poll_status(self):
         while True:
             self.status_wake.clear()
+            if self.login_pending and not self.login_completing and (
+                    (self.login_process is not None and self.login_process.returncode is not None)
+                    or time.monotonic() >= self.login_expires):
+                await self.cancel_login()
             self.read_account()
             if self.account:
                 if not self.models_fetched:
                     await self.refresh_models()
                 await self.refresh_quota()
             with suppress(TimeoutError):
-                await asyncio.wait_for(self.status_wake.wait(), 60)
+                await asyncio.wait_for(self.status_wake.wait(), 5 if self.login_pending else 60)
 
     async def mcp_servers(self):
         servers = []
@@ -811,6 +1036,36 @@ class Antigravity:
         return "\n\n".join(parts)
 
     async def _run_turn(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True):
+        chosen = model or self.current_model()
+        compacting = prompt == "/compact"
+        self.turn_token_usage.pop(repo, None)
+        deadline = time.monotonic() + 1800
+        attempts = max(1, len(self.accounts))
+        for attempt in range(attempts):
+            self.prepare_account(chosen, repo)
+            self.account_users += 1
+            try:
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    return await self._run_turn_once(repo, prompt, cwd, model=chosen,
+                                                     conv_id=conv_id, record_chat=record_chat)
+            except UsageLimitError as error:
+                self.record_usage_error(str(error), repo=repo, model=chosen)
+                # Resume a saved interrupted turn; never replay a potentially mutating prompt.
+                if not error.conversation_id:
+                    raise
+                conv_id = error.conversation_id
+                failure = error
+            finally:
+                self.account_users -= 1
+                self.status_wake.set()
+            if attempt + 1 == attempts or not self.rotate_account(chosen, repo=repo):
+                raise failure
+            prompt = "/compact" if compacting else (
+                "Continue the previous request from where the usage limit interrupted it. "
+                "Inspect the current state and do not repeat completed actions.")
+        raise failure
+
+    async def _run_turn_once(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True):
         self.read_account()
         if not self.account:
             raise ValueError("Antigravity needs sign-in. Open Config or type /login.")
@@ -829,18 +1084,22 @@ class Antigravity:
         self.turns[repo] = turn_id
         self.turn_timings[repo] = {"startedAt": int(started), "completedAt": None, "durationMs": None}
         self.streams[repo] = ""
-        self.turn_token_usage.pop(repo, None)
         self.interrupted_repos.discard(repo)
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=cwd,
-            env=self.agy_env(worker=False),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            limit=8 * 1024 * 1024,
-        )
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=cwd,
+                env=self.agy_env(worker=False),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                limit=8 * 1024 * 1024,
+            )
+        except BaseException:
+            self.turns.pop(repo, None)
+            self.streams.pop(repo, None)
+            raise
         self.active_procs[repo] = process
         result_payload = None
         stderr_chunks = []
@@ -908,10 +1167,14 @@ class Antigravity:
                     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
                         extracted[key] = int(val)
                 if extracted:
-                    self.turn_token_usage[repo] = extracted
+                    previous = self.turn_token_usage.get(repo, {})
+                    self.turn_token_usage[repo] = {key: previous.get(key, 0) + extracted.get(key, 0)
+                                                   for key in previous.keys() | extracted.keys()}
             status = str(result_payload.get("status") or "").upper()
             if status and status != "SUCCESS":
                 error_msg = str(result_payload.get("error") or stderr_text or f"Antigravity turn failed ({status}).")
+                if is_usage_error(error_msg):
+                    raise UsageLimitError(error_msg, new_conv)
                 raise RuntimeError(error_msg)
             reply = str(result_payload.get("response") or streamed or "").strip()
             self.last_replies[repo] = reply
@@ -923,7 +1186,10 @@ class Antigravity:
             return "completed"
 
         if exit_code:
-            raise RuntimeError(stderr_text[:500] or f"Antigravity exited {exit_code}.")
+            message = stderr_text[:500] or f"Antigravity exited {exit_code}."
+            if is_usage_error(message):
+                raise UsageLimitError(message, conv_id)
+            raise RuntimeError(message)
         self.last_replies[repo] = streamed.strip()
         if record_chat and streamed.strip():
             self.runner.chat("assistant", streamed.strip(), repo=repo)
@@ -967,12 +1233,41 @@ class Antigravity:
     async def run_escalation_worker(self, issue, repo, prompt, cwd, log, *, timeout=1200, model=None):
         """Run a fresh headless agy worker for Tier-2 auto-escalation (secrets stripped)."""
         chosen = model or os.environ.get("SYMPHONY_ESCALATION_MODEL", ESCALATION_MODEL)
+        deadline = time.monotonic() + timeout
+        conv_id = ""
+        attempts = max(1, len(self.accounts))
+        for attempt in range(attempts):
+            self.prepare_account(chosen, repo, reserve=ESCALATION_QUOTA_MIN_LEFT)
+            self.account_users += 1
+            try:
+                return await self._run_escalation_worker(
+                    issue, repo, prompt, cwd, log,
+                    timeout=max(0, deadline - time.monotonic()), model=chosen, conv_id=conv_id,
+                )
+            except UsageLimitError as error:
+                if not error.conversation_id:
+                    raise
+                conv_id = error.conversation_id
+                failure = error
+            finally:
+                self.account_users -= 1
+                self.status_wake.set()
+            if attempt + 1 == attempts or not self.rotate_account(chosen, reserve=ESCALATION_QUOTA_MIN_LEFT, repo=repo):
+                raise failure
+            prompt = ("Continue the previous worker task from where the usage limit interrupted it. "
+                      "Inspect the worktree and task artifacts; do not repeat completed actions.")
+        raise failure
+
+    async def _run_escalation_worker(self, issue, repo, prompt, cwd, log, *, timeout, model, conv_id):
+        chosen = model
         args = [
             self.agy_bin, "--print", prompt,
             "--model", chosen,
             "--output-format", "stream-json",
             "--dangerously-skip-permissions",
         ]
+        if conv_id:
+            args += ["--conversation", conv_id]
         process = await asyncio.create_subprocess_exec(
             *args,
             cwd=cwd,
@@ -1019,6 +1314,7 @@ class Antigravity:
             msg = last_error or f"Antigravity escalation exited {exit_code}."
             if is_usage_error(msg):
                 self.record_usage_error(msg, repo=repo, model=chosen)
+                raise UsageLimitError(msg[:1000], (result_payload or {}).get("conversation_id") or conv_id)
             raise RuntimeError(msg[:1000] + " See worker.log.")
         self.status_wake.set()
         return chosen
