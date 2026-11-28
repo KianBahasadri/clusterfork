@@ -471,8 +471,8 @@ class Linear:
             raise CreatedIssueError(f"Linear created {identifier} in the wrong team. "
                                     "Check Linear before creating another.", issue)
         state = issue.get("state") or {}
-        if state.get("name") != "Backlog" or state.get("type") != "backlog":
-            raise CreatedIssueError(f"Linear created {identifier} outside Backlog. "
+        if state.get("id") != state_id:
+            raise CreatedIssueError(f"Linear created {identifier} in the wrong workflow state. "
                                     "Check Linear before creating another.", issue)
         if issue.get("priority") != priority or issue.get("estimate") != estimate:
             raise CreatedIssueError(f"Linear created {identifier} without the requested priority and estimate. "

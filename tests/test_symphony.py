@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 from symphony.__main__ import (
     BODY_LIMIT, CONFIG_BODY_LIMIT, ISSUE_REFRESH_SECONDS, REFRESH_COALESCE_SECONDS, WEBHOOK_BODY_LIMIT,
-    Handler, Symphony, WebhookHandler, issue_summary, serve,
+    Handler, Symphony, WebhookHandler, issue_summary, resolve_team_state, serve,
 )
 from symphony.antigravity import (
     Antigravity, CREATE_ISSUE_SCHEMA, ENQUEUE_TASK_SCHEMA, ESCALATION_MODEL, INSTRUCTIONS,
@@ -38,7 +38,7 @@ from symphony.runner import (
     install_agent_instructions, shared_agents, worker_prompt,
 )
 from symphony.services import (
-    Linear, ci_workflows, estimate_scale, matches_filter, proposed_plan, with_plan,
+    CreatedIssueError, Linear, ci_workflows, estimate_scale, matches_filter, proposed_plan, with_plan,
 )
 
 
@@ -737,6 +737,9 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         tools = {tool["name"]: tool for tool in TOOLS}
         self.assertEqual(tools["create_issue"]["inputSchema"], CREATE_ISSUE_SCHEMA)
         self.assertEqual(tools["enqueue_task"]["inputSchema"], ENQUEUE_TASK_SCHEMA)
+        self.assertIn("set_issue_state", tools)
+        self.assertIn("state", CREATE_ISSUE_SCHEMA["properties"])
+        self.assertIn("set_issue_state", INSTRUCTIONS)
         self.assertNotIn("approve_issue", tools)
         self.assertNotIn("spawn_worker", tools)
         self.assertNotIn("ship_worker", tools)
@@ -1238,7 +1241,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         await app.handle(REPO, "/mcp", "/mcp")
         output = self.runner.rows("SELECT text, repo FROM chat ORDER BY id DESC LIMIT 1")[0]
         self.assertEqual(output["repo"], REPO)
-        for name in ("enqueue_task", "list_repos", "set_plan", "worker_status", "retry_task", "create_issue"):
+        for name in ("enqueue_task", "list_repos", "set_plan", "worker_status", "retry_task",
+                     "create_issue", "set_issue_state"):
             self.assertIn(name, output["text"])
         self.assertIn("symphony [configured]", output["text"])
 
@@ -1722,6 +1726,136 @@ else:
                         await linear.set_state(ISSUE, "In Progress", "started")
                     await linear.set_state(ISSUE, state["name"], kind)
                     query.assert_not_awaited()
+
+    def test_resolve_team_state_filters_invalid_states_and_prefers_exact_names(self):
+        team = {"states": [
+            {"id": "backlog", "name": " Backlog ", "archivedAt": None},
+            {"id": "todo", "name": "Todo", "archivedAt": None},
+            {"id": "todo-alt", "name": "TODO", "archivedAt": None},
+            {"id": "archived", "name": "Archive", "archivedAt": "2026-01-01T00:00:00Z"},
+            {"id": "", "name": "No ID"},
+            {"id": "nameless"},
+            "not-a-state",
+        ]}
+        self.assertEqual(resolve_team_state(team, "Backlog")["id"], "backlog")
+        self.assertEqual(resolve_team_state(team, "Todo")["id"], "todo")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            resolve_team_state(team, "todo")
+        with self.assertRaisesRegex(ValueError, "Unknown Linear workflow state: Archive"):
+            resolve_team_state(team, "Archive")
+        with self.assertRaisesRegex(ValueError, "Available states: Backlog, TODO, Todo"):
+            resolve_team_state(team, "Missing")
+
+    async def test_create_issue_supports_default_and_custom_workflow_states(self):
+        async def create(_project, _team, state_id, *_args, **_kwargs):
+            todo = state_id == "todo"
+            return {**CREATED_ISSUE, "state": {
+                "id": state_id, "name": "Todo" if todo else "Backlog",
+                "type": "unstarted" if todo else "backlog",
+            }}
+
+        app, mocks = self.create_issue_fixture(create=AsyncMock(side_effect=create))
+        default = await app.tool("create_issue", self.create_issue_args())
+        self.assertEqual(default["state"], "Backlog")
+        self.assertEqual(default["message"], f"Created {CREATED_ISSUE['identifier']} in Backlog for {REPO}.")
+        self.assertEqual(mocks.create.await_args.args[2], "backlog")
+        self.assertTrue(app.runner.issue_refresh.is_set())
+
+        for name in ("Todo", "todo"):
+            with self.subTest(state=name):
+                result = await app.tool("create_issue", self.create_issue_args(state=name))
+                self.assertEqual(result["state"], "Todo")
+                self.assertEqual(result["message"], f"Created {CREATED_ISSUE['identifier']} in Todo for {REPO}.")
+                self.assertEqual(mocks.create.await_args.args[2], "todo")
+
+        for state in ("", "   ", 5, None):
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "state"):
+                await app.tool("create_issue", self.create_issue_args(state=state))
+        with self.assertRaisesRegex(ValueError, "Unknown Linear workflow state"):
+            await app.tool("create_issue", self.create_issue_args(state="Missing"))
+
+        ambiguous = {**TEAM, "states": TEAM["states"] + [
+            {"id": "todo-alt", "name": "TODO", "type": "unstarted", "archivedAt": None},
+        ]}
+        ambiguous_app, _ = self.create_issue_fixture(team=ambiguous)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            await ambiguous_app.tool("create_issue", self.create_issue_args(state="todo"))
+
+    async def test_linear_create_issue_accepts_requested_state_and_rejects_mismatch(self):
+        linear = Linear("fixture")
+        created = {**CREATED_ISSUE, "state": {"id": "todo", "name": "Todo", "type": "unstarted"}}
+        with patch.object(linear, "query", new_callable=AsyncMock,
+                          return_value={"issueCreate": {"success": True, "issue": created}}):
+            issue = await linear.create_issue("project", "team", "todo", "Title", "Body", 2, 3)
+        self.assertEqual(issue["state"]["name"], "Todo")
+        with patch.object(linear, "query", new_callable=AsyncMock,
+                          return_value={"issueCreate": {"success": True, "issue": CREATED_ISSUE}}):
+            with self.assertRaisesRegex(CreatedIssueError, "wrong workflow state"):
+                await linear.create_issue("project", "team", "todo", "Title", "Body", 2, 3)
+
+    async def test_set_issue_state_moves_enrolled_issue_and_enforces_guards(self):
+        app = self.app()
+        app.repos = {REPO: [{"id": "project", "name": "Fixture"}]}
+        live_issue = {
+            "id": "issue-uuid", "identifier": ISSUE, "updatedAt": "2026-11-28T10:00:00Z",
+            "state": {"id": "backlog", "name": "Backlog", "type": "backlog", "color": "#bbb"},
+            "team": {"id": "team"}, "project": {"id": "project"},
+        }
+        updated_issue = {
+            **live_issue, "updatedAt": "2026-11-28T10:01:00Z",
+            "state": {"id": "todo", "name": "Todo", "type": "unstarted", "color": "#ccc"},
+        }
+        with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos), \
+             patch.object(app.linear, "issue", new_callable=AsyncMock, return_value=live_issue), \
+             patch.object(app.linear, "team_context", new_callable=AsyncMock, return_value=TEAM), \
+             patch.object(app.linear, "set_issue_state", new_callable=AsyncMock,
+                          return_value=updated_issue) as set_state:
+            app.runner.issue_refresh.clear()
+            result = await app.tool("set_issue_state", {"issue_id": ISSUE, "state": "todo"})
+            self.assertEqual(result, {
+                "issue": ISSUE, "state": updated_issue["state"],
+                "updatedAt": updated_issue["updatedAt"], "repo": REPO,
+            })
+            set_state.assert_awaited_once_with(ISSUE, "todo")
+            self.assertTrue(app.runner.issue_refresh.is_set())
+            for args, message in [
+                ({"issue_id": ISSUE, "state": " "}, "state"),
+                ({"issue_id": ISSUE, "state": 5}, "Invalid tool arguments"),
+                ({"issue_id": ISSUE, "state": "Missing"}, "Unknown Linear workflow state"),
+                ({"issue_id": "kian-101", "state": "Todo"}, "uppercase"),
+            ]:
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
+                    await app.tool("set_issue_state", args)
+            self.assertEqual(set_state.await_count, 1)
+
+            ambiguous = {**TEAM, "states": TEAM["states"] + [
+                {"id": "todo-alt", "name": "TODO", "type": "unstarted", "archivedAt": None},
+            ]}
+            with patch.object(app.linear, "team_context", new_callable=AsyncMock, return_value=ambiguous):
+                with self.assertRaisesRegex(ValueError, "ambiguous"):
+                    await app.tool("set_issue_state", {"issue_id": ISSUE, "state": "todo"})
+            self.assertEqual(set_state.await_count, 1)
+
+        with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos), \
+             patch.object(app.linear, "issue", new_callable=AsyncMock,
+                          return_value={**live_issue, "project": {"id": "other"}}), \
+             patch.object(app.linear, "set_issue_state", new_callable=AsyncMock) as set_state:
+            with self.assertRaisesRegex(ValueError, "not in a mapped Linear project"):
+                await app.tool("set_issue_state", {"issue_id": ISSUE, "state": "Todo"})
+            set_state.assert_not_awaited()
+
+        self.runner.enqueue_adhoc(REPO, "Working task")
+        with self.runner.db:
+            self.runner.db.execute(
+                "INSERT INTO tasks(issue,project,repo,title,plan,phase,updated) VALUES (?,'project',?,'T','P','working',1)",
+                (ISSUE, REPO),
+            )
+        with patch.object(app, "live_issue", new_callable=AsyncMock) as live, \
+             patch.object(app.linear, "set_issue_state", new_callable=AsyncMock) as set_state:
+            with self.assertRaises(BusyError):
+                await app.tool("set_issue_state", {"issue_id": ISSUE, "state": "Todo"})
+        live.assert_not_awaited()
+        set_state.assert_not_awaited()
 
     async def test_create_issue_validates_metadata_scale_labels_and_relations(self):
         app, mocks = self.create_issue_fixture()

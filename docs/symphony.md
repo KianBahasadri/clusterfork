@@ -53,14 +53,17 @@ repository, up to `3` concurrent workers across repositories) through three door
    onto the active repository's Flash queue with `0` Antigravity tokens.
 
 For work that genuinely spans repositories or belongs in the Backlog, use
-`create_issue` to create one Backlog issue per repository and link them with
+`create_issue` to create one issue per repository and link them with
 child or blocking relationships. `create_issue` requires `repo`, `title`,
 `description`, an explicit `priority` from 1 to 4, and an `estimate` from the
-target team's configured scale. Optional `project_id` selects among several
-projects mapped to the repository, while `parent_id`, `blocked_by`, and `labels`
-reuse existing issues and labels. It rejects unmapped or archived projects,
-ambiguous teams or labels, invalid metadata, and related issues outside enrolled
-projects. Creation never moves work to `Todo` or dispatches a worker. If
+target team's configured scale. Optional `state` selects the workflow state by
+name (default `Backlog`, matching exact names first and then case-insensitively).
+Optional `project_id` selects among several projects mapped to the repository,
+while `parent_id`, `blocked_by`, and `labels` reuse existing issues and labels.
+It rejects unmapped or archived projects, ambiguous teams, labels, or states,
+invalid metadata, and related issues outside enrolled projects. Creation
+defaults to `Backlog` and never dispatches a worker, but creating explicitly in
+`Todo` queues the issue on the next refresh. If
 blocking links partly fail, the created issue's ID, identifier, and URL are
 still returned with the failed links; reconcile them in Linear instead of
 recreating the issue.
@@ -119,8 +122,11 @@ registers a stdlib stdio MCP bridge (`symphony/mcp_bridge.py`) in
 tool calls to loopback `POST http://127.0.0.1:8080/internal/tool` authenticated
 by a per-process bearer token (`SYMPHONY_INTERNAL_TOKEN`). Exposed MCP tools are
 `enqueue_task`, `list_repos`, `list_issues`, `get_issue`, `set_plan`,
-`worker_status`, `retry_task`, `create_issue`, `list_repo_buttons`,
-`set_repo_button`, `delete_repo_button`, and `render_diagram`.
+`worker_status`, `retry_task`, `create_issue`, `set_issue_state`,
+`list_repo_buttons`, `set_repo_button`, `delete_repo_button`, and
+`render_diagram`. `set_issue_state` moves an enrolled issue to a named workflow
+state (exact or case-insensitive match) and is refused while a worker is
+actively running that issue.
 
 Type `/` to see commands: `/run `, `/stats`, `/model `, `/new`, `/compact`,
 `/status`, `/mcp`, `/interrupt`, `/login`, `/continue`, and `/retry `. Enter

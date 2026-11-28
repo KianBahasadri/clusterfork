@@ -152,6 +152,29 @@ def current_issue(row, cutoff):
     return kind not in CLOSED_STATES
 
 
+def resolve_team_state(team, name):
+    name = name.strip()
+    states = []
+    for state in team.get("states") or []:
+        if not isinstance(state, dict) or state.get("archivedAt"):
+            continue
+        state_id = state.get("id")
+        state_name = state.get("name")
+        if not isinstance(state_id, str) or not state_id or not isinstance(state_name, str):
+            continue
+        state_name = state_name.strip()
+        if state_name:
+            states.append({**state, "id": state_id, "name": state_name})
+    exact = [state for state in states if state["name"] == name]
+    matches = exact or [state for state in states if state["name"].lower() == name.lower()]
+    available = ", ".join(sorted({state["name"] for state in states})) or "none"
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise ValueError(f"Linear workflow state {name} is ambiguous. Available states: {available}.")
+    raise ValueError(f"Unknown Linear workflow state: {name}. Available states: {available}.")
+
+
 def _reject_json_constant(token):
     raise ValueError(f"Invalid JSON constant: {token}")
 
@@ -436,7 +459,7 @@ class Symphony:
 
     async def create_issue(self, args):
         required = {"repo", "title", "description", "priority", "estimate"}
-        optional = {"project_id", "parent_id", "blocked_by", "labels"}
+        optional = {"project_id", "parent_id", "blocked_by", "labels", "state"}
         if not isinstance(args, dict) or not required <= set(args) <= required | optional:
             raise ValueError("Invalid create_issue arguments.")
         for key in ("repo", "title", "description"):
@@ -458,6 +481,10 @@ class Symphony:
         estimate = args["estimate"]
         if isinstance(estimate, bool) or not isinstance(estimate, int):
             raise ValueError("The estimate must be an integer from the target team's scale.")
+        state_name = args.get("state", "Backlog")
+        if not isinstance(state_name, str) or not state_name.strip():
+            raise ValueError("state must be a nonempty Linear workflow state name.")
+        state_name = state_name.strip()
         project_id = args.get("project_id")
         if project_id is not None:
             if not isinstance(project_id, str) or not project_id.strip():
@@ -516,12 +543,7 @@ class Symphony:
             options = ", ".join(str(value) for value in scale)
             raise ValueError(f"The estimate must be one of {options} for the "
                              f"{team.get('name') or 'target'} team.")
-        states = [state for state in team.get("states") or []
-                  if not state.get("archivedAt") and state.get("name") == "Backlog"
-                  and state.get("type") == "backlog"]
-        if len(states) != 1:
-            raise RuntimeError("The Linear team must have one Backlog state.")
-        state = states[0]
+        state = resolve_team_state(team, state_name)
 
         label_ids = []
         if labels:
@@ -561,14 +583,15 @@ class Symphony:
             else:
                 links["succeeded"].append(identifier)
         self.request_issue_refresh()
-        message = f"Created {issue['identifier']} in Backlog for {repo}."
+        actual_state = (issue.get("state") or {}).get("name") or state["name"]
+        message = f"Created {issue['identifier']} in {actual_state} for {repo}."
         if links["failed"]:
             names = ", ".join(item["identifier"] for item in links["failed"])
             message += (f" Blocking links failed for {names}; {issue['identifier']} was not recreated."
                         " Reconcile those links in Linear.")
         return {"id": issue["id"], "identifier": issue["identifier"], "url": issue["url"],
                 "project": context.get("name") or project["name"], "team": team.get("name") or "",
-                "state": "Backlog", "priority": priority, "estimate": estimate,
+                "state": actual_state, "priority": priority, "estimate": estimate,
                 "blockedBy": links, "message": message}
 
     async def tool(self, name, args):
@@ -596,6 +619,8 @@ class Symphony:
         if name == "get_issue":
             issue, repo = await self.live_issue(issue_id)
             return {**issue, "repo": repo}
+        if name == "set_issue_state":
+            return await self.set_issue_state(issue_id, args["state"])
         if name == "set_plan":
             issue, repo = await self.live_issue(issue_id)
             plan = args["plan"].strip()
@@ -682,6 +707,25 @@ class Symphony:
                 raise BusyError(f"Cannot change status of {issue_id} while a worker is {row['phase']}.")
         _, repo = await self.live_issue(issue_id)
         updated = await self.linear.set_issue_state(issue_id, state_id)
+        self.request_issue_refresh()
+        return {
+            "issue": issue_id,
+            "state": updated["state"],
+            "updatedAt": updated.get("updatedAt") or "",
+            "repo": repo,
+        }
+
+    async def set_issue_state(self, issue_id, state_name):
+        state_name = state_name.strip()
+        if not state_name:
+            raise ValueError("state must be a nonempty Linear workflow state name.")
+        for row in self.runner.rows("SELECT phase FROM tasks WHERE issue=?", (issue_id,)):
+            if row["phase"] in ACTIVE_PHASES:
+                raise BusyError(f"Cannot change status of {issue_id} while a worker is {row['phase']}.")
+        issue, repo = await self.live_issue(issue_id)
+        team = await self.linear.team_context(issue["team"]["id"])
+        target = resolve_team_state(team, state_name)
+        updated = await self.linear.set_issue_state(issue_id, target["id"])
         self.request_issue_refresh()
         return {
             "issue": issue_id,

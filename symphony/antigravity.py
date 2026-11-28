@@ -58,7 +58,8 @@ How Symphony executes work:
 - Only edit repository files directly if the user explicitly asks you to implement something yourself instead of queueing a worker.
 - When discussing architectural tradeoffs, plans, or direction A vs B, give candid, sharp engineering feedback and catch pitfalls before recommending a path.
 - Only write a Linear ## Proposed Plan via set_plan when the user asks you to draft or refine a plan.
-- For cross-repository Backlog tracking, use create_issue (requires repo, title, description, priority 1-4, and a valid team estimate).
+- For cross-repository Backlog tracking, use create_issue (requires repo, title, description, priority 1-4, and a valid team estimate; optional state defaults to Backlog). Use set_issue_state(issue_id, state) to move an issue to another workflow state.
+- Only create or move issues into Todo when the user asks, because Todo dispatches a Flash worker automatically.
 - Use worker_status and retry_task to inspect or re-queue tasks, render_diagram to show Mermaid diagrams in the UI panel, and list_repo_buttons / set_repo_button / delete_repo_button when asked to manage quick prompt buttons.
 """
 
@@ -74,6 +75,7 @@ CREATE_ISSUE_SCHEMA = {
         "parent_id": {"type": "string"},
         "blocked_by": {"type": "array", "items": {"type": "string"}},
         "labels": {"type": "array", "items": {"type": "string"}},
+        "state": {"type": "string"},
     },
     "required": ["repo", "title", "description", "priority", "estimate"],
     "additionalProperties": False,
@@ -101,8 +103,10 @@ TOOL_SPECS = {
     "set_plan": ("Save or update the optional Proposed Plan section of a Linear issue.", ("issue_id", "plan")),
     "worker_status": ("List active, queued, and parked tasks and recent outcomes.", ()),
     "retry_task": ("Re-queue a parked or failed task (Linear issue ID or ADHOC-N).", ("task_id",)),
-    "create_issue": ("Create one Backlog issue in an enrolled repository.",
+    "create_issue": ("Create one issue in an enrolled repository; state defaults to Backlog.",
                      ("repo", "title", "description", "priority", "estimate")),
+    "set_issue_state": ("Move one enrolled Linear issue to a workflow state by name; blocked while its worker is active.",
+                        ("issue_id", "state")),
     "list_repo_buttons": ("List custom composer prompt buttons configured for a repository.", ("repo",)),
     "set_repo_button": ("Add or update a custom composer prompt button (mode: attach or send) for a repository.",
                         ("repo", "label", "prompt", "mode")),
