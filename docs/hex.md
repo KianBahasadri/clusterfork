@@ -179,6 +179,11 @@ notification shows the issue link and any confirmed dependency links.
 If you request an issue under a new project, the assistant can create the
 project first when its name, team and purpose are clear.
 
+When an existing issue already covers a request to create one, Hex shows a
+**Duplicate of …** notification that links to that issue. If the request adds
+material new information about the same work, the assistant updates the existing
+issue with those details. You can also ask for an edit explicitly.
+
 Identify the issue by ID or by a clear name or description. You can edit its
 title, description, project, status, priority, estimate, due date, and labels,
 or add a blocker or attached image. Adding context appends to the description.
