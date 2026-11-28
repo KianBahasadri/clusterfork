@@ -59,7 +59,7 @@ export default {
       editor.remove("skill");
       editor.add({
         name: "hex_notify",
-        description: "Queue a GNOME notification through Hex after verifying a Linear change. Supply the actual issue or project URL. Hex displays it when this run ends.",
+        description: "Queue a GNOME notification through Hex for a verified Linear change or an existing issue that covers the request. Supply the actual issue or project URL. Hex displays it when this run ends.",
         options: { codemode: false },
         input: {
           type: "object",
