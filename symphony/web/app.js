@@ -82,6 +82,38 @@ let pausedProjectsOpen = false;
 let projectDrag = null;
 let suppressProjectClick = false;
 const PROJECT_ORDER_KEY = "symphony.projectOrder";
+const SHORTCUTS_KEY = "symphony.shortcuts";
+const spotlightTrigger = byId("spotlight-open");
+const spotlightTriggerKeys = byId("spotlight-trigger-keys");
+const spotlightDialog = byId("spotlight-dialog");
+const spotlightInput = byId("spotlight-input");
+const spotlightResults = byId("spotlight-results");
+const spotlightEmpty = byId("spotlight-empty");
+const spotlightStatus = byId("spotlight-status");
+const spotlightError = byId("spotlight-error");
+const shortcutDialog = byId("shortcut-dialog");
+const shortcutList = byId("shortcut-list");
+const shortcutFeedback = byId("shortcut-feedback");
+const shortcutReset = byId("shortcut-reset");
+const shortcutClose = byId("shortcut-close");
+const isApplePlatform = /mac|iphone|ipad|ipod/i.test(
+  globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || ""
+);
+const SHORTCUT_DEFINITIONS = [
+  {id: "spotlight", label: "Open command bar"},
+  {id: "shortcuts", label: "Keyboard shortcuts"},
+  {id: "config", label: "Open Config"},
+  {id: "toggle-backlog", label: "Toggle Backlog panel"},
+  {id: "toggle-queue", label: "Toggle Queue panel"},
+  {id: "focus-composer", label: "Focus message composer"},
+  {id: "new-session", label: "New coordinator session"},
+];
+let shortcuts = loadShortcuts();
+let spotlightItems = [];
+let activeSpotlightIndex = -1;
+let spotlightReturnFocus = null;
+let shortcutReturnFocus = null;
+let recordingShortcutId = "";
 let repoButtons = [];
 const armedButtons = new Map();
 let mermaidLoader = null;
@@ -2090,6 +2122,8 @@ function canAutoReload() {
   const hasOpenDialog = Boolean(
     byId("config-dialog")?.open
     || byId("hard-stop-dialog")?.open
+    || byId("spotlight-dialog")?.open
+    || byId("shortcut-dialog")?.open
     || byId("issue-dialog")?.open
     || byId("image-dialog")?.open
     || (openDialog && openDialog.id !== "main" && openDialog.tag !== "main")
@@ -2706,8 +2740,381 @@ backlogToggle.addEventListener("click", () => setPaneCollapsed("backlog", !backl
 queueToggle.addEventListener("click", () => setPaneCollapsed("queue", !queueCollapsed));
 applyPaneState();
 applyActivityVisibility();
+function loadShortcuts() {
+  let overrides = null;
+  try {
+    const raw = globalThis.localStorage?.getItem(SHORTCUTS_KEY);
+    if (raw) overrides = JSON.parse(raw);
+  } catch {
+    overrides = null;
+  }
+  return typeof resolveShortcuts === "function" ? resolveShortcuts(overrides) : {...(overrides || {})};
+}
+
+function saveShortcuts(next) {
+  shortcuts = typeof resolveShortcuts === "function" ? resolveShortcuts(next) : {...next};
+  try {
+    globalThis.localStorage?.setItem(SHORTCUTS_KEY, JSON.stringify(shortcuts));
+  } catch {
+    // Ignore storage unavailability.
+  }
+  renderShortcutTrigger();
+}
+
+function renderKeyCaps(container, binding) {
+  if (!container) return;
+  const parts = typeof formatShortcutParts === "function"
+    ? formatShortcutParts(binding, isApplePlatform) : (binding ? [binding] : []);
+  container.replaceChildren(...parts.map((label) => element("kbd", label)));
+}
+
+function renderShortcutTrigger() {
+  if (!spotlightTriggerKeys) return;
+  renderKeyCaps(spotlightTriggerKeys, shortcuts.spotlight || "Mod+K");
+}
+
+function buildSpotlightCatalog() {
+  const items = [
+    {
+      id: "cmd-shortcuts", category: "Command", label: "Keyboard shortcuts",
+      search: "keyboard shortcuts keybindings hotkeys", shortcutId: "shortcuts",
+      run: () => openShortcutDialog(),
+    },
+    {
+      id: "cmd-config", category: "Command", label: "Open Config",
+      search: "config settings pause hard stop accounts opencode antigravity", shortcutId: "config",
+      run: () => openConfig(),
+    },
+    {
+      id: "cmd-new", category: "Command", label: "New coordinator session",
+      search: "new session reset /new", shortcutId: "new-session",
+      run: () => submit("/new"),
+    },
+    {
+      id: "cmd-compact", category: "Command", label: "Compact context",
+      search: "compact context /compact",
+      run: () => submit("/compact"),
+    },
+    {
+      id: "cmd-toggle-backlog", category: "Command",
+      label: backlogCollapsed ? "Expand Backlog panel" : "Collapse Backlog panel",
+      search: "toggle backlog panel sidebar", shortcutId: "toggle-backlog",
+      run: () => setPaneCollapsed("backlog", !backlogCollapsed),
+    },
+    {
+      id: "cmd-toggle-queue", category: "Command",
+      label: queueCollapsed ? "Expand Queue panel" : "Collapse Queue panel",
+      search: "toggle queue panel sidebar", shortcutId: "toggle-queue",
+      run: () => setPaneCollapsed("queue", !queueCollapsed),
+    },
+    {
+      id: "cmd-focus-composer", category: "Command", label: "Focus message composer",
+      search: "focus composer message chat input", shortcutId: "focus-composer",
+      run: () => messageField.focus({preventScroll: true}),
+    },
+    {
+      id: "proj-all", category: "Project", label: "Switch to All repositories",
+      meta: selected === "" ? "Current" : "",
+      search: "switch project all repositories global",
+      run: () => selectProject(""),
+    },
+  ];
+  for (const project of currentProjects) {
+    items.push({
+      id: "proj-" + project.id,
+      category: "Project",
+      label: "Switch to " + project.name,
+      meta: project.id === selected ? "Current" : (project.repo || ""),
+      search: ["switch project", project.name, project.repo || ""].join(" "),
+      run: () => selectProject(project.id),
+    });
+  }
+  const activeTaskIds = new Set(tasks.filter((t) => ["working", "publishing", "ci", "finishing"].includes(t.phase)).map((t) => t.issue));
+  const candidateIssues = (issueCache.get(selected) || issueCache.get("") || [])
+    .filter((issue) => ["Backlog", "Unsure"].includes(issue.state?.name) && !activeTaskIds.has(issue.identifier));
+  for (const issue of candidateIssues) {
+    items.push({
+      id: "start-" + issue.identifier,
+      category: "Start issue",
+      label: "Start " + issue.identifier + " — " + issue.title,
+      meta: issue.project || issue.state?.name || "",
+      search: ["start issue todo dispatch", issue.identifier, issue.title, issue.project || ""].join(" "),
+      keepOpenOnError: true,
+      run: () => startIssueFromSpotlight(issue),
+    });
+  }
+  return items;
+}
+
+async function startIssueFromSpotlight(issue) {
+  try {
+    await api("/api/issue-status", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      body: JSON.stringify({issue: issue.identifier, state: "Todo"}),
+    });
+    closeSpotlight(true);
+    wakePoll();
+  } catch (error) {
+    if (spotlightError) {
+      spotlightError.textContent = "Could not start " + issue.identifier + ": " + error.message;
+      spotlightError.hidden = false;
+    }
+  }
+}
+
+function setActiveSpotlight(index) {
+  const options = [...(spotlightResults?.querySelectorAll?.(".spotlight-option") || [])];
+  if (!options.length) {
+    activeSpotlightIndex = -1;
+    spotlightInput?.removeAttribute?.("aria-activedescendant");
+    return;
+  }
+  activeSpotlightIndex = (index + options.length) % options.length;
+  options.forEach((opt, i) => {
+    const active = i === activeSpotlightIndex;
+    opt.classList.toggle("active", active);
+    opt.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const chosen = options[activeSpotlightIndex];
+  spotlightInput?.setAttribute?.("aria-activedescendant", chosen.id);
+  const top = chosen.offsetTop || 0;
+  const bottom = top + (chosen.offsetHeight || 0);
+  if (spotlightResults && top < spotlightResults.scrollTop) spotlightResults.scrollTop = top;
+  else if (spotlightResults && bottom > spotlightResults.scrollTop + spotlightResults.clientHeight) {
+    spotlightResults.scrollTop = bottom - spotlightResults.clientHeight;
+  }
+}
+
+function renderSpotlightResults() {
+  if (!spotlightResults || !spotlightInput) return;
+  const query = spotlightInput.value.trim().toLowerCase();
+  const catalog = buildSpotlightCatalog();
+  spotlightItems = query
+    ? catalog.filter((item) => (item.label + " " + item.category + " " + (item.meta || "") + " " + (item.search || "")).toLowerCase().includes(query))
+    : catalog;
+  const nodes = spotlightItems.map((item, index) => {
+    const row = element("div", "", "spotlight-option");
+    row.id = "spotlight-opt-" + index;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+    const mainSpan = element("span", "", "spotlight-option-main");
+    mainSpan.append(
+      element("span", item.category, "spotlight-option-category"),
+      element("span", item.label, "spotlight-option-label"),
+    );
+    row.append(mainSpan);
+    if (item.shortcutId && shortcuts[item.shortcutId]) {
+      const keys = element("span", "", "shortcut-keys spotlight-shortcut");
+      renderKeyCaps(keys, shortcuts[item.shortcutId]);
+      row.append(keys);
+    } else if (item.meta) {
+      row.append(element("span", item.meta, "spotlight-option-meta"));
+    }
+    row.addEventListener("mousedown", (event) => event.preventDefault());
+    row.addEventListener("mousemove", () => setActiveSpotlight(index));
+    row.addEventListener("click", () => activateSpotlightItem(index));
+    return row;
+  });
+  spotlightResults.replaceChildren(...nodes);
+  if (spotlightEmpty) spotlightEmpty.hidden = spotlightItems.length > 0;
+  if (spotlightStatus) {
+    spotlightStatus.textContent = spotlightItems.length === 1
+      ? "1 result available" : spotlightItems.length + " results available";
+  }
+  setActiveSpotlight(spotlightItems.length ? 0 : -1);
+}
+
+function activateSpotlightItem(index) {
+  const item = spotlightItems[index];
+  if (!item) return;
+  if (spotlightError) {
+    spotlightError.textContent = "";
+    spotlightError.hidden = true;
+  }
+  if (!item.keepOpenOnError) closeSpotlight(false);
+  item.run();
+}
+
+function openSpotlight() {
+  if (!spotlightDialog || !spotlightInput) return;
+  if (shortcutDialog?.open) shortcutDialog.close?.();
+  spotlightReturnFocus = document.activeElement || spotlightTrigger;
+  if (spotlightError) {
+    spotlightError.textContent = "";
+    spotlightError.hidden = true;
+  }
+  spotlightInput.value = "";
+  if (!spotlightDialog.open) spotlightDialog.showModal?.();
+  spotlightTrigger?.setAttribute?.("aria-expanded", "true");
+  spotlightInput.setAttribute("aria-expanded", "true");
+  renderSpotlightResults();
+  spotlightInput.focus?.({preventScroll: true});
+}
+
+function closeSpotlight(restoreFocus = true) {
+  if (!spotlightDialog?.open) return;
+  if (!restoreFocus) spotlightReturnFocus = null;
+  spotlightDialog.close?.();
+}
+
+function setShortcutFeedback(text, isError = false) {
+  if (!shortcutFeedback) return;
+  shortcutFeedback.textContent = text;
+  shortcutFeedback.dataset.error = isError ? "true" : "";
+  shortcutFeedback.hidden = !text;
+}
+
+function renderShortcutList() {
+  if (!shortcutList) return;
+  const rows = SHORTCUT_DEFINITIONS.map((def) => {
+    const row = element("div", "", "shortcut-row");
+    const label = element("span", def.label, "shortcut-label");
+    const right = element("div", "", "shortcut-row-controls");
+    const keys = element("span", "", "shortcut-keys");
+    renderKeyCaps(keys, shortcuts[def.id] || "");
+    const btn = element("button", recordingShortcutId === def.id ? "Press keys…" : "Change", "shortcut-edit-btn");
+    btn.type = "button";
+    btn.dataset.shortcutId = def.id;
+    btn.setAttribute("aria-pressed", String(recordingShortcutId === def.id));
+    btn.addEventListener("click", () => {
+      recordingShortcutId = recordingShortcutId === def.id ? "" : def.id;
+      setShortcutFeedback(
+        recordingShortcutId ? "Press a new shortcut for " + def.label + " (Esc to cancel)." : "",
+        false,
+      );
+      renderShortcutList();
+    });
+    right.append(keys, btn);
+    row.append(label, right);
+    return row;
+  });
+  shortcutList.replaceChildren(...rows);
+}
+
+function openShortcutDialog() {
+  if (!shortcutDialog) return;
+  shortcutReturnFocus = spotlightDialog?.open
+    ? spotlightTrigger : (document.activeElement || spotlightTrigger);
+  closeSpotlight(false);
+  recordingShortcutId = "";
+  setShortcutFeedback("");
+  renderShortcutList();
+  if (!shortcutDialog.open) shortcutDialog.showModal?.();
+  shortcutClose?.focus?.({preventScroll: true});
+}
+
+function runShortcutAction(id) {
+  if (id === "spotlight") {
+    if (spotlightDialog?.open) closeSpotlight(true);
+    else openSpotlight();
+  } else if (id === "shortcuts") {
+    openShortcutDialog();
+  } else if (id === "config") {
+    openConfig();
+  } else if (id === "toggle-backlog") {
+    setPaneCollapsed("backlog", !backlogCollapsed);
+  } else if (id === "toggle-queue") {
+    setPaneCollapsed("queue", !queueCollapsed);
+  } else if (id === "focus-composer") {
+    messageField.focus({preventScroll: true});
+  } else if (id === "new-session") {
+    submit("/new");
+  }
+}
+
+spotlightTrigger?.addEventListener("click", openSpotlight);
+spotlightInput?.addEventListener("input", renderSpotlightResults);
+spotlightInput?.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowDown" && spotlightItems.length) {
+    event.preventDefault();
+    setActiveSpotlight(activeSpotlightIndex + 1);
+  } else if (event.key === "ArrowUp" && spotlightItems.length) {
+    event.preventDefault();
+    setActiveSpotlight(activeSpotlightIndex - 1);
+  } else if (event.key === "Enter" && activeSpotlightIndex >= 0) {
+    event.preventDefault();
+    activateSpotlightItem(activeSpotlightIndex);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeSpotlight(true);
+  }
+});
+spotlightDialog?.addEventListener("click", (event) => {
+  if (event.target === spotlightDialog) closeSpotlight(true);
+});
+spotlightDialog?.addEventListener("close", () => {
+  spotlightTrigger?.setAttribute?.("aria-expanded", "false");
+  spotlightInput?.setAttribute?.("aria-expanded", "false");
+  if (spotlightReturnFocus && typeof spotlightReturnFocus.focus === "function") {
+    spotlightReturnFocus.focus({preventScroll: true});
+  }
+  spotlightReturnFocus = null;
+  maybeAutoReload();
+});
+shortcutClose?.addEventListener("click", () => shortcutDialog?.close?.());
+shortcutReset?.addEventListener("click", () => {
+  recordingShortcutId = "";
+  saveShortcuts(typeof DEFAULT_SHORTCUTS === "object" ? DEFAULT_SHORTCUTS : {});
+  setShortcutFeedback("Keyboard shortcuts reset to defaults.");
+  renderShortcutList();
+});
+shortcutDialog?.addEventListener("click", (event) => {
+  if (event.target === shortcutDialog) shortcutDialog.close?.();
+});
+shortcutDialog?.addEventListener("close", () => {
+  recordingShortcutId = "";
+  if (shortcutReturnFocus && typeof shortcutReturnFocus.focus === "function") {
+    shortcutReturnFocus.focus({preventScroll: true});
+  }
+  shortcutReturnFocus = null;
+  maybeAutoReload();
+});
+renderShortcutTrigger();
+
 document.addEventListener("keydown", (event) => {
+  if (recordingShortcutId && shortcutDialog?.open) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      recordingShortcutId = "";
+      setShortcutFeedback("Shortcut edit canceled.");
+      renderShortcutList();
+      return;
+    }
+    const combo = typeof shortcutFromEvent === "function" ? shortcutFromEvent(event) : "";
+    if (!combo) return;
+    event.preventDefault();
+    const conflict = SHORTCUT_DEFINITIONS.find((def) => def.id !== recordingShortcutId && shortcuts[def.id] === combo);
+    if (conflict) {
+      setShortcutFeedback(combo + " is already assigned to " + conflict.label + ".", true);
+      return;
+    }
+    const targetDef = SHORTCUT_DEFINITIONS.find((def) => def.id === recordingShortcutId);
+    saveShortcuts({...shortcuts, [recordingShortcutId]: combo});
+    recordingShortcutId = "";
+    setShortcutFeedback((targetDef?.label || "Shortcut") + " updated to " + combo + ".");
+    renderShortcutList();
+    return;
+  }
+  if (typeof shortcutMatchesEvent === "function" && shortcutMatchesEvent(shortcuts.spotlight, event)) {
+    event.preventDefault();
+    runShortcutAction("spotlight");
+    return;
+  }
   if (document.querySelector("dialog[open]")) return;
+  if (typeof shortcutMatchesEvent === "function") {
+    const editable = event.target && typeof event.target.closest === "function"
+      && Boolean(event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])"));
+    for (const def of SHORTCUT_DEFINITIONS) {
+      if (def.id === "spotlight") continue;
+      if (shortcutMatchesEvent(shortcuts[def.id], event)) {
+        if (editable && !event.altKey && !event.ctrlKey && !event.metaKey) continue;
+        event.preventDefault();
+        runShortcutAction(def.id);
+        return;
+      }
+    }
+  }
   if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing
       || event.keyCode === 229 || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
   if (commandList.hidden) return;

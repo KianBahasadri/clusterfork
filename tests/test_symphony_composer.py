@@ -1816,6 +1816,176 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(res["resumedState"], "running")
         self.assertTrue(res["outcomeHiddenAfterResume"])
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_spotlight_command_bar_and_shortcut_menu_rebind_conflict_and_reset(self):
+        web = Path(__file__).resolve().parents[1] / "symphony/web"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+const docListeners = {};
+const makeNode = (tag = "div", id = "") => {
+  const node = {
+    tag, id, tagName: tag.toUpperCase(), nodeType: 1, textContent: "", innerHTML: "", value: "",
+    hidden: false, disabled: false, open: false, dataset: {}, style: {setProperty() {}},
+    listeners: {}, children: [], get childNodes() { return this.children; },
+    className: "", scrollTop: 0, clientHeight: 200, offsetTop: 0, offsetHeight: 36,
+    classList: {
+      add(...c) { node.className = [...new Set([...(node.className ? node.className.split(" ") : []), ...c])].join(" "); },
+      remove(...c) { node.className = (node.className || "").split(" ").filter((x) => !c.includes(x)).join(" "); },
+      toggle(c, on) { if (on) this.add(c); else this.remove(c); },
+    },
+    addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    setAttribute(n, v) { this[n] = String(v); }, removeAttribute(n) { delete this[n]; },
+    toggleAttribute() {}, focus() { doc.activeElement = this; }, setSelectionRange() {},
+    showModal() { this.open = true; },
+    close() { this.open = false; (this.listeners.close || []).forEach((h) => h()); },
+    contains() { return false; }, closest() { return makeNode("aside"); },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (n) => {
+        for (const c of n.children || []) {
+          if (sel.startsWith(".") && (c.className || "").split(" ").includes(sel.slice(1))) out.push(c);
+          visit(c);
+        }
+      };
+      visit(this);
+      return out;
+    },
+  };
+  return node;
+};
+const doc = {
+  activeElement: null,
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  createTextNode(text) { return {nodeType: 3, textContent: text}; },
+  querySelector(sel) {
+    if (sel === "main") return this.getElementById("main");
+    if (sel === "dialog[open]") {
+      for (const n of nodes.values()) {
+        if (n.id.endsWith("-dialog") && n.open) return n;
+      }
+      return null;
+    }
+    return null;
+  },
+  querySelectorAll() { return []; },
+  addEventListener(t, h) { (docListeners[t] ||= []).push(h); },
+};
+const storage = new Map();
+const localStorage = {
+  getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem(k, v) { storage.set(k, String(v)); },
+};
+const statusPosts = [];
+const fetch = async (path, options = {}) => {
+  if (path === "/api/issue-status") {
+    statusPosts.push(JSON.parse(options.body));
+    return {ok: true, json: async () => ({issue: "KIAN-10", state: {id: "todo", name: "Todo", type: "unstarted"}})};
+  }
+  return {ok: true, json: async () => ({content: "", html: ""})};
+};
+const ctx = vm.createContext({
+  document: doc, fetch, localStorage, navigator: {platform: "Linux"},
+  setInterval: () => 0, setTimeout, clearTimeout, console,
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+(async () => {
+  vm.runInContext(`
+    currentProjects = [
+      {id: "p1", repo: "o/one", name: "Alpha", issues: [
+        {identifier: "KIAN-10", title: "Ship feature", project: "Alpha", projectId: "p1", state: {name: "Backlog", type: "backlog", color: "#999"}, priority: 2, priorityLabel: "High", labels: []},
+      ]},
+      {id: "p2", repo: "o/two", name: "Beta", issues: []},
+    ];
+    projectCache = new Map(currentProjects.map((p) => [p.id, p]));
+    projectRepos = new Map([["", ""], ["p1", "o/one"], ["p2", "o/two"]]);
+    issueCache = new Map([["", currentProjects[0].issues], ["p1", currentProjects[0].issues], ["p2", []]]);
+    selected = ""; selectedRepo = "";
+  `, ctx);
+
+  const fireDocKey = (e) => {
+    const ev = {key: "", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, isComposing: false,
+      preventDefault() { this.defaultPrevented = true; }, ...e};
+    for (const h of docListeners.keydown || []) h(ev);
+    return ev;
+  };
+
+  // Ctrl+K opens Spotlight and focuses input.
+  fireDocKey({ctrlKey: true, key: "k"});
+  const openedByCtrlK = doc.getElementById("spotlight-dialog").open && doc.activeElement?.id === "spotlight-input";
+
+  // Filter for Beta project and press Enter to switch.
+  const input = doc.getElementById("spotlight-input");
+  input.value = "Beta";
+  input.listeners.input[0]();
+  input.listeners.keydown[0]({key: "Enter", preventDefault() {}});
+  const selectedAfterSwitch = vm.runInContext("selected", ctx);
+
+  // Switch back to All, open Spotlight, filter for Start KIAN-10, press Enter.
+  ctx.selectProject("");
+  fireDocKey({ctrlKey: true, key: "k"});
+  input.value = "KIAN-10";
+  input.listeners.input[0]();
+  input.listeners.keydown[0]({key: "Enter", preventDefault() {}});
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Open Keyboard Shortcuts from Spotlight, test conflict rejection, valid rebind, trigger, and reset.
+  fireDocKey({ctrlKey: true, key: "k"});
+  input.value = "Keyboard shortcuts";
+  input.listeners.input[0]();
+  input.listeners.keydown[0]({key: "Enter", preventDefault() {}});
+  const shortcutDialogOpen = doc.getElementById("shortcut-dialog").open;
+  const editBtns = doc.getElementById("shortcut-list").querySelectorAll(".shortcut-edit-btn");
+  const configBtn = editBtns.find((b) => b.dataset.shortcutId === "config");
+  configBtn.listeners.click[0]();
+  // Try assigning conflicting Mod+K (already used by spotlight)
+  fireDocKey({ctrlKey: true, key: "k"});
+  const conflictErr = doc.getElementById("shortcut-feedback").textContent;
+  // Assign Mod+P to config
+  fireDocKey({ctrlKey: true, key: "p"});
+  const savedBinding = JSON.parse(localStorage.getItem("symphony.shortcuts")).config;
+  // Close shortcut dialog and press Ctrl+P to open Config
+  doc.getElementById("shortcut-close").listeners.click[0]();
+  fireDocKey({ctrlKey: true, key: "p"});
+  const configOpenedByCustom = doc.getElementById("config-dialog").open;
+  doc.getElementById("config-close").listeners.click[0]();
+
+  // Reset defaults
+  ctx.openShortcutDialog();
+  doc.getElementById("shortcut-reset").listeners.click[0]();
+  const resetBinding = JSON.parse(localStorage.getItem("symphony.shortcuts")).config;
+
+  console.log(JSON.stringify({
+    openedByCtrlK, selectedAfterSwitch, statusPosts, shortcutDialogOpen,
+    conflictErr, savedBinding, configOpenedByCustom, resetBinding,
+  }));
+})();
+"""
+        run = subprocess.run(
+            ["node", "-e", probe, str(web / "panes.js"), str(web / "app.js")],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertTrue(res["openedByCtrlK"])
+        self.assertEqual(res["selectedAfterSwitch"], "p2")
+        self.assertEqual(res["statusPosts"], [{"issue": "KIAN-10", "state": "Todo"}])
+        self.assertTrue(res["shortcutDialogOpen"])
+        self.assertIn("already assigned", res["conflictErr"])
+        self.assertEqual(res["savedBinding"], "Mod+P")
+        self.assertTrue(res["configOpenedByCustom"])
+        self.assertEqual(res["resetBinding"], "Alt+,")
+
 
 if __name__ == "__main__":
     unittest.main()

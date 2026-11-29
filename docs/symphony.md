@@ -107,8 +107,13 @@ phase/tier badge.
 
 Click an issue card to open its details in a modal (Issue tab and on-demand
 Execution tab). On the Issue tab, click the workflow status control in
-Properties to change an issue's Linear state directly (`POST /api/issue-status`),
-blocked while a worker is actively running that issue. Details preload in the background (at most two at once) and
+Properties to change an issue's Linear state directly (`POST /api/issue-status`,
+accepting `stateId` or `state` name), blocked while a worker is actively running
+that issue. Press `Ctrl+K` (`Cmd+K` on macOS) or click **Commands** in the
+header to open the Spotlight command bar for switching projects, starting
+Backlog/Unsure issues (`Todo`), running core actions, and opening the
+**Keyboard shortcuts** dialog (view, rebind with conflict checks in
+`localStorage`, or reset defaults). Details preload in the background (at most two at once) and
 share a versioned private cache keyed by `updatedAt`. Linear uploads stream
 through Symphony using server-side credentials. The Execution tab refreshes live
 while open and shows tracked stage totals, worker attempts, bounded redacted
@@ -133,7 +138,8 @@ state (exact or case-insensitive match) and is refused while a worker is
 actively running that issue.
 
 Type `/` to see commands: `/run `, `/stats`, `/model `, `/new`, `/compact`,
-`/status`, `/mcp`, `/interrupt`, `/login`, `/continue`, and `/retry `. Enter
+`/status`, `/mcp`, `/thinking`, `/show-thinking`, `/show-tools`, `/interrupt`,
+`/login`, `/continue`, and `/retry `. Enter
 sends a message, Shift+Enter inserts a newline, and Up recalls previous inputs.
 Paste up to four PNG, JPEG, or WebP images (5 MiB each, 10 MiB total); accepted
 images are saved on the Symphony data volume and passed as file paths for the

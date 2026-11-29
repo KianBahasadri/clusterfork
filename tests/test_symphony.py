@@ -1657,6 +1657,14 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(app.runner.issue_refresh.is_set())
         update.assert_awaited_once_with("issue-uuid", stateId="todo")
 
+        with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos), \
+             patch.object(app.linear, "issue", new_callable=AsyncMock, return_value=live_issue), \
+             patch.object(app.linear, "team_context", new_callable=AsyncMock, return_value=TEAM), \
+             patch.object(app.linear, "update", new_callable=AsyncMock, return_value=updated_issue) as update_by_name:
+            res_by_name = await app.update_issue_status({"issue": ISSUE, "state": "Todo"})
+        self.assertEqual(res_by_name["state"]["id"], "todo")
+        update_by_name.assert_awaited_once_with("issue-uuid", stateId="todo")
+
         with self.assertRaisesRegex(ValueError, "Unknown Linear workflow state"):
             with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos), \
                  patch.object(app.linear, "issue", new_callable=AsyncMock, return_value=live_issue), \

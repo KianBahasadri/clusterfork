@@ -249,3 +249,84 @@ function executionAttemptTotal(worker, unavailable) {
   }
   return {value: "Not recorded", detail: "No worker attempt records were captured."};
 }
+
+const DEFAULT_SHORTCUTS = {
+  spotlight: "Mod+K",
+  shortcuts: "Alt+/",
+  config: "Alt+,",
+  "toggle-backlog": "Alt+[",
+  "toggle-queue": "Alt+]",
+  "focus-composer": "Alt+L",
+  "new-session": "Alt+N",
+};
+
+function normalizeShortcutKey(key) {
+  if (!key || typeof key !== "string") return "";
+  if (key === " ") return "Space";
+  if (key.length === 1) return key.toUpperCase();
+  const allowed = new Set([
+    "Escape", "Enter", "Tab", "Backspace", "Delete", "Space",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+  ]);
+  return allowed.has(key) ? key : "";
+}
+
+function shortcutFromEvent(event) {
+  if (!event || event.isComposing) return "";
+  if (["Control", "Meta", "Alt", "Shift"].includes(event.key)) return "";
+  const key = normalizeShortcutKey(event.key);
+  if (!key) return "";
+  const isFn = /^F(?:[1-9]|1[0-2])$/.test(key);
+  const hasMod = Boolean(event.ctrlKey || event.metaKey);
+  const hasAlt = Boolean(event.altKey);
+  if (!hasMod && !hasAlt && !isFn) return "";
+  const parts = [];
+  if (hasMod) parts.push("Mod");
+  if (hasAlt) parts.push("Alt");
+  if (event.shiftKey && (key.length > 1 || /[A-Z]/.test(key))) parts.push("Shift");
+  parts.push(key);
+  return parts.join("+");
+}
+
+function shortcutMatchesEvent(binding, event) {
+  if (!binding || typeof binding !== "string" || !event || event.isComposing) return false;
+  const tokens = binding.split("+").filter(Boolean);
+  if (!tokens.length) return false;
+  const key = tokens[tokens.length - 1];
+  const mods = new Set(tokens.slice(0, -1));
+  const wantMod = mods.has("Mod");
+  const wantAlt = mods.has("Alt");
+  const wantShift = mods.has("Shift");
+  const hasMod = Boolean(event.ctrlKey || event.metaKey);
+  if (hasMod !== wantMod || Boolean(event.altKey) !== wantAlt) return false;
+  const eventKey = normalizeShortcutKey(event.key);
+  if (eventKey !== key) return false;
+  // For punctuation keys like "/" or ",", Shift may differ across layouts; only enforce Shift for letters/named keys.
+  if (key.length > 1 || /[A-Z]/.test(key)) {
+    if (Boolean(event.shiftKey) !== wantShift) return false;
+  }
+  return true;
+}
+
+function formatShortcutParts(binding, isApple = false) {
+  if (!binding || typeof binding !== "string") return [];
+  return binding.split("+").filter(Boolean).map((part) => {
+    if (part === "Mod") return isApple ? "⌘" : "Ctrl";
+    if (part === "Alt") return isApple ? "⌥" : "Alt";
+    if (part === "Shift") return isApple ? "⇧" : "Shift";
+    return part;
+  });
+}
+
+function resolveShortcuts(overrides) {
+  const result = {...DEFAULT_SHORTCUTS};
+  if (overrides && typeof overrides === "object") {
+    for (const [id, value] of Object.entries(overrides)) {
+      if (Object.hasOwn(DEFAULT_SHORTCUTS, id) && typeof value === "string" && value.trim()) {
+        result[id] = value.trim();
+      }
+    }
+  }
+  return result;
+}

@@ -713,9 +713,13 @@ class Symphony:
         return {"approved": issue_id, "repo": repo}
 
     async def update_issue_status(self, body):
-        if (not isinstance(body, dict) or set(body) != {"issue", "stateId"}
-                or not isinstance(body["issue"], str) or not ISSUE_ID.fullmatch(body["issue"])
-                or not isinstance(body["stateId"], str) or not body["stateId"].strip()):
+        if (not isinstance(body, dict)
+                or not isinstance(body.get("issue"), str) or not ISSUE_ID.fullmatch(body["issue"])):
+            raise ValueError("Expected an issue identifier and target state.")
+        keys = set(body)
+        if keys == {"issue", "state"} and isinstance(body["state"], str) and body["state"].strip():
+            return await self.set_issue_state(body["issue"], body["state"])
+        if keys != {"issue", "stateId"} or not isinstance(body["stateId"], str) or not body["stateId"].strip():
             raise ValueError("Expected an issue identifier and target stateId.")
         issue_id = body["issue"]
         state_id = body["stateId"].strip()
