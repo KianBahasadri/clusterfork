@@ -34,7 +34,7 @@ from symphony.antigravity import (
 from symphony.execution import execution_payload
 from symphony.mcp_bridge import handle_message as mcp_handle_message
 from symphony.runner import (
-    AGENTS_BYTES, BusyError, NOTES_LINES, Runner,
+    AGENTS_BYTES, BusyError, ESCALATION_MODEL as RUNNER_ESCALATION_MODEL, NOTES_LINES, Runner,
     install_agent_instructions, shared_agents, worker_prompt,
 )
 from symphony.services import (
@@ -320,8 +320,12 @@ if prompt == "/compact":
     }), flush=True)
     sys.exit(0)
 
+step_usage = json.loads(os.environ["FIXTURE_AGY_STEP_USAGE"]) if os.environ.get("FIXTURE_AGY_STEP_USAGE") else None
 print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Hello "}}), flush=True)
-print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "world"}}), flush=True)
+second_step = {"step_type": "agent_response", "text_delta": "world"}
+if step_usage is not None:
+    second_step["usage"] = step_usage
+print(json.dumps({"event": "step_update", "step_update": second_step}), flush=True)
 print(json.dumps({
     "event": "result",
     "result": {
@@ -735,6 +739,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved_cfg["mcpServers"]["symphony"]["args"], ["-m", "symphony.mcp_bridge"])
 
         # Tool schemas enforce strict validation.
+        self.assertEqual(ESCALATION_MODEL, "gemini-4-hydrogen-high")
+        self.assertEqual(RUNNER_ESCALATION_MODEL, "gemini-4-hydrogen-high")
         tools = {tool["name"]: tool for tool in TOOLS}
         self.assertEqual(tools["create_issue"]["inputSchema"], CREATE_ISSUE_SCHEMA)
         self.assertEqual(tools["enqueue_task"]["inputSchema"], ENQUEUE_TASK_SCHEMA)
@@ -756,6 +762,24 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
                 await app.tool(name, args)
         with self.assertRaisesRegex(ValueError, "Unknown tool"):
             await app.tool("missing_tool", {})
+
+    async def test_antigravity_context_usage_defaults_tracks_steps_and_persists(self):
+        self.seed_agy_token()
+        app = self.app()
+        await app.coordinator.connect()
+        self.assertEqual(app.coordinator.status(REPO)["contextUsed"], 0)
+        step_usage = json.dumps({"input_tokens": 20_000, "cache_read_tokens": 230_000, "output_tokens": 10_000})
+        with patch.dict(os.environ, {"FIXTURE_AGY_STEP_USAGE": step_usage}):
+            await app.coordinator.respond(REPO, "Check context", self.repo)
+        self.assertEqual(app.coordinator.status(REPO)["contextUsed"], 26)
+        self.assertEqual(self.runner.thread(REPO)["context_used"], 26)
+
+        restarted = Antigravity(self.runner, app.tool, home_dir=self.home)
+        await restarted.connect()
+        self.assertEqual(restarted.status(REPO)["contextUsed"], 26)
+
+        await restarted.new_session(REPO)
+        self.assertEqual(restarted.status(REPO)["contextUsed"], 0)
 
     async def test_antigravity_headless_oauth_login_cancel_and_logout_preserve_threads(self):
         app = self.app()

@@ -2,7 +2,7 @@
 
 Symphony runs a per-repository **Antigravity CLI (`agy`)** coordinator alongside a
 zero-ceremony, sequential 2-tier coding pipeline (**DeepSeek-V4.1-Flash** via
-OpenCode Go with automatic escalation to **Gemini 4 Hydrogen XHigh** via `agy`),
+OpenCode Go with automatic escalation to **Gemini 4 Hydrogen High** via `agy`),
 while retaining cross-repository read and planning access across mapped projects.
 Each Linear project needs a GitHub repository URL in its description or external
 links. Repositories are cloned on first use. Projects that link to the same
@@ -223,7 +223,7 @@ or oversized shared file prevents startup or appears as a viewer error.
    `check_failed`, `worker_error`, or `blocked`), Symphony cold-resets the
    worktree to `origin/main`, builds a compact failure receipt (`git diff --stat`
    + redacted `worker.log` tail + trigger), and runs one fresh headless
-   `agy --model gemini-4-hydrogen-xhigh` worker (20-minute timeout, secrets
+   `agy --model gemini-4-hydrogen-high` worker (20-minute timeout, secrets
    stripped). Two guards protect quota:
    - If Antigravity is signed out, has an active usage error, or either `5h` or
      `weekly` quota is at `<= 20%` remaining (80% guard), auto-escalation is

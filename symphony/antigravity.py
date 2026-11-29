@@ -24,7 +24,7 @@ from .runner import BusyError
 
 
 DEFAULT_CHAT_MODEL = "gemini-4-neon-high"
-ESCALATION_MODEL = "gemini-4-hydrogen-xhigh"
+ESCALATION_MODEL = "gemini-4-hydrogen-high"
 LOGIN_MODEL = "gemini-4-hydrogen-low"
 ESCALATION_QUOTA_MIN_LEFT = 20
 QUOTA_WINDOWS = ("5h", "weekly")
@@ -236,6 +236,34 @@ def _code_assist_post(path, token, body):
 
 def partner_model(model):
     return model.lower().startswith(("claude-", "gpt-"))
+
+
+def model_context_window(model):
+    name = str(model or "").lower()
+    if name.startswith("claude-"):
+        return 200_000
+    if name.startswith("gpt-"):
+        return 128_000
+    return 1_000_000
+
+
+def _context_percent(usage, model):
+    if not isinstance(usage, dict):
+        return None
+    def _num(key):
+        val = usage.get(key)
+        return (int(val) if isinstance(val, (int, float)) and not isinstance(val, bool)
+                and math.isfinite(val) and val >= 0 else 0)
+    window = _num("context_window") or _num("max_context_tokens") or model_context_window(model)
+    if window <= 0:
+        return None
+    has_tokens = any(key in usage for key in ("input_tokens", "cache_read_tokens", "output_tokens",
+                                              "thinking_tokens", "total_tokens"))
+    if not has_tokens:
+        return None
+    tokens = _num("input_tokens") + _num("cache_read_tokens") + _num("output_tokens") + _num("thinking_tokens")
+    used = max(tokens, _num("total_tokens"))
+    return max(0, min(100, int(round(used * 100 / window))))
 
 
 def fetch_code_assist_quota(token):
@@ -639,11 +667,18 @@ class Antigravity:
             }
         name = self.current_model()
         display = self.models.get(name, name)
+        context_pct = self.context_usages.get(repo)
+        if context_pct is None:
+            saved = self.runner.thread(repo)
+            if isinstance(saved, dict):
+                context_pct = saved.get("context_used")
+        if context_pct is None:
+            context_pct = 0
         return {
             "model": display,
             "account": self.account_info.get("email", ""),
             "effort": "",
-            "contextUsed": self.context_usages.get(repo),
+            "contextUsed": context_pct,
             "rateLimits": self.model_rate_limits(name),
             "turnTiming": self.turn_timings.get(repo, {}),
             "models": dict(self.models),
@@ -1106,6 +1141,7 @@ class Antigravity:
             raise
         self.active_procs[repo] = process
         result_payload = None
+        step_context_pct = None
         stderr_chunks = []
 
         async def _drain_stderr():
@@ -1135,6 +1171,11 @@ class Antigravity:
                         delta = step.get("text_delta") or ""
                         if delta:
                             self.streams[repo] = self.streams.get(repo, "") + delta
+                    pct = _context_percent(step.get("usage"), chosen_model)
+                    if pct is not None:
+                        step_context_pct = pct
+                        self.context_usages[repo] = pct
+                        self.runner.save_thread_context(repo, pct)
                 elif kind == "result":
                     result_payload = event.get("result") or event
             exit_code = await process.wait()
@@ -1161,10 +1202,12 @@ class Antigravity:
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
         if isinstance(result_payload, dict):
             new_conv = result_payload.get("conversation_id") or conv_id
-            if new_conv:
-                self.runner.save_thread(repo, new_conv, TOOLS_HASH, self.context_usages.get(repo))
             usage = result_payload.get("usage")
             if isinstance(usage, dict):
+                if step_context_pct is None:
+                    pct = _context_percent(usage, chosen_model)
+                    if pct is not None:
+                        self.context_usages[repo] = pct
                 extracted = {}
                 for key in ("input_tokens", "output_tokens", "total_tokens"):
                     val = usage.get(key)
@@ -1174,6 +1217,8 @@ class Antigravity:
                     previous = self.turn_token_usage.get(repo, {})
                     self.turn_token_usage[repo] = {key: previous.get(key, 0) + extracted.get(key, 0)
                                                    for key in previous.keys() | extracted.keys()}
+            if new_conv:
+                self.runner.save_thread(repo, new_conv, TOOLS_HASH, self.context_usages.get(repo))
             status = str(result_payload.get("status") or "").upper()
             if status and status != "SUCCESS":
                 error_msg = str(result_payload.get("error") or stderr_text or f"Antigravity turn failed ({status}).")

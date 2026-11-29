@@ -25,7 +25,7 @@ ESCALATION_TIMEOUT_SECONDS = 1200
 NOTES_LINES = 120
 NOTES_BYTES = 24000
 WORKER_MODEL = "opencode-go/deepseek-v4.1-flash#max"
-ESCALATION_MODEL = "gemini-4-hydrogen-xhigh"
+ESCALATION_MODEL = "gemini-4-hydrogen-high"
 WORKER_CONFIG = {
     "permissions": [
         {"action": "shell", "resource": "git push *", "effect": "deny"},
@@ -1282,7 +1282,7 @@ class Runner:
             await self.park(issue, f"Paused on OpenCode Go provider error: {reason}", trigger=trigger)
             return
 
-        # --- Tier 2: Auto-Escalation to Antigravity (gemini-4-hydrogen-xhigh, 20m cap) ---
+        # --- Tier 2: Auto-Escalation to Antigravity (gemini-4-hydrogen-high, 20m cap) ---
         if self.escalator is None:
             await self.park(issue, f"Flash failed ({trigger}): {reason}", trigger=trigger)
             return

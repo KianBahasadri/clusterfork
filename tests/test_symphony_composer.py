@@ -339,6 +339,79 @@ console.log(JSON.stringify({hidden: el.hidden, text: el.textContent}));
         self.assertEqual(json.loads(run.stdout), {"hidden": False, "text": "Context 0% used"})
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_urgent_priority_icon_is_distinct_from_blocked_and_parked(self):
+        root = Path(__file__).resolve().parents[1] / "symphony/web"
+        html = (root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="lucide-zap"', html)
+        self.assertIn('id="lucide-octagon-alert"', html)
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+function makeNode(tag) {
+  return {
+    tag, id: "", textContent: "", hidden: false, dataset: {}, style: {setProperty() {}},
+    attrs: {}, children: [], className: "", title: "",
+    listeners: {}, addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    classList: {add() {}, remove() {}}, querySelector() { return null; },
+    querySelectorAll() { return []; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+    toggleAttribute() {}, focus() {}, closest() { return this; },
+    append(...items) { this.children.push(...items); },
+    prepend(...items) { this.children.unshift(...items); },
+    replaceChildren(...items) { this.children = items; },
+  };
+}
+const doc = {
+  getElementById(id) {
+    if (!nodes.has(id)) { const n = makeNode("div"); n.id = id; nodes.set(id, n); }
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  querySelector() { return this.getElementById("main"); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const ctx = vm.createContext({document: doc, setInterval: () => 0, setTimeout, clearTimeout, console});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+const out = vm.runInContext(`
+  tasks = [{issue: "KIAN-2", phase: "parked"}];
+  const today = new Date();
+  const urgentCard = renderIssue({
+    identifier: "KIAN-1", title: "Urgent", priority: 1, priorityLabel: "Urgent",
+    state: {name: "Todo", type: "unstarted", color: "#fff"}, labels: [],
+  }, today);
+  const parkedCard = renderIssue({
+    identifier: "KIAN-2", title: "Parked", priority: 3, priorityLabel: "Medium",
+    state: {name: "In Progress", type: "started", color: "#fff"}, labels: [],
+  }, today);
+  function collectHrefs(node, out = []) {
+    if (!node) return out;
+    if (node.tag === "use" && node.attrs.href) out.push(node.attrs.href);
+    for (const child of node.children || []) collectHrefs(child, out);
+    return out;
+  }
+  ({
+    urgentIcon: priorityIcons[1],
+    urgentHrefs: collectHrefs(urgentCard),
+    parkedHrefs: collectHrefs(parkedCard),
+  });
+`, ctx);
+console.log(JSON.stringify(out));
+"""
+        run = subprocess.run(["node", "-e", probe, str(root / "app.js")],
+                             text=True, capture_output=True, check=False, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result["urgentIcon"], "zap")
+        self.assertNotEqual(result["urgentIcon"], "octagon-alert")
+        self.assertIn("#lucide-zap", result["urgentHrefs"])
+        self.assertNotIn("#lucide-octagon-alert", result["urgentHrefs"])
+        self.assertIn("#lucide-octagon-alert", result["parkedHrefs"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_status_displays_queued_and_running_compaction(self):
         app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
         probe = r"""
