@@ -1127,10 +1127,11 @@ class FakeNode {
     }
     return null;
   }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   querySelectorAll(selector) {
     const found = [];
     const matches = (node) => selector === "details" ? node.tag === "details"
-      : selector === ".execution-log" ? node.className.split(" ").includes("execution-log")
+      : selector.startsWith(".") ? node.className.split(" ").includes(selector.slice(1))
         : selector === "[data-view-key]" ? Boolean(node.dataset.viewKey) : false;
     const walk = (node) => {
       for (const child of node.childNodes) {

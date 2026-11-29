@@ -6,6 +6,7 @@ const detailPreloadQueue = new Set();
 let preloadingDetails = false;
 let detailRequest = 0;
 let invokingIssue = "";
+let invokingPreview = false;
 let currentIssue = null;
 let activeIssueTab = "issue";
 let executionTimer = 0;
@@ -413,7 +414,7 @@ function stopExecutionRefresh() {
   executionTimer = 0;
 }
 
-function selectIssueTab(name, focus = false) {
+function selectIssueTab(name, focus = false, showPreview = false) {
   activeIssueTab = name;
   for (const tab of issueContent.querySelectorAll(".issue-tab")) {
     const active = tab.dataset.tab === name;
@@ -426,7 +427,7 @@ function selectIssueTab(name, focus = false) {
   }
   stopExecutionRefresh();
   if (!executionNeedsLoad(name, currentIssue)) return;
-  loadExecutionPanel(currentIssue.identifier);
+  loadExecutionPanel(currentIssue.identifier, showPreview);
   executionTimer = setInterval(() => {
     if (executionShouldRefresh(issueDialog.open, activeIssueTab, currentIssue)) {
       loadExecutionPanel(currentIssue.identifier);
@@ -434,7 +435,7 @@ function selectIssueTab(name, focus = false) {
   }, 15000);
 }
 
-function renderIssueContext(issue) {
+function renderIssueContext(issue, showPreview = false) {
   currentIssue = issue;
   byId("issue-dialog-identifier").textContent = issue.identifier;
   issueTitle.textContent = issue.title;
@@ -482,7 +483,7 @@ function renderIssueContext(issue) {
   executionPanel.setAttribute("aria-labelledby", "issue-tab-execution");
   executionPanel.hidden = true;
   issueContent.replaceChildren(issueTitle, tabs, issuePanel, executionPanel);
-  selectIssueTab("issue");
+  selectIssueTab(showPreview ? "execution" : "issue", false, showPreview);
 }
 
 function executionSection(parent, title) {
@@ -718,21 +719,44 @@ function renderExecutionDiagnostics(panel, diagnostics) {
 }
 
 function renderExecution(data, panel) {
-  panel.replaceChildren();
+  let preview = panel.querySelector(".execution-preview");
+  let content = panel.querySelector(".execution-content");
+  if (!content) {
+    preview = element("section", "", "execution-section execution-preview");
+    preview.tabIndex = -1;
+    preview.setAttribute("aria-label", "Preview walkthrough");
+    content = element("div", "", "execution-content");
+    panel.replaceChildren(preview, content);
+  }
+  preview.hidden = !data.preview;
+  if (data.preview && preview.dataset.revision !== data.preview.revision) {
+    const {issue, revision} = data.preview;
+    preview.dataset.revision = revision;
+    preview.replaceChildren(element("h3", "Preview walkthrough"), previewCard(issue, revision, () => {
+      wakePoll();
+      if (issueDialog.open && currentIssue?.identifier === issue && activeIssueTab === "execution") {
+        loadExecutionPanel(issue);
+      }
+    }));
+  } else if (!data.preview && preview.dataset.revision) {
+    preview.replaceChildren();
+    delete preview.dataset.revision;
+  }
+  content.replaceChildren();
   const summary = element("div", "", "execution-summary");
   summary.append(element("h3", "Execution details"),
     element("p", "Updated " + new Date(data.generatedAt).toLocaleString([], {
       dateStyle: "medium", timeStyle: "medium"}), "muted"));
-  panel.append(summary);
-  renderExecutionStages(panel, data.stages);
-  renderExecutionBreakdown(panel, data.execution);
-  renderExecutionCi(panel, data.execution.ci);
-  renderExecutionNotes(panel, data.execution.worker);
-  renderExecutionTimeline(panel, data.execution.events);
-  renderExecutionDiagnostics(panel, data.execution.diagnostics);
+  content.append(summary);
+  renderExecutionStages(content, data.stages);
+  renderExecutionBreakdown(content, data.execution);
+  renderExecutionCi(content, data.execution.ci);
+  renderExecutionNotes(content, data.execution.worker);
+  renderExecutionTimeline(content, data.execution.events);
+  renderExecutionDiagnostics(content, data.execution.diagnostics);
 }
 
-async function loadExecutionPanel(identifier) {
+async function loadExecutionPanel(identifier, showPreview = false) {
   const panel = byId("issue-panel-execution");
   if (!panel) return;
   const request = ++executionRequest;
@@ -750,6 +774,13 @@ async function loadExecutionPanel(identifier) {
       ? captureExecutionView(panel, issueContent, getSelection(), document.activeElement) : null;
     renderExecution(data, panel);
     restoreExecutionView(panel, view, issueContent, getSelection());
+    if (showPreview) {
+      const preview = panel.querySelector(".execution-preview");
+      if (preview && !preview.hidden) {
+        preview.focus({preventScroll: true});
+        preview.scrollIntoView({block: "start"});
+      }
+    }
     panel.dataset.loaded = "true";
   } catch (error) {
     if (!executionRequestCurrent(request, executionRequest, activeIssueTab, issueDialog.open,
@@ -758,7 +789,7 @@ async function loadExecutionPanel(identifier) {
     message.setAttribute("role", "alert");
     const retry = element("button", "Try again");
     retry.type = "button";
-    retry.addEventListener("click", () => loadExecutionPanel(identifier));
+    retry.addEventListener("click", () => loadExecutionPanel(identifier, showPreview));
     panel.replaceChildren(message, retry);
   } finally {
     if (request === executionRequest) panel.setAttribute("aria-busy", "false");
@@ -766,7 +797,7 @@ async function loadExecutionPanel(identifier) {
 }
 
 
-async function openIssue(identifier) {
+async function openIssue(identifier, showPreview = false) {
   const request = ++detailRequest;
   stopExecutionRefresh();
   executionRequest++;
@@ -774,6 +805,7 @@ async function openIssue(identifier) {
   currentIssue = null;
   if (!issueDialog.open) {
     invokingIssue = identifier;
+    invokingPreview = showPreview;
     issueDialog.showModal();
   }
   byId("issue-dialog-identifier").textContent = identifier;
@@ -787,14 +819,14 @@ async function openIssue(identifier) {
   issueContent.replaceChildren(issueTitle, loading);
   try {
     const issue = await loadIssueDetails(identifier);
-    if (request === detailRequest) renderIssueContext(issue);
+    if (request === detailRequest) renderIssueContext(issue, showPreview);
   } catch (error) {
     if (request !== detailRequest) return;
     const message = element("p", error.message, "detail");
     message.setAttribute("role", "alert");
     const retry = element("button", "Try again");
     retry.type = "button";
-    retry.addEventListener("click", () => openIssue(identifier));
+    retry.addEventListener("click", () => openIssue(identifier, showPreview));
     issueContent.replaceChildren(issueTitle, message, retry);
   } finally {
     if (request === detailRequest) issueContent.setAttribute("aria-busy", "false");
@@ -804,7 +836,7 @@ async function openIssue(identifier) {
 byId("issue-close").addEventListener("click", () => issueDialog.close());
 issueDialog.addEventListener("keydown", (event) => {
   if (event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
-  const controls = [...issueDialog.querySelectorAll("button:not([disabled]), a[href], summary")]
+  const controls = [...issueDialog.querySelectorAll("button:not([disabled]), textarea:not([disabled]), video[controls], a[href], summary")]
     .filter((control) => control.checkVisibility());
   const first = controls[0];
   const last = controls.at(-1);
@@ -841,7 +873,8 @@ issueDialog.addEventListener("close", () => {
   currentIssue = null;
   activeIssueTab = "issue";
   issueContent.setAttribute("aria-busy", "false");
-  const trigger = byId("issue-open-" + invokingIssue) || repos.querySelector('[aria-selected="true"]');
+  const trigger = (invokingPreview && byId("issue-walkthrough-" + invokingIssue))
+    || byId("issue-open-" + invokingIssue) || repos.querySelector('[aria-selected="true"]');
   trigger?.focus({preventScroll: true});
 });
 poll();

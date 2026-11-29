@@ -29,9 +29,10 @@ from .antigravity import Antigravity, TOOL_SPECS, is_usage_error
 from .execution import card_stage, execution_payload, history_summary
 from .issue_details import issue_details, markdown, open_asset
 from .metrics import render_metrics
+from .preview import TASK_ID_RE, byte_range, open_video
 from .runner import (
-    BusyError, LAST_STOP_OUTCOME_KEY, Runner, STOPPED_PHASES, is_linear_task, rules_state,
-    shared_agents,
+    BusyError, LAST_STOP_OUTCOME_KEY, PREVIEW_CLOSE_PHASES, Runner, STOPPED_PHASES,
+    is_linear_task, rules_state, shared_agents,
 )
 from .services import (
     CLOSED_STATES, ISSUE_ID, CreatedIssueError, Linear, estimate_scale, proposed_plan, with_plan,
@@ -52,6 +53,7 @@ BODY_LIMIT = 14 * 1024 * 1024
 DRAIN_BODY_LIMIT = 1024
 CONFIG_BODY_LIMIT = 8192
 APPROVE_BODY_LIMIT = 1024
+PREVIEW_BODY_LIMIT = 24576
 TOOL_BODY_LIMIT = 256 * 1024
 TEXT_LIMIT = 23000
 ISSUE_TITLE_LIMIT = 255
@@ -65,7 +67,7 @@ IMAGE_MAGIC = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
 IMAGE_CONTENT_TYPES = {extension: mime for mime, extension in IMAGE_TYPES.items()}
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-    "img-src 'self' https: data: blob:; base-uri 'none'; frame-ancestors 'none'"
+    "img-src 'self' https: data: blob:; media-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
 ISSUE_REFRESH_SECONDS = 300
 ISSUE_RETRY_SECONDS = 30
@@ -385,11 +387,12 @@ class Symphony:
             for project in snapshot
             for issue in project.get("issues") or []
         }
-        placeholders = ", ".join("?" for _ in STOPPED_PHASES)
+        placeholders = ", ".join("?" for _ in PREVIEW_CLOSE_PHASES)
         stopped = [
             row for row in self.runner.rows(
-                f"SELECT issue, project FROM tasks WHERE phase IN ({placeholders})",
-                STOPPED_PHASES,
+                f"""SELECT issue, project FROM tasks WHERE phase IN ({placeholders})
+                    OR (phase='queued' AND preview=1 AND attempts>0)""",
+                PREVIEW_CLOSE_PHASES,
             )
             if is_linear_task(row) and row["issue"] not in snapshot_issues
         ]
@@ -402,6 +405,7 @@ class Symphony:
             if (live.get("state") or {}).get("type") in CLOSED_STATES:
                 closed_issues.add(row["issue"])
         self.runner.clear_closed_tasks(closed_issues)
+        self.runner.start_preview_cleanup()
         if self.runner.rows("SELECT 1 FROM tasks WHERE phase='queued' LIMIT 1"):
             self.runner.wake.set()
 
@@ -454,7 +458,26 @@ class Symphony:
         if row is None:
             raise ValueError(f"{identifier} is not in the current issue list.")
         history = await self.history_for(row, fetch_missing=True)
-        return execution_payload(identifier, row, history, self.runner)
+        result = execution_payload(identifier, row, history, self.runner)
+        result["preview"] = self.preview_details(identifier)
+        return result
+
+    def preview_details(self, issue):
+        rows = self.runner.rows("SELECT preview_revision FROM tasks WHERE issue=? AND phase='preview'", (issue,))
+        if not rows or not rows[0]["preview_revision"]:
+            return None
+        return {"issue": issue, "revision": rows[0]["preview_revision"]}
+
+    async def preview_video(self, issue, revision):
+        if not TASK_ID_RE.fullmatch(issue) or self.preview_details(issue) != {"issue": issue, "revision": revision}:
+            raise ValueError("Preview not found.")
+        return open_video(self.runner.directory, issue)
+
+    async def preview_action(self, body):
+        if (not isinstance(body, dict) or not {"issue", "revision", "action"} <= set(body)
+                <= {"issue", "revision", "action", "feedback"}):
+            raise ValueError("Expected a task, preview revision and action.")
+        return self.runner.preview_action(body["issue"], body["revision"], body["action"], body.get("feedback"))
 
     def mapped_project(self, project_id):
         for repo, projects in self.repos.items():
@@ -1152,6 +1175,7 @@ class Symphony:
         task_issues = {task.get("issue") for task in tasks if isinstance(task, dict) and task.get("issue")}
         raw_waiting = self.runner.waiting_plan_repos(backlog_by_repo, task_issues) if backlog_by_repo else set()
         waiting_repos = raw_waiting if isinstance(raw_waiting, set) else set()
+        waiting_repos.update(task["repo"] for task in tasks if task["repo"] and task["phase"] == "preview")
         all_status_repos = stopped_repos | worker_repos | coord_repos | waiting_repos
         work_by_repo = {}
         repo_work_detail = {}
@@ -1445,12 +1469,15 @@ class Symphony:
             raise ValueError("Images cannot be sent with slash commands.")
         if command == "/login":
             await self.start_antigravity_login()
-        elif command == "/run":
+        elif command in {"/run", "/preview"}:
             if not repo:
                 raise ValueError("Select a project before running an ad-hoc task.")
             if not argument.strip():
-                raise ValueError("Enter a task after /run.")
-            self.runner.enqueue_adhoc(repo, argument.strip())
+                raise ValueError(f"Enter a task after {command}.")
+            if command == "/preview":
+                self.runner.enqueue_adhoc(repo, argument.strip(), preview=True)
+            else:
+                self.runner.enqueue_adhoc(repo, argument.strip())
         elif command == "/stats":
             self.runner.chat("system", self.runner.stats(), repo=repo)
         elif command == "/new":
@@ -1498,7 +1525,7 @@ class Symphony:
             self.runner.retry(argument)
         elif command.startswith("/"):
             raise ValueError(
-                "Available commands: /run, /stats, /login, /new, /compact, /status, /mcp, /model, "
+                "Available commands: /run, /preview, /stats, /login, /new, /compact, /status, /mcp, /model, "
                 "/thinking, /show-thinking, /show-tools, /interrupt, /continue, /retry."
             )
         else:
@@ -1536,6 +1563,7 @@ class Symphony:
         while True:
             await self.runner.wake.wait()
             self.runner.wake.clear()
+            self.runner.start_preview_cleanup()
             if not self.is_holding_new_work():
                 for repo, queue in list(self.repo_queues.items()):
                     if queue and repo not in self.repo_workers:
@@ -1601,6 +1629,46 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self.close_connection = True
 
+    def serve_preview_video(self, issue, revision):
+        try:
+            stream, size = self.run_async(self.server.app.preview_video(issue, revision), timeout=5)
+        except (OSError, ValueError):
+            self.json_response({"error": "Walkthrough not found."}, 404)
+            return
+        with stream:
+            header = self.headers.get("Range")
+            try:
+                start, end = byte_range(header, size) if header is not None else (0, size - 1)
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206 if header is not None else 200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Type", "video/webm")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if header is not None:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            try:
+                self.connection.settimeout(15)
+                self.end_headers()
+                stream.seek(start)
+                remaining = end - start + 1
+                while remaining:
+                    chunk = stream.read(min(remaining, 64 * 1024))
+                    if not chunk:
+                        self.close_connection = True
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except OSError:
+                self.close_connection = True
+
     def do_GET(self):
         url = urlsplit(self.path)
         params = parse_qs(url.query, keep_blank_values=True)
@@ -1635,6 +1703,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(issue, cache_control=cache_control)
             elif url.path == "/api/execution":
                 self.json_response(self.run_async(app.execution(params.get("id", [""])[0])))
+            elif url.path == "/api/preview-video":
+                self.serve_preview_video(params.get("id", [""])[0], params.get("revision", [""])[0])
             elif url.path == "/api/agents":
                 content = shared_agents()
                 self.json_response({"content": content, "html": markdown(content)})
@@ -1690,7 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path not in {
             "/api/chat", "/api/chat/queued", "/api/chat/summarize",
-            "/api/drain", "/api/config", "/api/approve", "/api/issue-status",
+            "/api/drain", "/api/config", "/api/approve", "/api/issue-status", "/api/preview",
         }:
             self.json_response({"error": "Page not found."}, 404)
             return
@@ -1702,6 +1772,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers["Content-Length"])
             limit = (APPROVE_BODY_LIMIT if self.path in {"/api/approve", "/api/issue-status", "/api/chat/summarize"}
+                     else PREVIEW_BODY_LIMIT if self.path == "/api/preview"
                      else CONFIG_BODY_LIMIT if self.path == "/api/config"
                      else DRAIN_BODY_LIMIT if self.path == "/api/drain" else BODY_LIMIT)
             if not 0 < length <= limit:
@@ -1725,6 +1796,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/approve":
                 self.json_response(self.run_async(self.server.app.approve_plan(body)))
+                return
+            if self.path == "/api/preview":
+                self.json_response(self.run_async(self.server.app.preview_action(body)), 202)
                 return
             if self.path == "/api/issue-status":
                 self.json_response(self.run_async(self.server.app.update_issue_status(body)))

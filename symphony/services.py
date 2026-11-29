@@ -27,6 +27,7 @@ ISSUE_FIELDS = """
     state { id name type color } team { id } project { id }
 """
 ISSUE_BLOCKER_FIELDS = """
+    labels(first: 50) { nodes { name } }
     inverseRelations(first: 50) {
         nodes {
             type

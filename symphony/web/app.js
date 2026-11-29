@@ -805,6 +805,15 @@ function renderIssue(issue, today) {
   preview.append(link, heading, meta);
   const cardRow = element("div", "", "issue-card-row");
   cardRow.append(preview);
+  if (task?.phase === "preview") {
+    const open = element("button", "Open preview", "issue-walkthrough-action");
+    open.type = "button";
+    open.id = "issue-walkthrough-" + issue.identifier;
+    open.setAttribute("aria-haspopup", "dialog");
+    open.setAttribute("aria-controls", "issue-dialog");
+    open.addEventListener("click", () => openIssue(issue.identifier, true));
+    cardRow.append(open);
+  }
   if (issue.state.name === "Backlog" && !task) {
     const propose = element("button", "", "issue-plan-action");
     propose.type = "button";
@@ -1011,6 +1020,73 @@ function syncApproveButtons() {
     }
   }
   renderPendingPlanActions(containers, latestByIssue, liveIssues);
+}
+
+function previewCard(issue, revision, refresh = wakePoll) {
+  const card = element("div", "", "walkthrough-card");
+  const video = element("video", "", "walkthrough-video");
+  video.controls = true;
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "metadata";
+  video.setAttribute("aria-label", "Walkthrough for " + issue);
+  const actions = element("div", "", "walkthrough-actions");
+  const feedback = element("textarea", "", "walkthrough-feedback");
+  feedback.rows = 2;
+  feedback.maxLength = 2000;
+  feedback.placeholder = "Describe the changes you want";
+  feedback.setAttribute("aria-label", "Preview feedback");
+  const status = element("p", "", "muted walkthrough-status");
+  status.setAttribute("role", "status");
+  const actionsByName = [["approve", "Approve & merge"], ["feedback", "Request changes"], ["discard", "Discard"]];
+  for (const [action, label] of actionsByName) {
+    const button = element("button", label);
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      const text = feedback.value.trim();
+      if (action === "feedback" && !text) {
+        status.textContent = "Enter feedback to request changes.";
+        feedback.focus();
+        return;
+      }
+      for (const control of actions.children) control.disabled = true;
+      feedback.disabled = true;
+      status.textContent = "Submitting…";
+      try {
+        await api("/api/preview", {
+          method: "POST",
+          headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+          body: JSON.stringify({issue, revision, action, ...(action === "feedback" ? {feedback: text} : {})}),
+        });
+        status.textContent = "Submitted.";
+        refresh();
+      } catch (error) {
+        status.textContent = error.message;
+        feedback.disabled = false;
+        for (const control of actions.children) control.disabled = false;
+      }
+    });
+    actions.append(button);
+  }
+  const videoError = element("p", "", "muted");
+  videoError.hidden = true;
+  video.addEventListener("error", () => {
+    videoError.textContent = "Walkthrough unavailable. Request a fresh recording to review it.";
+    videoError.hidden = false;
+  });
+  video.src = "/api/preview-video?" + new URLSearchParams({id: issue, revision});
+  card.append(video, videoError, feedback, actions, status);
+  return card;
+}
+
+function syncChatPreviews() {
+  for (const box of messages.querySelectorAll?.(".message-preview") || []) {
+    const {issue, revision} = box.dataset;
+    const active = tasks.some((task) => task.issue === issue && task.phase === "preview"
+      && task.preview_revision === revision);
+    if (active && !box.firstChild) box.append(previewCard(issue, revision));
+    else if (!active && box.firstChild) box.replaceChildren();
+  }
 }
 
 async function proposePlan(issue, button) {
@@ -1899,6 +1975,12 @@ function createMessage(item) {
     actions.append(accept, err);
     entry.append(actions);
   }
+  if (item.meta?.kind === "preview") {
+    const box = element("div", "", "message-preview");
+    box.dataset.issue = item.meta.issue;
+    box.dataset.revision = item.meta.revision;
+    entry.append(box);
+  }
   if (item.images?.length) entry.append(imageGallery(item.images, "message-images"));
   return entry;
 }
@@ -2204,6 +2286,7 @@ function flushChat() {
     updateStream(next.text, next.html, next.activity);
   }
   syncApproveButtons();
+  syncChatPreviews();
   byId("welcome").hidden = shownMessageIds.size > 0 || queuedMessages.length > 0 || streamActivity.length > 0 || Boolean(stream);
   if (pendingChatScrollRepo !== null && pendingChatScrollRepo === selectedRepo) {
     const target = pendingChatScrollRepo;
@@ -2824,6 +2907,7 @@ async function poll() {
     const redrawIssues = tasksChanged || today !== issueDay;
     issueDay = today;
     tasks = state.tasks;
+    if (tasksChanged) syncChatPreviews();
     workByRepo = state.workByRepo || {};
     repoWorkDetail = state.repoWorkDetail || {};
     if (state.appearance) applyAppearance(state.appearance);
@@ -2979,6 +3063,7 @@ repos.addEventListener("keydown", (event) => {
 });
 const commands = [
   ["/run ", "Queue an ad-hoc Flash worker task"],
+  ["/preview ", "Queue a walkthrough for review before merging"],
   ["/stats", "Show Flash vs. Hydrogen escalation stats"],
   ["/model ", "Choose the Antigravity model"],
   ["/new", "Start a fresh session for this repository"],

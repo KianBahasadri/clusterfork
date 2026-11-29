@@ -387,6 +387,7 @@ main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
 .issue-preview { display: grid; flex: 1 1 0; gap: 4px; width: auto; min-width: 0; padding: 0; border: 0; text-align: left; }
 .issue-preview:hover { background: transparent; }
 .issue-preview:hover .issue-title { text-decoration: underline; text-decoration-color: var(--muted); }
+.issue-walkthrough-action { flex: none; max-width: 45%; padding-inline: 8px; font-size: .8rem; }
 .issue-plan-action {
   display: grid;
   place-items: center;
@@ -1370,6 +1371,13 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   font-weight: 600;
 }
 .execution-section { margin-top: 32px; }
+.execution-preview:not([hidden]) { margin: 16px 0 24px; scroll-margin-top: 12px; }
+.walkthrough-card { display: grid; gap: 8px; margin-top: 8px; }
+.walkthrough-video { display: block; width: 100%; max-height: 55vh; background: #000; border-radius: 6px; }
+.walkthrough-feedback { width: 100%; padding: 8px; background: var(--canvas); border: 1px solid var(--line); border-radius: 6px; resize: vertical; }
+.walkthrough-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.walkthrough-actions button:first-child { background: var(--action-primary); border-color: transparent; }
+.walkthrough-status:empty { display: none; }
 .execution-coverage { margin-bottom: 12px; }
 .execution-metrics {
   display: grid;

@@ -14,6 +14,7 @@ import time
 from uuid import uuid4
 
 from .execution import redact
+from .preview import PENDING_VIDEO, TASK_ID_RE, VIDEO_NAME, open_video, prune_videos
 from .services import (
     CLOSED_STATES, ISSUE_ID, ci_jobs, ci_runs, ci_workflows, git, proposed_plan, stop_process,
 )
@@ -53,7 +54,8 @@ AGENTS_BYTES = 32000
 SHARED_AGENTS = Path(__file__).resolve().parents[1] / "agents" / "AGENTS.md"
 ACTIVE_LOCK_PHASES = ("working", "publishing", "ci", "finishing")
 STOPPED_PHASES = ("parked", "blocked", "finish_failed")
-TASK_ID_RE = re.compile(r"(?:[A-Z][A-Z0-9]*-[0-9]+|ADHOC-[0-9]+)\Z")
+PREVIEW_CLOSE_PHASES = (*STOPPED_PHASES, "preview", "preview_queued")
+PREVIEW_FEEDBACK_LIMIT = 2000
 MANUAL_PAUSE_KEY = "manual_pause"
 MANUAL_PAUSE_MODES = {"", "paused", "hard_stopped"}
 LAST_STOP_OUTCOME_KEY = "last_stop_outcome"
@@ -76,7 +78,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     revision TEXT, workflows TEXT, updated REAL NOT NULL,
     tier TEXT NOT NULL DEFAULT '', escalated INTEGER NOT NULL DEFAULT 0,
     trigger TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
-    priority INTEGER NOT NULL DEFAULT 2
+    priority INTEGER NOT NULL DEFAULT 2, preview INTEGER NOT NULL DEFAULT 0,
+    preview_revision TEXT NOT NULL DEFAULT '', preview_feedback TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, issue TEXT NOT NULL, detail TEXT NOT NULL,
@@ -187,6 +190,24 @@ def _cli_model(args, default=""):
     return default
 
 
+def preview_direction(row, artifacts):
+    if not row.get("preview"):
+        return ""
+    feedback = row.get("preview_feedback")
+    direction = f"\nApply this feedback to the existing preview worktree:\n{feedback}\n" if feedback else ""
+    return f"""
+{direction}
+Record a 5–15 second walkthrough of the changed UI using `/opt/symphony/bin/python` and
+Playwright's headless Chromium. Use `slow_mo` and brief pauses to show each relevant state.
+Create a browser context with `record_video_dir` in a temporary directory, close the context,
+then save `page.video` to {artifacts / PENDING_VIDEO} (WebM, at most 12 MiB).
+Use local files, mocked routes or an ephemeral server bound to 127.0.0.1 only. Bound startup,
+recording and browser interactions, and stop the server and remove temporary files when done.
+If the UI cannot run or be mocked locally, explain the missing setup and what would unblock
+it in {artifacts / 'blocked.txt'} and stop. Keep the video and temporary harness out of Git.
+"""
+
+
 def worker_prompt(row, artifacts, instruction=""):
     extra = f"\n\nAdditional direction:\n{instruction}" if instruction else ""
     return f"""Implement {row['issue']} ({row['title']}) in this Git worktree. Read and follow the repository's AGENTS.md.
@@ -201,12 +222,13 @@ Use the configured Context7 and Exa MCP tools for library docs and web search.
 For browser checks, use the preinstalled Playwright package from `/opt/symphony/bin/python` with `--no-sandbox`, `--disable-dev-shm-usage`, and `--disable-gpu`.
 
 Task:
-{row['plan']}{extra}
+{row['plan']}{extra}{preview_direction(row, artifacts)}
 """
 
 
 def escalation_prompt(row, artifacts, receipt):
-    return f"""Implement {row['issue']} ({row['title']}) in this clean Git worktree reset to origin/main.
+    base = "the existing preview branch" if row.get("preview_revision") else "origin/main"
+    return f"""Implement {row['issue']} ({row['title']}) in this clean Git worktree reset to {base}.
 Read and follow the repository's AGENTS.md. Do not push, change Linear, or open a pull request.
 You are running inside a headless Linux container (non-root, no X11/Wayland display, no host desktop systemd): adapt desktop-only AGENTS.md steps to headless equivalents when available, skip host-only side effects (live GUI reloads, desktop notifications, host service restarts), and record any remaining local-desktop verification in {artifacts / 'notes.md'}.
 You may use ephemeral user-space tools (`uv`/`uvx`, `pnpm`/`npx`, `pixi exec --spec <pkg> -- ...`) for temporary test/experiment dependencies.
@@ -216,9 +238,9 @@ If genuinely blocked by missing root/Debian-only system tooling or credentials o
 Task:
 {row['plan']}
 
-Prior Tier-1 (DeepSeek-V4.1-Flash) failure receipt (worktree has been reset cleanly to origin/main):
+Prior Tier-1 (DeepSeek-V4.1-Flash) failure receipt (worktree has been reset cleanly to {base}):
 {receipt}
-"""
+{preview_direction(row, artifacts)}"""
 
 
 def read_small(path, limit):
@@ -422,6 +444,9 @@ class Runner:
                 ("trigger", "TEXT NOT NULL DEFAULT ''"),
                 ("branch", "TEXT NOT NULL DEFAULT ''"),
                 ("priority", "INTEGER NOT NULL DEFAULT 2"),
+                ("preview", "INTEGER NOT NULL DEFAULT 0"),
+                ("preview_revision", "TEXT NOT NULL DEFAULT ''"),
+                ("preview_feedback", "TEXT"),
             ):
                 if col not in task_cols:
                     self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
@@ -1137,7 +1162,7 @@ class Runner:
     def status(self):
         return self.rows(
             """SELECT issue, repo, title, phase, tier, escalated, trigger, branch,
-                      attempts, session, check_exit, detail, revision
+                      attempts, session, check_exit, detail, revision, preview_revision
                FROM tasks WHERE phase != 'done' ORDER BY updated DESC"""
         )
 
@@ -1169,7 +1194,7 @@ class Runner:
             lines.append(f"Escalation triggers: {trigger_text}.")
         return "\n".join(lines)
 
-    def change(self, issue, event=None, *, supersede=False, notify=False, **fields):
+    def change(self, issue, event=None, *, supersede=False, notify=False, meta=None, **fields):
         fields["updated"] = time.time()
         assignments = ", ".join(f"{field}=?" for field in fields)
         with self.db:
@@ -1186,8 +1211,8 @@ class Runner:
                         phase = row["phase"]
                     self.db.execute("INSERT INTO events(issue,detail,phase) VALUES (?,?,?)", (issue, event, phase))
                 self.db.execute(
-                    "INSERT INTO chat(role,text,repo) VALUES ('worker',?,?)",
-                    (f"{issue} · {event}", row["repo"]),
+                    "INSERT INTO chat(role,text,repo,meta) VALUES ('worker',?,?,?)",
+                    (f"{issue} · {event}", row["repo"], json.dumps(meta or {})),
                 )
         self.wake.set()
 
@@ -1303,7 +1328,7 @@ class Runner:
                 await git(path, "reset", "--hard", "origin/main")
         return path
 
-    def enqueue_adhoc(self, repo, prompt, title=""):
+    def enqueue_adhoc(self, repo, prompt, title="", *, preview=False):
         clean_repo = (repo or "").strip().lower()
         clean_prompt = (prompt or "").strip()
         if not clean_repo:
@@ -1319,9 +1344,9 @@ class Runner:
             ]
             task_id = f"ADHOC-{(max(existing) + 1) if existing else 1}"
             self.db.execute(
-                """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, updated)
-                   VALUES (?,?,?,?,?,'queued',2,?)""",
-                (task_id, "", clean_repo, clean_title, clean_prompt, time.time()),
+                """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, updated, preview)
+                   VALUES (?,?,?,?,?,'queued',2,?,?)""",
+                (task_id, "", clean_repo, clean_title, clean_prompt, time.time(), preview),
             )
             self.db.execute(
                 "INSERT INTO chat(role,text,repo) VALUES ('worker',?,?)",
@@ -1335,21 +1360,23 @@ class Runner:
         closed_issues = set(closed_issues)
         if not closed_issues:
             return
-        placeholders = ", ".join("?" for _ in STOPPED_PHASES)
+        placeholders = ", ".join("?" for _ in PREVIEW_CLOSE_PHASES)
         now = time.time()
         with self.db:
             rows = self.rows(
-                f"SELECT issue, project FROM tasks WHERE phase IN ({placeholders})",
-                STOPPED_PHASES,
+                f"""SELECT issue, project, preview FROM tasks WHERE phase IN ({placeholders})
+                    OR (phase='queued' AND preview=1 AND attempts>0)""",
+                PREVIEW_CLOSE_PHASES,
             )
             for row in rows:
                 if row["issue"] not in closed_issues or not is_linear_task(row):
                     continue
-                self.db.execute(
-                    """UPDATE tasks SET phase='done', branch='', detail=?, updated=?
-                       WHERE issue=?""",
-                    (CLOSED_IN_LINEAR_DETAIL, now, row["issue"]),
-                )
+                if row["preview"]:
+                    self.db.execute("UPDATE tasks SET phase='preview_cleanup', detail=?, updated=? WHERE issue=?",
+                                    (CLOSED_IN_LINEAR_DETAIL, now, row["issue"]))
+                else:
+                    self.db.execute("UPDATE tasks SET phase='done', branch='', detail=?, updated=? WHERE issue=?",
+                                    (CLOSED_IN_LINEAR_DETAIL, now, row["issue"]))
                 self.db.execute(
                     "UPDATE events SET delivered=1 WHERE issue=? AND delivered=0",
                     (row["issue"],),
@@ -1383,7 +1410,7 @@ class Runner:
         with self.db:
             existing = {
                 row["issue"]: row
-                for row in self.db.execute("SELECT issue, project, phase FROM tasks")
+                for row in self.db.execute("SELECT issue, project, phase, preview, attempts FROM tasks")
             }
             for identifier, (project_id, repo, title, plan, priority) in live_todos.items():
                 current = existing.get(identifier)
@@ -1400,6 +1427,7 @@ class Runner:
                         """UPDATE tasks
                            SET project=?, repo=?, title=?, plan=?, phase='queued',
                                tier='', escalated=0, trigger='', branch='', detail=NULL,
+                               preview=0, preview_revision='', preview_feedback=NULL,
                                priority=?, updated=?
                            WHERE issue=?""",
                         (project_id, repo, title, plan, priority, now, identifier),
@@ -1412,12 +1440,37 @@ class Runner:
                     )
             # Remove queued Linear issues that moved out of Todo before starting.
             for identifier, row in existing.items():
-                if row["phase"] == "queued" and row["project"] and identifier not in live_todos:
+                if (row["phase"] == "queued" and row["project"] and identifier not in live_todos
+                        and not (row["preview"] and row["attempts"])):
                     self.db.execute("DELETE FROM tasks WHERE issue=?", (identifier,))
         self.clear_closed_tasks(closed_issues)
         if queued_new or (closed_issues and self.rows("SELECT 1 FROM tasks WHERE phase='queued' LIMIT 1")):
             self.wake.set()
         return queued_new
+
+    def preview_action(self, issue, revision, action, feedback=None):
+        if not isinstance(issue, str) or not TASK_ID_RE.fullmatch(issue):
+            raise ValueError("Enter a valid task ID.")
+        row = self.task(issue)
+        if row["phase"] != "preview" or revision != row["preview_revision"]:
+            raise BusyError("This preview changed. Open the latest preview and try again.")
+        if action == "feedback":
+            if not isinstance(feedback, str) or not 0 < len(feedback.strip()) <= PREVIEW_FEEDBACK_LIMIT:
+                raise ValueError(f"Enter between 1 and {PREVIEW_FEEDBACK_LIMIT:,} characters of feedback.")
+            phase, detail = "preview_queued", "Changes requested. Follow-up queued."
+            feedback = feedback.strip()
+        elif action == "approve":
+            phase, detail = "preview_queued", "Preview approved. Merge queued."
+            feedback = None
+        elif action == "discard":
+            phase, detail = "preview_cleanup", "Preview discarded."
+            feedback = None
+        else:
+            raise ValueError("Unknown preview action.")
+        self.change(issue, event=detail, phase=phase, detail=detail, preview_feedback=feedback, supersede=True)
+        if phase == "preview_cleanup":
+            self.issue_job(issue, self.retire_preview(issue))
+        return {"issue": issue, "phase": phase}
 
     def retry(self, issue):
         task_id = (issue or "").strip().upper()
@@ -1455,19 +1508,26 @@ class Runner:
         return len(self.rows("SELECT 1 FROM tasks WHERE phase='working'"))
 
     async def dispatch_queued(self):
-        if self.is_holding_dispatch() or not self.has_opencode_go_key():
+        if self.is_holding_dispatch():
             return []
         candidates = self.rows(
-            "SELECT * FROM tasks WHERE phase='queued' ORDER BY priority ASC, updated ASC, issue ASC"
+            "SELECT * FROM tasks WHERE phase IN ('queued', 'preview_queued')"
+            " ORDER BY priority ASC, updated ASC, issue ASC"
         )
+        has_key = self.has_opencode_go_key()
         dispatched = []
         claimed_repos = set()
         for row in candidates:
             issue = row["issue"]
             repo = row["repo"]
+            follow_up = row["phase"] == "preview_queued"
+            approving = follow_up and row["preview_feedback"] is None
+            if not approving and not has_key:
+                continue
             if repo in claimed_repos or self._repo_busy(repo):
                 continue
             full_plan = row["plan"]
+            preview = row["preview"]
             if is_linear_task(row):
                 try:
                     live = await self.linear.issue(issue)
@@ -1475,9 +1535,12 @@ class Runner:
                     self.change(issue, detail=f"Could not read Linear: {error}")
                     continue
                 live_state = live.get("state") or {}
-                if ((live.get("project") or {}).get("id") != row["project"]
-                        or live_state.get("name") != "Todo"
-                        or live_state.get("type") != "unstarted"):
+                todo = live_state.get("name") == "Todo" and live_state.get("type") == "unstarted"
+                started = preview and row["attempts"] and live_state.get("type") == "started"
+                if preview and live_state.get("type") in CLOSED_STATES and row["attempts"]:
+                    self.change(issue, phase="preview_cleanup", detail=CLOSED_IN_LINEAR_DETAIL, supersede=True)
+                    continue
+                if not follow_up and not started and (not todo or (live.get("project") or {}).get("id") != row["project"]):
                     # No longer Todo -> drop from queue cleanly.
                     with self.db:
                         self.db.execute("DELETE FROM tasks WHERE issue=? AND phase='queued'", (issue,))
@@ -1490,20 +1553,31 @@ class Runner:
                     continue
                 if repo in claimed_repos or self._repo_busy(repo):
                     continue
-                desc = (live.get("description") or "").strip()
-                plan_section = proposed_plan(desc)
-                full_plan = plan_section or (f"{live.get('title') or row['title']}\n\n{desc}".strip())
-                try:
-                    await self.linear.set_state(issue, "In Progress", "started")
-                    self.request_issue_refresh()
-                except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                    self.change(issue, detail=f"Could not move {issue} to In Progress: {error}")
-                    continue
+                if not follow_up and todo:
+                    desc = (live.get("description") or "").strip()
+                    plan_section = proposed_plan(desc)
+                    full_plan = plan_section or (f"{live.get('title') or row['title']}\n\n{desc}".strip())
+                    preview = preview or any(label.get("name") == "Preview"
+                                             for label in (live.get("labels") or {}).get("nodes", ()))
+                    try:
+                        await self.linear.set_state(issue, "In Progress", "started")
+                        self.request_issue_refresh()
+                    except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                        self.change(issue, detail=f"Could not move {issue} to In Progress: {error}")
+                        continue
             async with self.config_lock:
-                current = self.task(issue)
-                if current["phase"] != "queued" or repo in claimed_repos or self._repo_busy(repo):
+                current = self.rows("SELECT phase, attempts FROM tasks WHERE issue=?", (issue,))
+                if (not current or current[0]["phase"] != row["phase"]
+                        or repo in claimed_repos or self._repo_busy(repo)):
                     continue
-                attempt = current["attempts"] + 1
+                if approving:
+                    self.change(issue, phase="publishing", detail=None, check_exit=None,
+                                revision=None, workflows=None, supersede=True)
+                    self.issue_job(issue, self.publish_approved_preview(issue))
+                    claimed_repos.add(repo)
+                    dispatched.append(issue)
+                    continue
+                attempt = current[0]["attempts"] + 1
                 self.change(
                     issue,
                     event="Started Tier-1 worker (deepseek-v4.1-flash).",
@@ -1513,6 +1587,7 @@ class Runner:
                     trigger="",
                     branch="",
                     plan=full_plan,
+                    preview=preview,
                     attempts=attempt,
                     check_exit=None,
                     tree=None,
@@ -1544,7 +1619,11 @@ class Runner:
         self.active_procs[issue] = process
         self.change(issue, pid=process.pid)
         try:
-            status = await process.wait()
+            async with asyncio.timeout(30):
+                status = await process.wait()
+        except TimeoutError:
+            self.close_execution_kind(issue, "verification", detail="Verification timed out after 30 seconds.")
+            raise RuntimeError("Verification timed out after 30 seconds.") from None
         finally:
             if self.active_procs.get(issue) is process:
                 self.active_procs.pop(issue, None)
@@ -1569,19 +1648,28 @@ class Runner:
             parts.append(f"Tail of worker.log:\n{log_tail}")
         return "\n\n".join(parts)
 
-    async def _reset_worktree_clean(self, repo_path, worktree, issue, repo=None):
+    async def _reset_worktree_clean(self, repo_path, worktree, issue, repo=None, preview_revision=""):
         lock = self.cloning.setdefault(repo or str(repo_path), asyncio.Lock())
         async with lock:
-            await git(repo_path, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
-            base = await git(repo_path, "rev-parse", "origin/main")
+            if preview_revision:
+                branch = f"symphony/preview-{issue}"
+                ref = f"refs/remotes/origin/{branch}"
+                await git(repo_path, "fetch", "origin", f"+refs/heads/{branch}:{ref}")
+                head = await git(repo_path, "rev-parse", ref)
+                if head != preview_revision:
+                    raise RuntimeError(f"The remote preview branch changed: {branch}.")
+                base = await git(repo_path, "rev-parse", f"{head}^")
+            else:
+                await git(repo_path, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+                head = base = await git(repo_path, "rev-parse", "origin/main")
             if not worktree.exists():
                 worktree.parent.mkdir(parents=True, exist_ok=True)
                 branch = f"symphony/{issue}"
                 if await git(repo_path, "branch", "--list", branch):
                     await git(repo_path, "branch", "-D", branch)
-                await git(repo_path, "worktree", "add", "-b", branch, str(worktree), base)
+                await git(repo_path, "worktree", "add", "-b", branch, str(worktree), head)
             else:
-                await git(worktree, "reset", "--hard", base)
+                await git(worktree, "reset", "--hard", head)
                 await git(worktree, "clean", "-fdx")
         return base
 
@@ -1590,6 +1678,9 @@ class Runner:
         detail = (detail or "Stopped.").strip()
         row = self.task(issue)
         worktree = self.worktree(issue)
+        if row["preview"]:
+            with suppress(OSError):
+                (self.artifacts(issue) / PENDING_VIDEO).unlink(missing_ok=True)
         branch = ""
         pushed_branch = False
         if worktree.is_dir() and row.get("base") and not row.get("revision"):
@@ -1635,11 +1726,12 @@ class Runner:
                             data={"attempt": row["attempts"], "attemptId": attempt_id})
         try:
             artifacts.mkdir(parents=True, exist_ok=True)
-            for name in ("checks.sh", "blocked.txt", "notes.md"):
+            for name in ("checks.sh", "blocked.txt", "notes.md", PENDING_VIDEO):
                 (artifacts / name).unlink(missing_ok=True)
             self.mark_attempt_notes_ready(issue, attempt_id)
             repo_path = await self.checkout(row["repo"])
-            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"])
+            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
+                                                    preview_revision=row["preview_revision"])
             self.change(issue, base=base, revision=None, workflows=None)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
             await self.park(issue, str(error))
@@ -1671,6 +1763,8 @@ class Runner:
                         if status != 0:
                             trigger = "check_failed"
                             reason = f"Verification exited {status}."
+                        elif row["preview"]:
+                            self.validate_walkthrough(issue)
         except TimeoutError:
             self.close_execution_kind(issue, "worker", detail="Tier-1 Flash timed out.")
             trigger = "timeout"
@@ -1687,7 +1781,10 @@ class Runner:
         )
 
         if not trigger:
-            await self.publish(issue)
+            if row["preview"]:
+                await self.publish_preview(issue)
+            else:
+                await self.publish(issue)
             return
 
         if provider_paused:
@@ -1724,11 +1821,12 @@ class Runner:
             check_exit=None,
         )
         try:
-            for name in ("checks.sh", "blocked.txt", "notes.md"):
+            for name in ("checks.sh", "blocked.txt", "notes.md", PENDING_VIDEO):
                 (artifacts / name).unlink(missing_ok=True)
             self.mark_attempt_notes_ready(issue, esc_attempt_id)
             repo_path = await self.checkout(row["repo"])
-            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"])
+            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
+                                                    preview_revision=row["preview_revision"])
             self.change(issue, base=base)
             self.open_execution(issue, "worker", detail=f"Tier-2 escalation ({ESCALATION_MODEL}) started.",
                                 data={"attempt": esc_attempt, "attemptId": esc_attempt_id, "tier": "agy"})
@@ -1746,6 +1844,8 @@ class Runner:
                 self.change(issue, check_exit=status)
                 if status != 0:
                     raise RuntimeError(f"Verification exited {status} after escalation.")
+                if row["preview"]:
+                    self.validate_walkthrough(issue)
         except TimeoutError:
             self.close_execution_kind(issue, "worker", detail="Tier-2 escalation timed out.")
             self.finish_attempt(issue, esc_attempt_id, detail="Tier-2 escalation timed out.")
@@ -1762,7 +1862,10 @@ class Runner:
             return
 
         self.finish_attempt(issue, esc_attempt_id, detail="Tier-2 escalation passed.")
-        await self.publish(issue)
+        if row["preview"]:
+            await self.publish_preview(issue)
+        else:
+            await self.publish(issue)
 
     async def run_opencode(self, issue, args, cwd, env, log):
         repo = self._issue_repo(issue)
@@ -1814,7 +1917,88 @@ class Runner:
                 self.save_setting("paused", f"OpenCode Go: {error[:1000]}")
             raise RuntimeError((error[:1000] or f"OpenCode exited {status}.") + " See worker.log.")
 
-    async def publish(self, issue):
+    def validate_walkthrough(self, issue):
+        try:
+            stream, _ = open_video(self.directory, issue, PENDING_VIDEO)
+            stream.close()
+        except (OSError, ValueError):
+            raise RuntimeError("No valid walkthrough was recorded. Run the UI with local fixtures or mocks "
+                               "and save a Playwright WebM of at most 12 MiB.") from None
+
+    async def publish_preview(self, issue):
+        row = self.task(issue)
+        cwd, artifacts = self.worktree(issue), self.artifacts(issue)
+        branch = f"symphony/preview-{issue}"
+        ref = f"refs/heads/{branch}"
+        try:
+            async with asyncio.timeout(180):
+                await git(cwd, "add", "-A")
+                tree = await git(cwd, "write-tree")
+                revision = await git(cwd, "commit-tree", tree, "-p", row["base"],
+                                     "-m", f"Preview {issue} (attempt {row['attempts']}) [skip ci]")
+                try:
+                    await git(cwd, "push", f"--force-with-lease={ref}:{row['preview_revision']}",
+                              "origin", f"{revision}:{ref}")
+                except (RuntimeError, TimeoutError):
+                    if await git(cwd, "ls-remote", "--refs", "origin", ref) != f"{revision}\t{ref}":
+                        raise
+                self.change(issue, preview_revision=revision)
+                await self.cleanup(issue)
+                (artifacts / PENDING_VIDEO).replace(artifacts / VIDEO_NAME)
+        except (RuntimeError, OSError, ValueError, TimeoutError) as error:
+            await self.park(issue, str(error) or "Saving the preview branch timed out.")
+            return
+        self.change(issue, event="Preview ready for review.", phase="preview", branch=branch,
+                    meta={"kind": "preview", "issue": issue, "revision": revision},
+                    pid=None, detail=None, preview_feedback=None, supersede=True)
+        prune_videos(self.directory)
+        if is_linear_task(row):
+            self.request_issue_refresh()
+
+    async def publish_approved_preview(self, issue):
+        row = self.task(issue)
+        try:
+            async with asyncio.timeout(180):
+                repo = await self.checkout(row["repo"])
+                base = await self._reset_worktree_clean(repo, self.worktree(issue), issue, repo=row["repo"],
+                                                        preview_revision=row["preview_revision"])
+                self.change(issue, base=base)
+        except (RuntimeError, OSError, ValueError, TimeoutError) as error:
+            await self.park(issue, str(error) or "Preparing the approved preview timed out.")
+            return
+        await self.publish(issue, approved_preview=True)
+
+    def start_preview_cleanup(self):
+        for row in self.rows("SELECT issue FROM tasks WHERE phase='preview_cleanup'"):
+            issue = row["issue"]
+            if issue not in self.task_jobs:
+                self.issue_job(issue, self.retire_preview(issue))
+
+    async def delete_preview_branch(self, row):
+        repo = self.repo_dir(row["repo"])
+        if repo.is_dir():
+            ref = f"refs/heads/symphony/preview-{row['issue']}"
+            current = await git(repo, "ls-remote", "--refs", "origin", ref)
+            if current:
+                revision = current.split()[0]
+                await git(repo, "push", f"--force-with-lease={ref}:{revision}", "origin", f":{ref}")
+
+    async def retire_preview(self, issue):
+        row = self.task(issue)
+        try:
+            async with asyncio.timeout(180):
+                await self.delete_preview_branch(row)
+                await self.cleanup(issue)
+                (self.artifacts(issue) / VIDEO_NAME).unlink(missing_ok=True)
+        except (RuntimeError, OSError, ValueError, TimeoutError) as error:
+            with self.db:
+                self.db.execute("UPDATE tasks SET detail=? WHERE issue=?",
+                                (f"Preview cleanup will retry: {error or 'Git timed out.'}", issue))
+            return
+        detail = row["detail"] if row["detail"] in {CLOSED_IN_LINEAR_DETAIL, "Preview discarded."} else "Preview retired."
+        self.change(issue, phase="done", detail=detail, branch="", preview_revision="", preview_feedback=None)
+
+    async def publish(self, issue, *, approved_preview=False):
         row = self.task(issue)
         self.change(issue, phase="publishing", pid=None, supersede=True)
         publication = self.open_execution(issue, "publication", detail="Publication started.")
@@ -1825,14 +2009,15 @@ class Runner:
                 base = row["base"]
                 await git(cwd, "add", "-A")
                 tree = await git(cwd, "write-tree")
-                if tree == await git(cwd, "rev-parse", f"{base}^{{tree}}"):
+                base_tree = await git(cwd, "rev-parse", f"{base}^{{tree}}")
+                if tree == base_tree and not approved_preview:
                     self.close_execution(publication, detail="No repository changes to publish.")
                     self.change(issue, phase="finishing")
                     return await self.finish(issue)
 
                 await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
                 remote_main = await git(cwd, "rev-parse", "origin/main")
-                if remote_main != base:
+                if remote_main != base and tree != base_tree:
                     # Auto-rebase cleanly onto updated origin/main.
                     await git(cwd, "reset", "--soft", base)
                     await git(cwd, "add", "-A")
@@ -1857,10 +2042,18 @@ class Runner:
                         raise RuntimeError(f"Auto-rebase onto origin/main failed: {detail}") from None
                     base = remote_main
                     self.change(issue, base=base)
+                elif approved_preview and remote_main != base:
+                    await git(cwd, "reset", "--hard", remote_main)
+                    base = remote_main
+                    self.change(issue, base=base)
+                if base != row["base"] or approved_preview:
                     with (artifacts / "worker.log").open("ab") as log:
                         status = await self._run_optional_checks(issue, cwd, artifacts, self.opencode_auth_env(), log)
+                    if approved_preview:
+                        self.change(issue, check_exit=status)
                     if status != 0:
-                        raise RuntimeError(f"Checks exited {status} after auto-rebasing onto origin/main.")
+                        step = "on the approved preview" if approved_preview else "after auto-rebasing onto origin/main"
+                        raise RuntimeError(f"Checks exited {status} {step}.")
                     await git(cwd, "add", "-A")
                     tree = await git(cwd, "write-tree")
                     if tree == await git(cwd, "rev-parse", f"{base}^{{tree}}"):
@@ -2022,6 +2215,14 @@ class Runner:
 
     async def finish(self, issue):
         row = self.task(issue)
+        if row["preview"]:
+            try:
+                await self.delete_preview_branch(row)
+            except (RuntimeError, OSError, TimeoutError) as error:
+                detail = f"Publication verified. Cannot delete the preview branch: {error or 'Git timed out.'}"
+                self.close_open_execution(issue)
+                self.change(issue, phase="finish_failed", detail=detail, event=detail, supersede=True)
+                return
         if is_linear_task(row):
             try:
                 await self.linear.set_state(issue, "Done", "completed")
@@ -2041,7 +2242,8 @@ class Runner:
         self.close_open_execution(issue)
         if not self.rows("SELECT 1 FROM execution WHERE issue=? AND kind='completion'", (issue,)):
             self.record_execution(issue, "completion", started=time.time(), ended=time.time(), detail=detail)
-        self.change(issue, phase="done", detail=detail, event=detail, supersede=True, notify=False)
+        self.change(issue, phase="done", detail=detail, event=detail, supersede=True, notify=False,
+                    **({"branch": "", "preview_revision": ""} if row["preview"] else {}))
         self.wake.set()
 
     async def recover_publish(self, issue):
@@ -2057,6 +2259,8 @@ class Runner:
             await self.park(issue, f"Publication interrupted. Verify origin/main: {error}")
 
     def recover(self):
+        prune_videos(self.directory, startup=True)
+        self.start_preview_cleanup()
         now = time.time()
         for row in self.status():
             issue = row["issue"]

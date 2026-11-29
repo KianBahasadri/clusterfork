@@ -74,7 +74,7 @@ RUN python3 -m venv /opt/symphony \
     && groupadd -g 10001 symphony && useradd -u 10001 -g 10001 -M -d /data/symphony/home symphony
 
 RUN PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
-      /opt/symphony/bin/python -m playwright install --with-deps chromium \
+      /opt/symphony/bin/python -m playwright install --with-deps chromium ffmpeg \
     && chmod -R a+rX /opt/playwright-browsers \
     && rm -rf /var/lib/apt/lists/*
 COPY symphony /app/symphony

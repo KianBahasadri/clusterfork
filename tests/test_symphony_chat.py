@@ -92,6 +92,65 @@ class ChatBrowserTests(unittest.TestCase):
           renderPanes();
         }""", {"projects": projects, "taskRows": list(tasks)})
 
+    def test_preview_button_opens_issue_at_walkthrough_and_preserves_video_on_refresh(self):
+        self.page.set_default_timeout(5000)
+        issue = self.issue("KIAN-1226", "In Progress")
+        task = {"issue": issue["identifier"], "phase": "preview", "preview_revision": "reviewed"}
+        self.render_cards([["project-a", [issue]]], [task])
+        self.page.evaluate("""({issue, task}) => {
+          const preview = {issue: task.issue, revision: task.preview_revision};
+          const detail = {...issue, project: null, team: {name: "Kian"}};
+          for (const field of ["children", "relations", "inverseRelations", "releases", "subscribers",
+            "previousIdentifiers", "attachments", "documents", "comments", "history", "reactions"]) detail[field] = [];
+          const execution = {
+            generatedAt: new Date().toISOString(), preview,
+            stages: {coverage: "unavailable", stages: [], transitions: []},
+            execution: {coverage: "unavailable", breakdown: {}, events: [], worker: {attempts: []},
+              ci: {coverage: "unavailable", runs: []},
+              diagnostics: {checks: {}, workerLog: {}, verification: {}}},
+          };
+          window.previewRequests = [];
+          window.fetch = async (path, options) => {
+            if (path.startsWith("/api/issue?")) return {ok: true, json: async () => detail};
+            if (path.startsWith("/api/execution?")) return {ok: true, json: async () => execution};
+            if (path === "/api/preview") {
+              window.previewRequests.push(JSON.parse(options.body));
+              execution.preview = null;
+              return {ok: true, json: async () => ({phase: "preview_queued"})};
+            }
+            throw new Error("Unexpected request " + path);
+          };
+          insertMessage({id: 314, role: "worker", text: "Preview ready", meta: {kind: "preview", ...preview}});
+          syncChatPreviews();
+        }""", {"issue": issue, "task": task})
+        self.assertTrue(self.page.locator("#messages video[controls]").is_visible())
+        self.page.get_by_role("button", name="Open preview").click()
+        section = self.page.get_by_role("region", name="Preview walkthrough")
+        section.wait_for()
+        self.assertTrue(section.evaluate("node => document.activeElement === node"))
+        self.assertEqual(self.page.get_by_role("tab", name="Execution").get_attribute("aria-selected"), "true")
+        video = section.locator("video")
+        self.assertTrue(video.evaluate("node => node.controls && node.muted && node.playsInline"))
+        feedback = section.get_by_role("textbox", name="Preview feedback")
+        feedback.fill("Wider menu, please")
+        self.page.evaluate("""async () => {
+          window.beforeRefresh = document.querySelector(".execution-preview video");
+          await loadExecutionPanel("KIAN-1226");
+        }""")
+        self.assertTrue(video.evaluate("node => node === window.beforeRefresh"))
+        self.assertEqual(feedback.input_value(), "Wider menu, please")
+        section.get_by_role("button", name="Request changes").click()
+        section.wait_for(state="hidden")
+        self.assertEqual(self.page.evaluate("window.previewRequests"), [{
+            "issue": "KIAN-1226", "revision": "reviewed", "action": "feedback", "feedback": "Wider menu, please",
+        }])
+        self.page.locator("#issue-close").click()
+        self.assertTrue(self.page.locator("#issue-walkthrough-KIAN-1226")
+                        .evaluate("node => document.activeElement === node"))
+        self.page.locator("#issue-open-KIAN-1226").click()
+        self.page.get_by_role("tab", name="Issue").wait_for()
+        self.assertEqual(self.page.get_by_role("tab", name="Issue").get_attribute("aria-selected"), "true")
+
     def hold_chat_requests(self):
         self.page.evaluate("""() => {
           window.__requests = [];

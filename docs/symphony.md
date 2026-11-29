@@ -24,7 +24,7 @@ Open Symphony on the tailnet and sign in to Antigravity in **Config** (or via
 page header. Project chips distinguish worker working (spinning ring), coordinator working
 (pulsing core dot), simultaneous coordinator + worker activity (combined ring
 and dot), waiting-for-attention (blinking amber indicator when a proposed plan
-awaits acceptance), **Zzz** when idle, or a red alert for paused projects or
+or walkthrough awaits review), **Zzz** when idle, or a red alert for paused projects or
 stopped work (errored chips blink both icon and chip until clicked to
 acknowledge). Status transitions (error, working, waiting, unread, or going to
 sleep) trigger one-shot auto-ordering of that chip into active or idle order,
@@ -65,8 +65,9 @@ worktree with publication auto-rebase—through three doors:
    discuss tradeoffs, verify files, or kick off ad-hoc work; it calls
    `enqueue_task(repo, prompt, title)` over MCP to queue an `ADHOC-N` task
    directly onto the repository's Flash queue without requiring a Linear issue.
-3. **Direct `/run <prompt>` slash command:** Queues an `ADHOC-N` task straight
-   onto the active repository's Flash queue with `0` Antigravity tokens.
+3. **Direct `/run <prompt>` and `/preview <prompt>` slash commands:** Queue an
+   `ADHOC-N` task on the active repository's Flash queue with `0` Antigravity
+   tokens. `/preview` waits for walkthrough review before merging.
 
 For work that genuinely spans repositories or belongs in the Backlog, use
 `create_issue` to create one issue per repository and link them with
@@ -165,7 +166,7 @@ autonomously create a `Clusterfork` `Todo` issue to add it to
 moves an enrolled issue to a named workflow state (exact or case-insensitive
 match) and is refused while a worker is actively running that issue.
 
-Type `/` to see commands: `/run `, `/stats`, `/model `, `/new`, `/compact`,
+Type `/` to see commands like `/run `, `/preview `, `/stats`, `/model `, `/new`, `/compact`,
 `/status`, `/mcp`, `/thinking`, `/show-thinking`, `/show-tools`, `/interrupt`,
 `/login`, `/continue`, and `/retry `. Enter
 sends a message, Shift+Enter inserts a newline, and Up recalls previous inputs.
@@ -343,6 +344,28 @@ startup, legacy database rows (`approving`/`approved` -> `queued`,
 `review`/`blocked` -> `parked`) migrate cleanly, interrupted `working` tasks
 park cleanly for `/retry`, and interrupted `publishing`/`ci`/`finishing` tasks
 recover automatically.
+
+### Visual previews
+
+Use `/preview <prompt>` in chat or apply the exact `Preview` label to a Linear
+issue before dispatch from `Todo`. Symphony runs targeted `checks.sh` when
+present and asks the worker to record a 5–15 second headless Playwright WebM
+against local files, fixtures, or a loopback-only server. Projects without a
+locally runnable or mockable UI park with an actionable blocker. The image
+ships Chromium and Playwright's FFmpeg. Symphony serves each `runs/<id>/walkthrough.webm`
+with byte ranges, caps it at 12 MiB, and retains the latest 30 recordings.
+
+Each successful round pushes one commit with GitHub Actions' `[skip ci]` marker
+to `symphony/preview-<id>`, removes its worktree, and waits in `preview`. The
+repository lock is free, and the preview survives restarts without holding
+up auto-updates. Watch in chat or use **Open preview** on the issue card to jump
+to the walkthrough in the issue modal's Execution tab. **Request changes**
+queues a fresh worker turn on the preview branch and replaces the walkthrough.
+**Approve & merge** queues the reviewed commit for rebase, optional checks, a
+squash push to `main`, and GitHub Actions. Symphony deletes the preview branch
+after verification, then marks the Linear issue `Done`. Conflicts and CI failures
+park the task. **Discard** or closing the Linear issue retires the preview and
+deletes its branch and recording.
 
 ## Deploy on Guaranine
 

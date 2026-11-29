@@ -34,6 +34,7 @@ from symphony.antigravity import (
 )
 from symphony.execution import execution_payload
 from symphony.mcp_bridge import handle_message as mcp_handle_message
+from symphony.preview import PENDING_VIDEO, VIDEO_KEEP, VIDEO_LIMIT, VIDEO_NAME, WEBM_HEADER, open_video, prune_videos
 from symphony.runner import (
     AGENTS_BYTES, BusyError, CLOSED_IN_LINEAR_DETAIL, ESCALATION_MODEL as RUNNER_ESCALATION_MODEL,
     NOTES_LINES, Runner, install_agent_instructions, shared_agents, worker_prompt,
@@ -404,7 +405,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
     def git(cwd, *args):
         prefix = (["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"]
                   if args and args[0] == "commit" else [])
-        return subprocess.check_output(["git", *prefix, *args], cwd=cwd, stderr=subprocess.PIPE, text=True).strip()
+        return subprocess.check_output(["git", *prefix, *args], cwd=cwd,
+                                       stderr=subprocess.PIPE, text=True, timeout=10).strip()
 
     def seed_agy_token(self, home=None, *, email="kian@example.test"):
         target = (home or self.home) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
@@ -2839,6 +2841,144 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(self.runner.task(ISSUE)["check_exit"], 0)
         self.assertEqual(self.linear.state["name"], "Done")
 
+    async def record_fixture_preview(self, issue, args, cwd, env, log):
+        prompt = args[-1]
+        self.assertIn("record_video_dir", prompt)
+        artifacts = self.runner.artifacts(issue)
+        if "Make the menu wider" in prompt:
+            self.assertEqual((cwd / "verified.txt").read_text(), "first pass\n")
+            (cwd / "verified.txt").write_text("feedback applied\n")
+        else:
+            (cwd / "verified.txt").write_text("first pass\n")
+        (artifacts / PENDING_VIDEO).write_bytes(WEBM_HEADER + (cwd / "verified.txt").read_bytes())
+        (artifacts / "checks.sh").write_text("test -s verified.txt\n")
+
+    async def test_preview_iteration_persists_releases_lock_and_approves_via_rebase_and_ci(self):
+        app = self.app()
+        app.repos = {REPO: [{"id": "project", "name": "Fixture"}]}
+        self.queue_linear_todo()
+        live = await self.linear.issue(ISSUE)
+        live["labels"] = {"nodes": [{"name": "Preview"}]}
+        original = self.git(self.remote, "rev-parse", "main")
+        ref = f"symphony/preview-{ISSUE}"
+        with patch.object(self.runner, "run_opencode", self.record_fixture_preview), \
+             patch("symphony.runner.ci_runs", AsyncMock(return_value=[
+                 {"path": ".github/workflows/test.yml", "status": "completed", "conclusion": "success"}])) as ci:
+            self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            await self.phase("preview")
+            revision = self.git(self.remote, "rev-parse", ref)
+            self.assertIn("[skip ci]", self.git(self.remote, "log", "-1", "--format=%s", ref))
+            self.assertEqual(self.git(self.remote, "rev-parse", "main"), original)
+            self.assertFalse(self.runner.worktree(ISSUE).exists())
+            self.assertFalse(self.runner._repo_busy(REPO))
+            self.assertEqual((await app.state(0, project="project"))["workByRepo"], {REPO: "waiting"})
+            self.runner.draining = True
+            self.assertTrue(await app.idle())
+            self.runner.draining = False
+            restarted = Runner(self.root, self.linear)
+            self.addCleanup(restarted.db.close)
+            restarted.recover()
+            self.assertEqual(restarted.task(ISSUE)["phase"], "preview")
+            self.assertEqual(restarted.task(ISSUE)["preview_revision"], revision)
+
+            other = self.runner.enqueue_adhoc(REPO, "Unrelated task")["issue"]
+            self.runner.change(other, phase="working")
+            await app.preview_action({"issue": ISSUE, "revision": revision, "action": "feedback",
+                                      "feedback": "Make the menu wider"})
+            self.assertEqual(await self.runner.dispatch_queued(), [])
+            self.runner.change(other, phase="done")
+            self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            await self.phase("preview")
+            updated = self.git(self.remote, "rev-parse", ref)
+            self.assertNotEqual(updated, revision)
+            self.assertEqual((self.runner.artifacts(ISSUE) / VIDEO_NAME).read_bytes(),
+                             WEBM_HEADER + b"feedback applied\n")
+            self.assertEqual(self.git(self.remote, "rev-parse", "main"), original)
+            ci.assert_not_awaited()
+            with self.assertRaises(BusyError):
+                self.runner.preview_action(ISSUE, revision, "approve")
+
+            (self.repo / "on-main.txt").write_text("new on main\n")
+            self.git(self.repo, "add", "on-main.txt")
+            self.git(self.repo, "commit", "-m", "Advance main")
+            self.git(self.repo, "push", "origin", "main")
+            (self.runner.artifacts(ISSUE) / "checks.sh").write_text("test -s on-main.txt && test -s verified.txt\n")
+            self.runner.preview_action(ISSUE, updated, "approve")
+            self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            await self.phase("done")
+
+        self.assertEqual(self.git(self.remote, "show", "main:verified.txt"), "feedback applied")
+        self.assertEqual(self.git(self.remote, "show", "main:on-main.txt"), "new on main")
+        self.assertNotIn("[skip ci]", self.git(self.remote, "log", "-1", "--format=%s", "main"))
+        self.assertEqual(self.git(self.remote, "branch", "--list", ref), "")
+        self.assertEqual(self.linear.state_calls, [(ISSUE, "In Progress", "started"), (ISSUE, "Done", "completed")])
+        self.assertEqual(len(self.runner.rows("SELECT 1 FROM execution WHERE issue=? AND kind='verification'", (ISSUE,))), 3)
+        ci.assert_awaited_once()
+
+    async def test_preview_discard_and_linear_close_remove_branch_and_video(self):
+        app = self.app()
+        await app.handle(REPO, "/preview Change the menu", "/preview Change the menu")
+        with patch.object(self.runner, "run_opencode", self.record_fixture_preview):
+            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1"])
+            await self.phase("preview", issue="ADHOC-1")
+            self.queue_linear_todo()
+            (await self.linear.issue(ISSUE))["labels"] = {"nodes": [{"name": "Preview"}]}
+            self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            await self.phase("preview")
+        self.runner.preview_action("ADHOC-1", self.runner.task("ADHOC-1")["preview_revision"], "discard")
+        self.runner.clear_closed_tasks({ISSUE})
+        self.runner.start_preview_cleanup()
+        for issue in ("ADHOC-1", ISSUE):
+            await self.phase("done", issue=issue)
+            self.assertEqual(self.git(self.remote, "branch", "--list", f"symphony/preview-{issue}"), "")
+            self.assertFalse((self.runner.artifacts(issue) / VIDEO_NAME).exists())
+        self.assertEqual(self.runner.task(ISSUE)["detail"], CLOSED_IN_LINEAR_DETAIL)
+
+    async def test_preview_missing_walkthrough_parks_without_publishing(self):
+        self.runner.enqueue_adhoc(REPO, "Change the menu", preview=True)
+        initial = self.git(self.remote, "rev-parse", "main")
+        await self.runner.dispatch_queued()
+        await self.phase("parked", issue="ADHOC-1")
+        self.assertIn("No valid walkthrough", self.runner.task("ADHOC-1")["detail"])
+        self.assertEqual(self.git(self.remote, "rev-parse", "main"), initial)
+        self.assertEqual(self.git(self.remote, "branch", "--list", "symphony/preview-ADHOC-1"), "")
+
+    async def test_preview_approval_conflict_parks_with_reviewed_branch_preserved(self):
+        self.runner.enqueue_adhoc(REPO, "Change the menu", preview=True)
+        with patch.object(self.runner, "run_opencode", self.record_fixture_preview):
+            await self.runner.dispatch_queued()
+            await self.phase("preview", issue="ADHOC-1")
+        (self.repo / "verified.txt").write_text("conflicts from main\n")
+        self.git(self.repo, "add", "verified.txt")
+        self.git(self.repo, "commit", "-m", "Conflicting main change")
+        self.git(self.repo, "push", "origin", "main")
+        revision = self.runner.task("ADHOC-1")["preview_revision"]
+        self.runner.preview_action("ADHOC-1", revision, "approve")
+        await self.runner.dispatch_queued()
+        await self.phase("parked", issue="ADHOC-1")
+        self.assertIn("merge conflict", self.runner.task("ADHOC-1")["detail"])
+        self.assertEqual(self.git(self.remote, "rev-parse", "symphony/preview-ADHOC-1"), revision)
+        self.assertEqual(self.git(self.remote, "show", "main:verified.txt"), "conflicts from main")
+
+    async def test_preview_approval_rechecks_without_rebase_and_parks_on_failed_ci(self):
+        self.queue_linear_todo()
+        (await self.linear.issue(ISSUE))["labels"] = {"nodes": [{"name": "Preview"}]}
+        with patch.object(self.runner, "run_opencode", self.record_fixture_preview):
+            await self.runner.dispatch_queued()
+            await self.phase("preview")
+        revision = self.runner.task(ISSUE)["preview_revision"]
+        self.runner.preview_action(ISSUE, revision, "approve")
+        with patch("symphony.runner.ci_runs", AsyncMock(return_value=[{
+            "path": ".github/workflows/test.yml", "status": "completed", "conclusion": "failure",
+            "html_url": "https://github.com/owner/project/actions/runs/42",
+        }])), patch.object(self.runner, "has_opencode_go_key", return_value=False):
+            self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            await self.phase("parked")
+        self.assertIn("ended with failure", self.runner.task(ISSUE)["detail"])
+        self.assertEqual(self.git(self.remote, "rev-parse", f"symphony/preview-{ISSUE}"), revision)
+        self.assertEqual(self.linear.state_calls, [(ISSUE, "In Progress", "started")])
+        self.assertEqual(len(self.runner.rows("SELECT 1 FROM execution WHERE issue=? AND kind='verification'", (ISSUE,))), 2)
+
     async def test_worker_env_strips_secrets_sets_mcp_and_denies_websearch_and_push(self):
         shared = self.root / "shared-AGENTS.md"
         shared.write_text("# Shared\n\n- GLOBAL-WORKER-RULE\n")
@@ -3567,6 +3707,70 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 
 
 class ChatHttpTests(unittest.TestCase):
+    def test_walkthrough_http_serves_bounded_ranges(self):
+        media = WEBM_HEADER + b"123456789"
+        checks = [(None, 200, media, None), ("bytes=2-5", 206, media[2:6], "bytes 2-5/13"),
+                  ("bytes=-2", 206, b"89", "bytes 11-12/13"), ("bytes=12-", 206, b"9", "bytes 12-12/13"),
+                  ("bytes=13-", 416, b"", "bytes */13"), ("bytes=0-1,4-5", 416, b"", "bytes */13")]
+        for header, status, body, content_range in checks:
+            with self.subTest(header=header):
+                handler = self.get_handler("/api/preview-video?id=KIAN-101&revision=fixture")
+                handler.connection = Mock()
+                handler.server.app.preview_video = AsyncMock(return_value=(BytesIO(media), len(media)))
+                if header:
+                    handler.headers["Range"] = header
+                with patch.object(Handler, "run_async", side_effect=lambda task, timeout: asyncio.run(task)):
+                    handler.do_GET()
+                handler.send_response.assert_called_once_with(status)
+                handler.server.app.preview_video.assert_awaited_once_with("KIAN-101", "fixture")
+                headers = dict(call.args for call in handler.send_header.call_args_list)
+                self.assertEqual(headers.get("Content-Range"), content_range)
+                self.assertEqual(headers["Accept-Ranges"], "bytes")
+                self.assertEqual(headers["Content-Length"], str(len(body)))
+                if body:
+                    self.assertEqual(headers["Content-Type"], "video/webm")
+                self.assertEqual(handler.wfile.getvalue(), body)
+
+    def test_walkthrough_refuses_traversal_links_invalid_and_oversized_files_and_prunes_oldest(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / "other"
+            target.mkdir()
+            (target / VIDEO_NAME).write_bytes(WEBM_HEADER + b"outside")
+            runs = root / "runs"
+            runs.mkdir()
+            (runs / "KIAN-1").symlink_to(target, target_is_directory=True)
+            issue = runs / "KIAN-2"
+            issue.mkdir()
+            path = issue / VIDEO_NAME
+            path.symlink_to(target / VIDEO_NAME)
+            with self.assertRaises(ValueError):
+                open_video(root, "../other")
+            for candidate in ("KIAN-1", "KIAN-2"):
+                with self.assertRaises(OSError):
+                    open_video(root, candidate)
+            path.unlink()
+            path.write_bytes(b"not WebM")
+            with self.assertRaises(ValueError):
+                open_video(root, "KIAN-2")
+            with path.open("wb") as file:
+                file.write(WEBM_HEADER)
+                file.truncate(VIDEO_LIMIT + 1)
+            with self.assertRaises(ValueError):
+                open_video(root, "KIAN-2")
+            os.utime(path, (1, 1))
+            (issue / PENDING_VIDEO).write_bytes(b"incomplete")
+            for number in range(3, 3 + VIDEO_KEEP):
+                video = runs / f"KIAN-{number}" / VIDEO_NAME
+                video.parent.mkdir()
+                video.write_bytes(WEBM_HEADER + b"recent")
+            prune_videos(root, startup=True)
+            self.assertFalse(path.exists())
+            self.assertFalse((issue / PENDING_VIDEO).exists())
+            self.assertTrue((target / VIDEO_NAME).exists())
+            self.assertEqual(sum(video.is_file() and not video.parent.is_symlink()
+                                 for video in runs.glob(f"*/{VIDEO_NAME}")), VIDEO_KEEP)
+
     def test_chat_http_policy_allows_blob_previews_without_weakening_sources(self):
         handler = object.__new__(Handler)
         handler.wfile = BytesIO()

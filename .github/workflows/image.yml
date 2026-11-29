@@ -59,10 +59,11 @@ jobs:
             test -s /app/symphony/web/mermaid.min.js
             python -c "import playwright, symphony.__main__"
           '
-      - name: Launch managed Chromium as restricted user
+      - name: Record and play a walkthrough as restricted user
         run: |
-          docker run --rm -i \
+          timeout 60s docker run --rm -i \
             --user 10001:10001 \
+            --network none \
             --read-only \
             --cap-drop ALL \
             --security-opt no-new-privileges \
@@ -71,15 +72,17 @@ jobs:
             -e XDG_CACHE_HOME=/tmp/cache \
             -e XDG_CONFIG_HOME=/tmp/config \
             "$IMAGE:$TARGET_SHA" /opt/symphony/bin/python - <<'PY'
+          from base64 import b64encode
           from pathlib import Path
           from playwright.sync_api import sync_playwright
+          from symphony.preview import VIDEO_NAME, open_video
 
           Path("/tmp/cache").mkdir(exist_ok=True)
           Path("/tmp/config").mkdir(exist_ok=True)
           page_path = Path("/tmp/playwright-check.html")
           page_path.write_text(
               "<!doctype html><html><head><title>Symphony Playwright check</title></head>"
-              "<body><main id='target'>managed chromium</main></body></html>"
+              "<body><details><summary>Preview menu</summary>Rendered detail</details></body></html>"
           )
           with sync_playwright() as playwright:
               browser = playwright.chromium.launch(
@@ -87,13 +90,39 @@ jobs:
                   args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
               )
               try:
-                  page = browser.new_page()
-                  page.goto(page_path.as_uri())
+                  context = browser.new_context(record_video_dir="/tmp/recording")
+                  page = context.new_page()
+                  page.set_default_timeout(5000)
+                  page.goto(page_path.as_uri(), timeout=5000)
                   assert page.title() == "Symphony Playwright check"
-                  assert page.evaluate("document.querySelector('#target').textContent") == "managed chromium"
+                  page.get_by_text("Preview menu").click()
+                  page.get_by_text("Rendered detail").wait_for()
+                  page.wait_for_timeout(1200)
+                  recording = page.video
+                  context.close()
+                  directory = Path("/tmp/runs/ADHOC-1")
+                  directory.mkdir(parents=True)
+                  recording.save_as(directory / VIDEO_NAME)
+                  video, size = open_video(Path("/tmp"), "ADHOC-1")
+                  with video:
+                      url = "data:video/webm;base64," + b64encode(video.read()).decode()
+                  playback = browser.new_page()
+                  playback.set_content(f'<video controls muted src="{url}"></video>', timeout=5000)
+                  playback.evaluate("document.querySelector('video').play()")
+                  playback.wait_for_function("document.querySelector('video').currentTime > 0", timeout=5000)
+                  print(f"Recorded and played a {size}-byte WebM.")
               finally:
                   browser.close()
           PY
+      - name: Verify preview navigation and controls in Chromium
+        run: |
+          timeout 60s docker run --rm \
+            --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/cache -e XDG_CONFIG_HOME=/tmp/config \
+            --mount "type=bind,source=$PWD/tests,target=/app/tests,readonly" \
+            "$IMAGE:$TARGET_SHA" /opt/symphony/bin/python -m unittest discover \
+              -s /app/tests -p test_symphony_chat.py -k test_preview_button -v
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
