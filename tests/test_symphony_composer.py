@@ -885,6 +885,149 @@ const inlineLabels = () => doc.getElementById("messages").querySelectorAll(".pla
         })
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_pending_plan_actions_hide_on_new_turn_stream_queued_and_post_reload_linear_states(self):
+        app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+const makeNode = (tag = "div", id = "") => {
+  const node = {
+    tag, id, textContent: "", innerHTML: "", value: "", hidden: false, disabled: false, open: false,
+    dataset: {}, style: {setProperty() {}}, listeners: {}, children: [],
+    classList: {add() {}, remove() {}},
+    addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, focus() {},
+    contains() { return false; },
+    closest() { return makeNode("aside"); },
+    append(...items) { this.children.push(...items); },
+    prepend(...items) { this.children.unshift(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) return c;
+        const nested = c.querySelector?.(sel);
+        if (nested) return nested;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const out = [];
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) out.push(c);
+        if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+      }
+      return out;
+    },
+  };
+  return node;
+};
+const doc = {
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  querySelector() { return this.getElementById("main"); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const fetch = async () => ({ok: true, json: async () => ({})});
+const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+const pendingSnapshot = () => {
+  const box = doc.getElementById("pending-plan-actions");
+  return {
+    hidden: box.hidden,
+    labels: box.children.map((child) => child.querySelector(".plan-accept-button")?.textContent || ""),
+  };
+};
+const inlineButtons = () => doc.getElementById("messages").querySelectorAll(".plan-accept-button")
+  .map((button) => ({text: button.textContent, disabled: button.disabled, state: button.dataset.state}));
+const hash1 = "1".repeat(64);
+const hash2 = "2".repeat(64);
+const run = (code) => vm.runInContext(code, ctx);
+run(`resetChatView("owner/a");
+  currentProjects = [{
+    id: "proj-a", name: "Repo A", icon: "", repo: "owner/a",
+    issues: [
+      {identifier: "KIAN-1197", title: "Drain fix", url: "https://example.test/1197",
+       state: {name: "Backlog", type: "backlog", color: "#999"}, labels: [],
+       plan: "### Fix", planHtml: "<p>Fix</p>", planHash: "${hash1}"},
+      {identifier: "KIAN-1209", title: "Linear MCP", url: "https://example.test/1209",
+       state: {name: "Backlog", type: "backlog", color: "#999"}, labels: []},
+    ],
+  }];
+  approvedPlans.clear(); approvingPlans.clear(); proposalErrors.clear(); tasks = []; queuedMessages = [];
+  insertMessage({id: 1, role: "user", text: "Plan KIAN-1197."});
+  insertMessage({id: 2, role: "system", text: "Plan 1197", meta: {kind: "plan_proposal", issue: "KIAN-1197", title: "Drain fix", planHash: "${hash1}"}});
+  insertMessage({id: 3, role: "assistant", text: "Summary for 1197.", html: "<p>Summary for 1197.</p>"});
+  syncApproveButtons();`);
+const activeInTurn = pendingSnapshot();
+run(`queuedMessages = [{id: "q1", role: "user", text: "Plan KIAN-1209", images: [], repo: "owner/a"}];
+  syncApproveButtons();`);
+const whileQueued = pendingSnapshot();
+run(`queuedMessages = [];
+  insertMessage({id: 4, role: "user", text: "Propose a plan for KIAN-1209."});
+  updateStream("", "", [{kind: "tool", name: "call_mcp_tool", summary: "set_plan", state: "running"}]);
+  syncApproveButtons();`);
+const duringNextTurnStream = pendingSnapshot();
+run(`insertMessage({id: 5, role: "system", text: "Plan 1209", meta: {kind: "plan_proposal", issue: "KIAN-1209", title: "Linear MCP", planHash: "${hash2}"}});
+  insertMessage({id: 6, role: "assistant", text: "Summary for 1209.", html: "<p>Summary for 1209.</p>"});
+  updateStream("", "", []);
+  syncApproveButtons();`);
+const afterNextPlan = pendingSnapshot();
+run(`resetChatView("owner/a");
+  approvedPlans.clear(); approvingPlans.clear(); proposalErrors.clear(); tasks = []; queuedMessages = [];
+  currentProjects = [{
+    id: "proj-a", name: "Repo A", icon: "", repo: "owner/a",
+    issues: [
+      {identifier: "KIAN-1197", title: "Drain fix", url: "https://example.test/1197",
+       state: {name: "Done", type: "completed", color: "#0a0"}, labels: [],
+       plan: "### Fix", planHtml: "<p>Fix</p>", planHash: "${hash1}"},
+      {identifier: "KIAN-1200", title: "Dropped", url: "https://example.test/1200",
+       state: {name: "Canceled", type: "canceled", color: "#666"}, labels: [],
+       plan: "### Old", planHtml: "<p>Old</p>", planHash: "${hash2}"},
+    ],
+  }];
+  insertMessage({id: 10, role: "user", text: "Plan them."});
+  insertMessage({id: 11, role: "system", text: "Plan 1197", meta: {kind: "plan_proposal", issue: "KIAN-1197", title: "Drain fix", planHash: "${hash1}"}});
+  insertMessage({id: 12, role: "system", text: "Plan 1200", meta: {kind: "plan_proposal", issue: "KIAN-1200", title: "Dropped", planHash: "${hash2}"}});
+  insertMessage({id: 13, role: "system", text: "Plan 999", meta: {kind: "plan_proposal", issue: "KIAN-999", title: "Archived", planHash: "${hash1}"}});
+  insertMessage({id: 14, role: "assistant", text: "Done planning.", html: "<p>Done planning.</p>"});
+  syncApproveButtons();`);
+const afterReload = {
+  pending: pendingSnapshot(),
+  inline: inlineButtons(),
+  doneCardButtons: run(`renderIssue(currentProjects[0].issues[0], new Date().toDateString()).querySelectorAll(".plan-accept-button").length`),
+};
+console.log(JSON.stringify({activeInTurn, whileQueued, duringNextTurnStream, afterNextPlan, afterReload}));
+"""
+        panes = Path(__file__).resolve().parents[1] / "symphony/web/panes.js"
+        run = subprocess.run(["node", "-e", probe, str(panes), str(app)], text=True, capture_output=True, check=False, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertEqual(res["activeInTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1197"]})
+        self.assertEqual(res["whileQueued"], {"hidden": True, "labels": []})
+        self.assertEqual(res["duringNextTurnStream"], {"hidden": True, "labels": []})
+        self.assertEqual(res["afterNextPlan"], {"hidden": False, "labels": ["Accept plan for KIAN-1209"]})
+        self.assertEqual(res["afterReload"], {
+            "pending": {"hidden": True, "labels": []},
+            "inline": [
+                {"text": "Approved", "disabled": True, "state": "approved"},
+                {"text": "Closed", "disabled": True, "state": "closed"},
+                {"text": "Approved", "disabled": True, "state": "approved"},
+            ],
+            "doneCardButtons": 0,
+        })
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_repo_prompt_buttons_attach_toggle_prepend_and_send(self):
         app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
         probe = r"""

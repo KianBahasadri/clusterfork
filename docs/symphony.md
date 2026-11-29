@@ -76,8 +76,10 @@ Planning in Backlog remains optional. A round arrow on an unstarted Backlog card
 asks the coordinator for a proposed plan in chat while preserving the composer
 draft. When `set_plan` saves a `## Proposed Plan` section, Symphony posts a
 proposal entry in chat with a one-click `Accept plan for <issue-id>` button,
-repeats the button below the latest chat message, and shows the same label
-inside the card's `Proposed plan` dropdown, backed by same-origin
+repeats the button below the latest chat message for unapproved Backlog
+proposals from the current turn (clearing it once accepted, moved out of
+Backlog, or followed by a newer user turn), and shows the same label inside
+unstarted Backlog cards' `Proposed plan` dropdown, backed by same-origin
 `POST /api/approve` with live `planHash` verification, which moves the issue
 straight to Linear `Todo` for automatic Flash dispatch.
 

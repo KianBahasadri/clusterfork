@@ -1,6 +1,9 @@
 **
 !agents/
 !agents/AGENTS.md
+!skills/
+!skills/linear/
+!skills/linear/SKILL.md
 !symphony/
 !symphony/__main__.py
 !symphony/__init__.py

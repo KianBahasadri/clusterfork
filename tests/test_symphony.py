@@ -2293,6 +2293,143 @@ else:
         set_state.assert_awaited_once_with(ISSUE, "Todo", "unstarted")
         coord_respond.assert_not_awaited()
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    async def test_plan_proposal_stays_hidden_after_task_completes_and_page_reloads(self):
+        app = self.app()
+        live_issue = {
+            "id": "lin-202", "identifier": ISSUE, "title": "Completed proposal",
+            "url": "https://linear.app/test/issue/KIAN-1",
+            "state": {"name": "Backlog", "type": "backlog", "color": "#999"},
+            "project": {"id": "project"}, "description": "Original body",
+            "labels": {"nodes": []},
+        }
+        plan = "### Steps\n\n- Implement.\n- Verify."
+
+        async def fake_update(_id, *, description):
+            live_issue["description"] = description
+            return dict(live_issue)
+
+        app.repos[REPO] = [{"id": "project", "name": "Fixture", "icon": "", "repo": REPO}]
+        app.runner.chat("user", f"Propose a plan for {ISSUE}.", repo=REPO)
+        with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos), \
+             patch.object(app.linear, "issue", new_callable=AsyncMock, return_value=live_issue), \
+             patch.object(app.linear, "update", side_effect=fake_update):
+            await app.tool("set_plan", {"issue_id": ISSUE, "plan": plan})
+        app.runner.chat("assistant", "Plan saved and ready.", repo=REPO)
+
+        plan_hash = issue_summary(live_issue)["planHash"]
+        with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos), \
+             patch.object(app.linear, "issue", new_callable=AsyncMock, return_value=live_issue), \
+             patch.object(app.linear, "set_state", new_callable=AsyncMock):
+            await app.approve_plan({"issue": ISSUE, "planHash": plan_hash})
+
+        # Simulate worker completion: task moves to phase='done' (dropped from runner.status())
+        # and Linear transitions the issue to Done before the browser reloads.
+        with app.runner.db:
+            app.runner.db.execute(
+                """INSERT INTO tasks(issue,project,repo,title,plan,phase,updated)
+                   VALUES (?,?,?,?,?,'done',1)""",
+                (ISSUE, "project", REPO, live_issue["title"], plan),
+            )
+        live_issue["state"] = {"name": "Done", "type": "completed", "color": "#0a0"}
+        app.issue_snapshot = [{
+            "id": "project", "name": "Fixture", "icon": "", "repo": REPO,
+            "issues": [issue_summary(live_issue)],
+        }]
+        app.issue_revision = "rev-done"
+
+        state = await app.state(0, project="project")
+        self.assertEqual(state["tasks"], [])
+
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const state = JSON.parse(fs.readFileSync(0, "utf8"));
+const nodes = new Map();
+const makeNode = (tag = "div", id = "") => {
+  const node = {
+    tag, id, textContent: "", innerHTML: "", value: "", hidden: false, disabled: false, open: false,
+    dataset: {}, style: {setProperty() {}}, listeners: {}, children: [],
+    classList: {add() {}, remove() {}, toggle() {}},
+    addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, focus() {},
+    contains() { return false; },
+    closest() { return makeNode("aside"); },
+    append(...items) { this.children.push(...items); },
+    prepend(...items) { this.children.unshift(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) return c;
+        const nested = c.querySelector?.(sel);
+        if (nested) return nested;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const out = [];
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) out.push(c);
+        if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+      }
+      return out;
+    },
+  };
+  return node;
+};
+const doc = {
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  querySelector() { return this.getElementById("main"); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+  activeElement: null,
+};
+const fetch = async () => ({ok: true, json: async () => state});
+const ctx = vm.createContext({
+  document: doc, fetch, setInterval: () => 0, setTimeout: () => 0, clearTimeout() {},
+  requestAnimationFrame: (fn) => fn(), console,
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+(async () => {
+  await vm.runInContext("poll()", ctx);
+  vm.runInContext("flushChat()", ctx);
+  const pendingBox = doc.getElementById("pending-plan-actions");
+  const inline = doc.getElementById("messages").querySelectorAll(".plan-accept-button")
+    .map((b) => ({text: b.textContent, disabled: b.disabled, state: b.dataset.state}));
+  const queueButtons = doc.getElementById("queue").querySelectorAll(".plan-accept-button").length;
+  console.log(JSON.stringify({
+    pendingHidden: pendingBox.hidden,
+    pendingCount: pendingBox.children.length,
+    inline,
+    queueButtons,
+  }));
+})();
+"""
+        panes = Path(__file__).resolve().parents[1] / "symphony/web/panes.js"
+        app_js = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
+        proc = subprocess.run(
+            ["node", "-e", probe, str(panes), str(app_js)],
+            input=json.dumps(state), text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertEqual(res, {
+            "pendingHidden": True,
+            "pendingCount": 0,
+            "inline": [{"text": "Approved", "disabled": True, "state": "approved"}],
+            "queueButtons": 0,
+        })
+
     async def test_repo_buttons_and_diagram_persist_and_scope_per_repo_state(self):
         app = self.app()
         second = "owner/second"
@@ -3610,8 +3747,35 @@ class SharedAgentsImageTests(unittest.TestCase):
         ignore = (root / ".dockerignore").read_text()
         self.assertIn("!agents/", ignore)
         self.assertIn("!agents/AGENTS.md", ignore)
+        self.assertIn("!skills/", ignore)
+        self.assertIn("!skills/linear/", ignore)
+        self.assertIn("!skills/linear/SKILL.md", ignore)
         canonical = (root / "agents/AGENTS.md").read_text()
         self.assertIn("# Symphony global AGENTS.md", canonical)
+
+    def test_every_dockerfile_copy_source_is_allowed_by_dockerignore(self):
+        root = Path(__file__).resolve().parents[1]
+        ignore_lines = {
+            line.strip()
+            for line in (root / ".dockerignore").read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        for line in (root / "symphony/Dockerfile").read_text().splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("COPY ") or "--from=" in stripped:
+                continue
+            src = stripped.split()[1].rstrip("/")
+            self.assertTrue((root / src).exists(), f"Missing Dockerfile COPY source: {src}")
+            parts = Path(src).parts
+            for depth in range(1, len(parts)):
+                parent = "/".join(parts[:depth]) + "/"
+                self.assertIn(f"!{parent}", ignore_lines, f".dockerignore missing !{parent} for {src}")
+            allowed = (
+                f"!{src}" in ignore_lines
+                or f"!{src}/" in ignore_lines
+                or (len(parts) > 1 and f"!{parts[0]}/" in ignore_lines and f"!{parts[0]}/**" in ignore_lines)
+            )
+            self.assertTrue(allowed, f".dockerignore does not allow Dockerfile COPY source {src}")
 
 
 class PlanTests(unittest.TestCase):

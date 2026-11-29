@@ -700,7 +700,7 @@ function renderIssue(issue, today) {
     const body = element("div", "", "plan issue-markdown");
     body.innerHTML = issue.planHtml;
     plan.append(summary, body);
-    if (!task) {
+    if (!task && (!issue.state?.type || issue.state.type === "backlog")) {
       if (issue.planHash) {
         const actions = element("div", "", "plan-proposal-actions");
         const accept = element("button", "", "plan-accept-button");
@@ -752,34 +752,57 @@ function acceptPlanLabel(issueId) {
   return issueId ? "Accept plan for " + issueId : "Accept";
 }
 
-function renderPendingPlanActions(containers, latestByIssue) {
-  if (!pendingPlanActionsEl) return;
-  let latestProposalId = 0;
-  for (const box of containers) {
-    const msgId = Number(box.dataset.messageId) || 0;
-    if (msgId > latestProposalId) latestProposalId = msgId;
+function liveIssueIndex() {
+  const index = new Map();
+  for (const project of currentProjects) {
+    for (const issue of project.issues || []) {
+      if (issue?.identifier) index.set(issue.identifier, issue);
+    }
   }
-  let turnStartId = 0;
+  return index;
+}
+
+function planProposalState(issueId, msgId, latestByIssue, liveIssues) {
+  if (!issueId) return "superseded";
+  const live = liveIssues.get(issueId);
+  if (live) {
+    const stateType = live.state?.type || "";
+    if (stateType === "canceled") return "closed";
+    if (stateType && stateType !== "backlog") return "approved";
+  } else if (currentProjects.length > 0) {
+    return "approved";
+  }
+  if (approvedPlans.has(issueId) || tasks.some((item) => item.issue === issueId)) {
+    return "approved";
+  }
+  if (msgId !== latestByIssue.get(issueId)) return "superseded";
+  return "active";
+}
+
+function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
+  if (!pendingPlanActionsEl) return;
   const children = [...(messages.children || [])];
+  let latestUserId = 0;
   for (const node of children) {
     if (node.dataset?.role !== "user") continue;
     const msgId = Number(node.dataset?.messageId) || 0;
-    if (msgId < latestProposalId && msgId > turnStartId) turnStartId = msgId;
+    if (msgId > latestUserId) latestUserId = msgId;
   }
   const lastChild = children[children.length - 1];
   const lastId = Number(lastChild?.dataset?.messageId) || 0;
-  const hasAfterChat = Boolean(renderedStream || renderedActivityKey) || queuedMessages.length > 0;
-  const pending = containers
-    .filter((box) => {
-      const issue = box.dataset.issue || "";
-      const msgId = Number(box.dataset.messageId) || 0;
-      if (!issue || !msgId || !box.dataset.planHash) return false;
-      if (msgId !== latestByIssue.get(issue) || msgId <= turnStartId) return false;
-      const recorded = approvedPlans.has(issue) || tasks.some((item) => item.issue === issue);
-      if (recorded) return false;
-      return lastId > msgId || hasAfterChat;
-    })
-    .sort((a, b) => (Number(a.dataset.messageId) || 0) - (Number(b.dataset.messageId) || 0));
+  const hasAfterChat = Boolean(renderedStream || renderedActivityKey);
+  const pending = queuedMessages.length > 0
+    ? []
+    : containers
+      .filter((box) => {
+        const issue = box.dataset.issue || "";
+        const msgId = Number(box.dataset.messageId) || 0;
+        if (!issue || !msgId || !box.dataset.planHash) return false;
+        if (msgId <= latestUserId) return false;
+        if (planProposalState(issue, msgId, latestByIssue, liveIssues) !== "active") return false;
+        return lastId > msgId || hasAfterChat;
+      })
+      .sort((a, b) => (Number(a.dataset.messageId) || 0) - (Number(b.dataset.messageId) || 0));
   if (!pending.length) {
     pendingPlanActionsEl.hidden = true;
     pendingPlanActionsEl.replaceChildren?.();
@@ -830,6 +853,7 @@ function syncApproveButtons() {
     const msgId = Number(box.dataset.messageId) || 0;
     if (issue && msgId >= (latestByIssue.get(issue) || 0)) latestByIssue.set(issue, msgId);
   }
+  const liveIssues = liveIssueIndex();
   for (const box of containers) {
     const issue = box.dataset.issue || "";
     const planHash = box.dataset.planHash || "";
@@ -838,22 +862,25 @@ function syncApproveButtons() {
     const button = box.querySelector(".plan-accept-button");
     const err = box.querySelector(".plan-accept-error");
     if (!button || !err) continue;
-    const recorded = approvedPlans.has(issue) || tasks.some((item) => item.issue === issue);
-    const superseded = !recorded && msgId !== latestByIssue.get(issue);
-    const busy = approvingPlans.has(key);
-    button.textContent = recorded ? "Approved" : superseded ? "Superseded" : busy ? "Approving…" : acceptPlanLabel(issue);
-    button.disabled = recorded || superseded || busy;
-    button.dataset.state = recorded ? "approved" : superseded ? "superseded" : busy ? "pending" : "active";
-    if (recorded || superseded) proposalErrors.delete(key);
+    const state = planProposalState(issue, msgId, latestByIssue, liveIssues);
+    const busy = state === "active" && approvingPlans.has(key);
+    button.textContent = state === "approved" ? "Approved"
+      : state === "closed" ? "Closed"
+      : state === "superseded" ? "Superseded"
+      : busy ? "Approving…"
+      : acceptPlanLabel(issue);
+    button.disabled = state !== "active" || busy;
+    button.dataset.state = busy ? "pending" : state;
+    if (state !== "active") proposalErrors.delete(key);
     const errText = proposalErrors.get(key) || "";
     err.textContent = errText;
     err.hidden = !errText;
-    if (planHash && !recorded && !superseded && button.dataset.bound !== "1") {
+    if (planHash && state === "active" && button.dataset.bound !== "1") {
       button.dataset.bound = "1";
       button.addEventListener("click", () => acceptPlan(issue, planHash, key));
     }
   }
-  renderPendingPlanActions(containers, latestByIssue);
+  renderPendingPlanActions(containers, latestByIssue, liveIssues);
 }
 
 async function proposePlan(issue, button) {
@@ -2312,7 +2339,6 @@ async function poll() {
     issueDay = today;
     tasks = state.tasks;
     workByRepo = state.workByRepo || {};
-    syncApproveButtons();
     if (state.projects) {
       if (!issueRevision) selected = state.view;
       updateProjects(state.projects, redrawIssues);
@@ -2320,6 +2346,7 @@ async function poll() {
     } else if (redrawIssues) {
       renderPanes();
     }
+    syncApproveButtons();
     updateRepoActivity(state.repoActivity, selectedRepo ?? activeRepo);
     syncProjectChipOrder();
     renderRepoButtons(state.buttons || [], selectedRepo ?? activeRepo);
