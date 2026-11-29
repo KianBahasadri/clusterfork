@@ -56,6 +56,7 @@ ACTIVE_LOCK_PHASES = ("working", "publishing", "ci", "finishing")
 STOPPED_PHASES = ("parked", "blocked", "finish_failed")
 PREVIEW_CLOSE_PHASES = (*STOPPED_PHASES, "preview", "preview_queued")
 PREVIEW_FEEDBACK_LIMIT = 2000
+CHECK_TIMEOUT_SECONDS = 60
 MANUAL_PAUSE_KEY = "manual_pause"
 MANUAL_PAUSE_MODES = {"", "paused", "hard_stopped"}
 LAST_STOP_OUTCOME_KEY = "last_stop_outcome"
@@ -195,6 +196,9 @@ def preview_direction(row, artifacts):
         return ""
     feedback = row.get("preview_feedback")
     direction = f"\nApply this feedback to the existing preview worktree:\n{feedback}\n" if feedback else ""
+    if not feedback and row.get("preview_revision"):
+        direction = ("\nRetry against current origin/main. Reconcile the task with the current code, "
+                     "which may already include changes from an earlier approval.\n")
     return f"""
 {direction}
 Record a 5–15 second walkthrough of the changed UI using `/opt/symphony/bin/python` and
@@ -227,7 +231,7 @@ Task:
 
 
 def escalation_prompt(row, artifacts, receipt):
-    base = "the existing preview branch" if row.get("preview_revision") else "origin/main"
+    base = "the existing preview branch" if row.get("preview_feedback") else "origin/main"
     return f"""Implement {row['issue']} ({row['title']}) in this clean Git worktree reset to {base}.
 Read and follow the repository's AGENTS.md. Do not push, change Linear, or open a pull request.
 You are running inside a headless Linux container (non-root, no X11/Wayland display, no host desktop systemd): adapt desktop-only AGENTS.md steps to headless equivalents when available, skip host-only side effects (live GUI reloads, desktop notifications, host service restarts), and record any remaining local-desktop verification in {artifacts / 'notes.md'}.
@@ -1162,7 +1166,7 @@ class Runner:
     def status(self):
         return self.rows(
             """SELECT issue, repo, title, phase, tier, escalated, trigger, branch,
-                      attempts, session, check_exit, detail, revision, preview_revision
+                      attempts, session, check_exit, detail, revision, preview, preview_revision
                FROM tasks WHERE phase != 'done' ORDER BY updated DESC"""
         )
 
@@ -1452,7 +1456,9 @@ class Runner:
         if not isinstance(issue, str) or not TASK_ID_RE.fullmatch(issue):
             raise ValueError("Enter a valid task ID.")
         row = self.task(issue)
-        if row["phase"] != "preview" or revision != row["preview_revision"]:
+        discard_parked = action == "discard" and row["phase"] == "parked" and not is_linear_task(row)
+        if (not row["preview"] or revision != row["preview_revision"]
+                or (row["phase"] != "preview" and not discard_parked)):
             raise BusyError("This preview changed. Open the latest preview and try again.")
         if action == "feedback":
             if not isinstance(feedback, str) or not 0 < len(feedback.strip()) <= PREVIEW_FEEDBACK_LIMIT:
@@ -1619,11 +1625,12 @@ class Runner:
         self.active_procs[issue] = process
         self.change(issue, pid=process.pid)
         try:
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(CHECK_TIMEOUT_SECONDS):
                 status = await process.wait()
         except TimeoutError:
-            self.close_execution_kind(issue, "verification", detail="Verification timed out after 30 seconds.")
-            raise RuntimeError("Verification timed out after 30 seconds.") from None
+            detail = f"Verification timed out after {CHECK_TIMEOUT_SECONDS} seconds."
+            self.close_execution_kind(issue, "verification", detail=detail)
+            raise RuntimeError(detail) from None
         finally:
             if self.active_procs.get(issue) is process:
                 self.active_procs.pop(issue, None)
@@ -1716,6 +1723,9 @@ class Runner:
 
     async def run_worker(self, issue):
         row = self.task(issue)
+        # Feedback stays on the reviewed branch. Other retries start on current main,
+        # while the previous preview revision remains the lease for replacing the ref.
+        start_revision = row["preview_revision"] if row["preview_feedback"] else ""
         worktree, artifacts = self.worktree(issue), self.artifacts(issue)
         log_path = artifacts / "worker.log"
         attempt_id = self.record_execution(
@@ -1731,7 +1741,7 @@ class Runner:
             self.mark_attempt_notes_ready(issue, attempt_id)
             repo_path = await self.checkout(row["repo"])
             base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=row["preview_revision"])
+                                                    preview_revision=start_revision)
             self.change(issue, base=base, revision=None, workflows=None)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
             await self.park(issue, str(error))
@@ -1826,7 +1836,7 @@ class Runner:
             self.mark_attempt_notes_ready(issue, esc_attempt_id)
             repo_path = await self.checkout(row["repo"])
             base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=row["preview_revision"])
+                                                    preview_revision=start_revision)
             self.change(issue, base=base)
             self.open_execution(issue, "worker", detail=f"Tier-2 escalation ({ESCALATION_MODEL}) started.",
                                 data={"attempt": esc_attempt, "attemptId": esc_attempt_id, "tier": "agy"})
@@ -1974,22 +1984,29 @@ class Runner:
             if issue not in self.task_jobs:
                 self.issue_job(issue, self.retire_preview(issue))
 
-    async def delete_preview_branch(self, row):
+    async def delete_task_branches(self, row, *kinds):
         repo = self.repo_dir(row["repo"])
         if repo.is_dir():
-            ref = f"refs/heads/symphony/preview-{row['issue']}"
-            current = await git(repo, "ls-remote", "--refs", "origin", ref)
-            if current:
-                revision = current.split()[0]
-                await git(repo, "push", f"--force-with-lease={ref}:{revision}", "origin", f":{ref}")
+            refs = [f"refs/heads/symphony/{kind}-{row['issue']}" for kind in kinds]
+            current = await git(repo, "ls-remote", "--refs", "origin", *refs)
+            leases, deletes = [], []
+            for line in current.splitlines():
+                revision, _, ref = line.partition("\t")
+                if ref in refs:
+                    leases.append(f"--force-with-lease={ref}:{revision}")
+                    deletes.append(f":{ref}")
+            if deletes:
+                await git(repo, "push", *leases, "origin", *deletes)
 
     async def retire_preview(self, issue):
         row = self.task(issue)
         try:
             async with asyncio.timeout(180):
-                await self.delete_preview_branch(row)
+                kinds = ("preview",) if is_linear_task(row) else ("preview", "parked")
+                await self.delete_task_branches(row, *kinds)
                 await self.cleanup(issue)
-                (self.artifacts(issue) / VIDEO_NAME).unlink(missing_ok=True)
+                for name in (VIDEO_NAME, PENDING_VIDEO):
+                    (self.artifacts(issue) / name).unlink(missing_ok=True)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
             with self.db:
                 self.db.execute("UPDATE tasks SET detail=? WHERE issue=?",
@@ -2217,7 +2234,7 @@ class Runner:
         row = self.task(issue)
         if row["preview"]:
             try:
-                await self.delete_preview_branch(row)
+                await self.delete_task_branches(row, "preview")
             except (RuntimeError, OSError, TimeoutError) as error:
                 detail = f"Publication verified. Cannot delete the preview branch: {error or 'Git timed out.'}"
                 self.close_open_execution(issue)

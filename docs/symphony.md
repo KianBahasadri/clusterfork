@@ -348,24 +348,33 @@ recover automatically.
 ### Visual previews
 
 Use `/preview <prompt>` in chat or apply the exact `Preview` label to a Linear
-issue before dispatch from `Todo`. Symphony runs targeted `checks.sh` when
-present and asks the worker to record a 5–15 second headless Playwright WebM
-against local files, fixtures, or a loopback-only server. Projects without a
-locally runnable or mockable UI park with an actionable blocker. The image
-ships Chromium and Playwright's FFmpeg. Symphony serves each `runs/<id>/walkthrough.webm`
-with byte ranges, caps it at 12 MiB, and retains the latest 30 recordings.
+issue before dispatch from `Todo`. To use a pasted screenshot, ask the coordinator
+to make the change and show you a walkthrough before merging. The coordinator
+can pass `preview: true` to `enqueue_task`. Symphony runs targeted `checks.sh`
+with a 60-second timeout when present and asks the worker to record a 5–15 second
+headless Playwright WebM against local files, fixtures, or a loopback-only
+server. Projects without a locally runnable or mockable UI park with an
+actionable blocker. The image ships Chromium and Playwright's FFmpeg. Symphony
+serves each `runs/<id>/walkthrough.webm` with byte ranges, caps it at 12 MiB,
+and retains the latest 30 recordings.
 
 Each successful round pushes one commit with GitHub Actions' `[skip ci]` marker
 to `symphony/preview-<id>`, removes its worktree, and waits in `preview`. The
 repository lock is free, and the preview survives restarts without holding
 up auto-updates. Watch in chat or use **Open preview** on the issue card to jump
-to the walkthrough in the issue modal's Execution tab. **Request changes**
-queues a fresh worker turn on the preview branch and replaces the walkthrough.
+to the walkthrough in the issue modal's Execution tab. Ad hoc previews have an
+**Open preview** shortcut above the composer that also opens collapsed sessions.
+**Request changes** queues a fresh worker turn on the preview branch and
+replaces the walkthrough.
 **Approve & merge** queues the reviewed commit for rebase, optional checks, a
 squash push to `main`, and GitHub Actions. Symphony deletes the preview branch
-after verification, then marks the Linear issue `Done`. Conflicts and CI failures
-park the task. **Discard** or closing the Linear issue retires the preview and
-deletes its branch and recording.
+after verification, then marks the Linear issue `Done`. After a conflict or CI
+failure during approval, `/retry <id>` starts on current `origin/main` and
+replaces the preview. A retry after failed feedback resumes from the reviewed
+preview branch. Use **Discard** in the walkthrough or **Discard preview** above
+the composer for a parked ad hoc preview. Confirming the action or closing the
+Linear issue deletes the preview branch and recording. Discarding an ad hoc
+preview also removes its parked branch.
 
 ## Deploy on Guaranine
 

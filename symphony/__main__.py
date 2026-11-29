@@ -661,12 +661,14 @@ class Symphony:
         if name == "create_issue":
             return await self.create_issue(args)
         if name == "enqueue_task":
-            if not isinstance(args, dict) or not {"repo", "prompt"} <= set(args) <= {"repo", "prompt", "title"}:
+            if (not isinstance(args, dict) or not {"repo", "prompt"} <= set(args) <= set(TOOL_SPECS[name][1])
+                    or not isinstance(args.get("preview", False), bool)):
                 raise ValueError("Invalid enqueue_task arguments.")
             repo = str(args["repo"]).strip().lower().removesuffix(".git")
             if repo not in await self.refresh_projects():
                 raise ValueError(f"Unknown repository {repo}.")
-            return self.runner.enqueue_adhoc(repo, str(args["prompt"]), str(args.get("title") or ""))
+            return self.runner.enqueue_adhoc(repo, str(args["prompt"]), str(args.get("title") or ""),
+                                             preview=args.get("preview", False))
         keys = TOOL_SPECS[name][1]
         if not isinstance(args, dict) or set(args) != set(keys) or any(not isinstance(args[key], str) for key in keys):
             raise ValueError("Invalid tool arguments.")
@@ -1652,6 +1654,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("Cache-Control", "private, no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             if header is not None:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             try:

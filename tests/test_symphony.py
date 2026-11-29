@@ -878,6 +878,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         tools = {tool["name"]: tool for tool in TOOLS}
         self.assertEqual(tools["create_issue"]["inputSchema"], CREATE_ISSUE_SCHEMA)
         self.assertEqual(tools["enqueue_task"]["inputSchema"], ENQUEUE_TASK_SCHEMA)
+        self.assertEqual(ENQUEUE_TASK_SCHEMA["properties"]["preview"]["type"], "boolean")
+        self.assertNotIn("preview", ENQUEUE_TASK_SCHEMA["required"])
         for name in ("set_plan", "set_issue_state", "create_issue", "list_repos", "worker_status",
                      "retry_task", "enqueue_task", "list_repo_buttons", "set_repo_button",
                      "delete_repo_button", "render_diagram"):
@@ -899,6 +901,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         for name, args in [
             ("set_plan", {"issue_id": ISSUE, "plan": 1}),
             ("enqueue_task", {"repo": REPO}),
+            ("enqueue_task", {"repo": REPO, "prompt": "Fix menu", "preview": "true"}),
             ("set_issue_state", {"issue_id": "kian-101", "state": "Todo"}),
         ]:
             with self.subTest(name=name, args=args), \
@@ -1647,12 +1650,15 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
              patch.dict(os.environ, {"SYMPHONY_INTERNAL_URL": url, "SYMPHONY_INTERNAL_TOKEN": app.internal_token}):
             ok = await asyncio.to_thread(mcp_handle_message, {
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": {"name": "enqueue_task", "arguments": {"repo": REPO, "prompt": "Fix typo", "title": "Fix typo"}},
+                "params": {"name": "enqueue_task", "arguments": {
+                    "repo": REPO, "prompt": "Widen the dropdown shown in the screenshot", "preview": True,
+                }},
             })
         self.assertFalse(ok["result"]["isError"])
         payload = json.loads(ok["result"]["content"][0]["text"])
         self.assertEqual(payload["issue"], "ADHOC-1")
         self.assertEqual(self.runner.task("ADHOC-1")["phase"], "queued")
+        self.assertTrue(self.runner.task("ADHOC-1")["preview"])
 
     async def test_mcp_command_lists_symphony_and_configured_servers(self):
         app = self.app()
@@ -2818,6 +2824,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         with patch.object(app, "refresh_projects", new_callable=AsyncMock, return_value=app.repos):
             second = await app.tool("enqueue_task", {"repo": REPO, "prompt": "Second adhoc", "title": "Second"})
         self.assertEqual(second["issue"], "ADHOC-2")
+        self.assertFalse(self.runner.task("ADHOC-2")["preview"])
 
         with patch("symphony.runner.ci_runs", AsyncMock(return_value=[
                 {"path": ".github/workflows/test.yml", "status": "completed", "conclusion": "success"}])):
@@ -2943,7 +2950,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(self.git(self.remote, "rev-parse", "main"), initial)
         self.assertEqual(self.git(self.remote, "branch", "--list", "symphony/preview-ADHOC-1"), "")
 
-    async def test_preview_approval_conflict_parks_with_reviewed_branch_preserved(self):
+    async def test_preview_approval_conflict_retries_from_current_main(self):
         self.runner.enqueue_adhoc(REPO, "Change the menu", preview=True)
         with patch.object(self.runner, "run_opencode", self.record_fixture_preview):
             await self.runner.dispatch_queued()
@@ -2959,6 +2966,26 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertIn("merge conflict", self.runner.task("ADHOC-1")["detail"])
         self.assertEqual(self.git(self.remote, "rev-parse", "symphony/preview-ADHOC-1"), revision)
         self.assertEqual(self.git(self.remote, "show", "main:verified.txt"), "conflicts from main")
+
+        async def reconcile(issue, args, cwd, env, log):
+            self.assertIn("Retry against current origin/main", args[-1])
+            self.assertEqual((cwd / "verified.txt").read_text(), "conflicts from main\n")
+            await self.record_fixture_preview(issue, args, cwd, env, log)
+
+        current_main = self.git(self.remote, "rev-parse", "main")
+        await self.app().handle(REPO, "/retry ADHOC-1", "/retry ADHOC-1")
+        with patch.object(self.runner, "run_opencode", reconcile):
+            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1"])
+            await self.phase("preview", issue="ADHOC-1")
+        self.assertEqual(self.git(self.remote, "rev-parse", "symphony/preview-ADHOC-1^"), current_main)
+        updated = self.runner.task("ADHOC-1")["preview_revision"]
+        self.assertNotEqual(updated, revision)
+        self.runner.preview_action("ADHOC-1", updated, "approve")
+        with patch("symphony.runner.ci_runs", AsyncMock(return_value=[{
+            "path": ".github/workflows/test.yml", "status": "completed", "conclusion": "success",
+        }])):
+            await self.runner.dispatch_queued()
+            await self.phase("done", issue="ADHOC-1")
 
     async def test_preview_approval_rechecks_without_rebase_and_parks_on_failed_ci(self):
         self.queue_linear_todo()
@@ -2978,6 +3005,62 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(self.git(self.remote, "rev-parse", f"symphony/preview-{ISSUE}"), revision)
         self.assertEqual(self.linear.state_calls, [(ISSUE, "In Progress", "started")])
         self.assertEqual(len(self.runner.rows("SELECT 1 FROM execution WHERE issue=? AND kind='verification'", (ISSUE,))), 2)
+        landed = self.git(self.remote, "rev-parse", "main")
+        self.assertEqual(landed, self.runner.task(ISSUE)["revision"])
+
+        async def repair(issue, args, cwd, env, log):
+            self.assertEqual(self.git(cwd, "rev-parse", "HEAD"), landed)
+            self.assertEqual((cwd / "verified.txt").read_text(), "first pass\n")
+            await self.record_fixture_preview(issue, args, cwd, env, log)
+            (cwd / "verified.txt").write_text("fixed CI\n")
+
+        self.runner.retry(ISSUE)
+        with patch.object(self.runner, "run_opencode", repair):
+            self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            await self.phase("preview")
+        self.assertEqual(self.git(self.remote, "rev-parse", f"symphony/preview-{ISSUE}^"), landed)
+        self.assertEqual(self.git(self.remote, "rev-parse", "main"), landed)
+        self.assertEqual(self.git(self.remote, "show", f"symphony/preview-{ISSUE}:verified.txt"), "fixed CI")
+
+    async def test_parked_adhoc_feedback_retry_preserves_baseline_and_can_discard(self):
+        issue = self.runner.enqueue_adhoc(REPO, "Change the menu", preview=True)["issue"]
+        with patch.object(self.runner, "run_opencode", self.record_fixture_preview):
+            await self.runner.dispatch_queued()
+            await self.phase("preview", issue=issue)
+
+        async def failed_feedback(task, args, cwd, env, log):
+            self.assertIn("Make the menu wider", args[-1])
+            self.assertEqual((cwd / "verified.txt").read_text(), "first pass\n")
+            self.assertFalse((cwd / "main-only.txt").exists())
+            (cwd / "verified.txt").write_text("incomplete change\n")
+            raise RuntimeError("Worker died before recording.")
+
+        (self.repo / "main-only.txt").write_text("Main moved while previewing.\n")
+        self.git(self.repo, "add", "main-only.txt")
+        self.git(self.repo, "commit", "-m", "Advance main")
+        self.git(self.repo, "push", "origin", "main")
+        revision = self.runner.task(issue)["preview_revision"]
+        preview_branch = f"symphony/preview-{issue}"
+        parked_branch = f"symphony/parked-{issue}"
+        self.runner.preview_action(issue, revision, "feedback", "Make the menu wider")
+        with patch.object(self.runner, "run_opencode", failed_feedback):
+            await self.runner.dispatch_queued()
+            await self.phase("parked", issue=issue)
+            self.runner.retry(issue)
+            await self.runner.dispatch_queued()
+            await self.phase("parked", issue=issue)
+        self.assertEqual(self.git(self.remote, "rev-parse", preview_branch), revision)
+        self.assertEqual(self.git(self.remote, "show", f"{parked_branch}:verified.txt"), "incomplete change")
+        self.assertIn("Worker died before recording", self.runner.task(issue)["detail"])
+        with self.assertRaises(BusyError):
+            self.runner.preview_action(issue, "stale", "discard")
+        with self.assertRaises(BusyError):
+            self.runner.preview_action(issue, revision, "approve")
+        self.runner.preview_action(issue, revision, "discard")
+        await self.phase("done", issue=issue)
+        self.assertEqual(self.git(self.remote, "branch", "--list", preview_branch, parked_branch), "")
+        self.assertFalse((self.runner.artifacts(issue) / VIDEO_NAME).exists())
+        self.assertNotIn(issue, [task["issue"] for task in self.runner.status()])
 
     async def test_worker_env_strips_secrets_sets_mcp_and_denies_websearch_and_push(self):
         shared = self.root / "shared-AGENTS.md"
@@ -3729,6 +3812,7 @@ class ChatHttpTests(unittest.TestCase):
                 self.assertEqual(headers["Content-Length"], str(len(body)))
                 if body:
                     self.assertEqual(headers["Content-Type"], "video/webm")
+                    self.assertEqual(headers["Content-Security-Policy"], "sandbox; default-src 'none'")
                 self.assertEqual(handler.wfile.getvalue(), body)
 
     def test_walkthrough_refuses_traversal_links_invalid_and_oversized_files_and_prunes_oldest(self):
