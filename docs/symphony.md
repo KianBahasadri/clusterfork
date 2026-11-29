@@ -346,9 +346,11 @@ has no Kubernetes API egress.
 Each image bakes its source commit as `SYMPHONY_COMMIT`. Symphony checks GHCR
 every 60 seconds and offers **Update** in chat with a compare link and commit
 summary when a newer `:main` digest exists. Clicking **Update** drains new
-dispatches until active work finishes (**Cancel** restores dispatch
-immediately; draining resets on restart). Browser tabs automatically reload
-when a newer server `version` is detected once the composer and modals are idle.
+dispatches until active work finishes; draining only enables while an update is
+available and clears automatically if none remains pending (**Cancel** restores
+dispatch immediately; draining resets on restart). Browser tabs automatically
+reload when a newer server `version` is detected once the composer and modals
+are idle.
 
 Kubernetes NetworkPolicy enforces default-deny in the namespace, allowing the
 Symphony pod only DNS, public TCP 443 egress, port 8081 ingress from

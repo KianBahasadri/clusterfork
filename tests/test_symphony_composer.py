@@ -1059,6 +1059,64 @@ console.log(JSON.stringify({unsafeHidden, single, multi, clearedHidden: details.
         self.assertTrue(res["clearedHidden"])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_drain_rejection_clears_stale_update_notice_immediately(self):
+        app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+const makeNode = (tag = "div", id = "") => ({
+  tag, id, textContent: "", innerHTML: "", value: "", hidden: true, disabled: false, open: false,
+  dataset: {}, style: {setProperty() {}}, listeners: {}, children: [],
+  classList: {add() {}, remove() {}},
+  addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+  setAttribute(n, v) { this[n] = String(v); }, removeAttribute(n) { delete this[n]; },
+  toggleAttribute() {}, focus() {}, setSelectionRange() {}, contains() { return false; },
+  closest() { return makeNode("aside"); },
+  append(...items) { this.children.push(...items); },
+  prepend(...items) { this.children.unshift(...items); },
+  replaceChildren(...items) { this.children = items; },
+  querySelector() { return null; }, querySelectorAll() { return []; },
+});
+const doc = {
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  querySelector() { return this.getElementById("main"); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const sent = [];
+const fetch = async (_path, options) => {
+  sent.push(JSON.parse(options.body));
+  return {ok: true, json: async () => ({draining: false})};
+};
+const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+const run = (code) => vm.runInContext(code, ctx);
+(async () => {
+  run('updateState = {updateAvailable: true, draining: false, update: {runningCommit: "1".repeat(40), availableCommit: "2".repeat(40), compareUrl: "", commits: []}}; renderUpdateNotice();');
+  const before = {hidden: doc.getElementById("update-notice").hidden};
+  await run('toggleDrain()');
+  const after = {
+    hidden: doc.getElementById("update-notice").hidden,
+    state: run('updateState'),
+  };
+  console.log(JSON.stringify({before, after, sent}));
+})().catch((error) => { console.error(error.stack || error); process.exit(1); });
+"""
+        run = subprocess.run(["node", "-e", probe, str(app)], text=True, capture_output=True, check=False, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertFalse(res["before"]["hidden"])
+        self.assertTrue(res["after"]["hidden"])
+        self.assertEqual(res["after"]["state"], {"updateAvailable": False, "draining": False, "update": None})
+        self.assertEqual(res["sent"], [{"draining": True}])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_auto_reload_triggers_when_idle_and_defers_for_draft_image_dialog_or_send(self):
         app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
         probe = r"""

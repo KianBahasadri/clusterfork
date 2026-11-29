@@ -1983,7 +1983,11 @@ async function toggleDrain() {
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
       body: JSON.stringify({draining}),
     });
-    updateState = {...updateState, draining: result.draining === true};
+    if (draining && result.draining !== true) {
+      updateState = {updateAvailable: false, draining: false, update: null};
+    } else {
+      updateState = {...updateState, draining: result.draining === true};
+    }
   } catch (error) {
     updateError = error.message;
   } finally {

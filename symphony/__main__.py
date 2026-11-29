@@ -683,11 +683,17 @@ class Symphony:
                 await asyncio.to_thread(self.updates.check)
             except (OSError, RuntimeError, TimeoutError, ValueError):
                 pass
+            else:
+                if self.runner.draining and not self.updates.available:
+                    self.runner.draining = False
+                    self.runner.wake.set()
             await asyncio.sleep(UPDATE_CHECK_SECONDS)
 
     async def set_draining(self, draining):
-        self.runner.draining = draining
-        if not draining:
+        target = bool(draining and self.updates.available)
+        was_draining = self.runner.draining
+        self.runner.draining = target
+        if not target and (not draining or was_draining):
             self.runner.wake.set()
         return {"draining": self.runner.draining}
 

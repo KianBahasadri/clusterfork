@@ -163,6 +163,37 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
                 await self.app.check_updates()
         self.assertEqual(len(calls), 2)
 
+    async def test_update_check_clears_draining_when_no_update_remains(self):
+        self.runner.draining = True
+        self.runner.set_manual_pause("paused")
+        self.runner.wake.clear()
+
+        async def cancel_sleep(_seconds):
+            raise asyncio.CancelledError
+
+        with patch.object(self.app.updates, "check", return_value=False), \
+             patch("symphony.__main__.asyncio.sleep", side_effect=cancel_sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.app.check_updates()
+        self.assertFalse(self.runner.draining)
+        self.assertTrue(self.runner.wake.is_set())
+        self.assertEqual(self.runner.manual_pause(), "paused")
+
+    async def test_update_check_failure_preserves_active_draining(self):
+        self.app.updates.available = True
+        self.runner.draining = True
+        self.runner.wake.clear()
+
+        async def cancel_sleep(_seconds):
+            raise asyncio.CancelledError
+
+        with patch.object(self.app.updates, "check", side_effect=OSError("registry unavailable")), \
+             patch("symphony.__main__.asyncio.sleep", side_effect=cancel_sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.app.check_updates()
+        self.assertTrue(self.runner.draining)
+        self.assertFalse(self.runner.wake.is_set())
+
 
 class DrainHttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -212,6 +243,7 @@ class DrainHttpTests(unittest.IsolatedAsyncioTestCase):
             )
         tasks = self.runner.rows("SELECT * FROM tasks")
         chat = self.runner.rows("SELECT * FROM chat")
+        self.app.updates.available = True
 
         status, body = await self.send({"draining": True})
         self.assertEqual((status, body), (200, {"draining": True}))
@@ -227,6 +259,21 @@ class DrainHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.runner.draining)
         self.assertTrue(self.runner.wake.is_set())
         self.assertEqual(self.runner.rows("SELECT * FROM tasks"), tasks)
+
+    async def test_drain_without_available_update_is_a_clearing_noop(self):
+        self.assertFalse(self.app.updates.available)
+        with patch.object(updates, "urlopen", side_effect=AssertionError("registry request")):
+            status, body = await self.send({"draining": True})
+        self.assertEqual((status, body), (200, {"draining": False}))
+        self.assertFalse(self.runner.draining)
+
+        self.runner.draining = True
+        self.runner.wake.clear()
+        with patch.object(updates, "urlopen", side_effect=AssertionError("registry request")):
+            status, body = await self.send({"draining": True})
+        self.assertEqual((status, body), (200, {"draining": False}))
+        self.assertFalse(self.runner.draining)
+        self.assertTrue(self.runner.wake.is_set())
 
     async def test_malformed_drain_requests_are_rejected_without_changing_state(self):
         payloads = [
