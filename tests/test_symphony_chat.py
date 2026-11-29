@@ -2608,6 +2608,53 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(button.text_content(), "Copy summary")
         self.assertTrue(button.is_enabled())
 
+    def test_previous_summary_shows_pending_and_unavailable_without_an_active_request(self):
+        page = self.page
+        page.evaluate("""() => {
+          window.lookupSummary = "pending";
+          window.summaryPayloads = [];
+          window.fetch = async (_path, options) => {
+            summaryPayloads.push(JSON.parse(options.body));
+            return {ok: true, json: async () => ({status: lookupSummary})};
+          };
+          insertMessage({id: 5, role: "user", text: "Old question"});
+          insertMessage({id: 6, role: "system", text: "Context compacted", meta: {kind: "new_session", reason: "compaction"}});
+        }""")
+        button = page.locator(".session-copy-btn")
+        button.click(timeout=3000)
+        page.get_by_role("button", name="Summary pending").wait_for(timeout=2000)
+        self.assertTrue(button.is_enabled())
+        page.evaluate('window.lookupSummary = "unavailable"')
+        button.click(timeout=3000)
+        page.get_by_role("button", name="Summary unavailable").wait_for(timeout=2000)
+        self.assertTrue(button.is_enabled())
+        self.assertEqual(page.evaluate("window.summaryPayloads"), [{"project": "", "startId": 5, "endId": 5}] * 2)
+        self.assertFalse(page.locator(".session-collapse").evaluate("node => node.open"))
+
+    def test_composer_summary_clipboard_retry_expires_when_a_new_message_arrives(self):
+        page = self.page
+        page.evaluate("""() => {
+          window.summaryFetches = 0;
+          window.ClipboardItem = undefined;
+          Object.defineProperty(navigator, "clipboard", {value: {
+            writeText: async () => { throw Error("Clipboard denied"); },
+          }});
+          window.fetch = async () => {
+            summaryFetches += 1;
+            return {ok: true, json: async () => ({status: "ready", summary: "Cached summary", endId: summaryFetches})};
+          };
+          insertMessage({id: 1, role: "user", text: "First"});
+        }""")
+        button = page.locator("#copy-context-btn")
+        button.click(timeout=3000)
+        page.get_by_role("button", name="Copy generated summary").wait_for(timeout=2000)
+        button.click(timeout=3000)
+        self.assertEqual(page.evaluate("window.summaryFetches"), 1)
+        page.evaluate('insertMessage({id: 2, role: "assistant", text: "New message"})')
+        self.assertEqual(button.text_content(), "Copy summary")
+        button.click(timeout=3000)
+        self.assertEqual(page.evaluate("window.summaryFetches"), 2)
+
     def test_repo_prompt_buttons_render_per_repo_and_prepend_on_submit(self):
         self.page.evaluate("""() => {
           window.__postedTexts = [];

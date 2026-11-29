@@ -1710,11 +1710,14 @@ EMPTY= # comment
 
     async def test_session_reset_boundaries_for_new_tools_hash_and_lost_conversation(self):
         app = self.app()
-        self.runner.chat("user", "Earlier question", repo=REPO)
-        self.runner.chat("assistant", "Earlier answer", repo=REPO)
+        first = self.runner.chat("user", "Earlier question", repo=REPO)
+        last = self.runner.chat("assistant", "Earlier answer", repo=REPO)
         self.runner.save_thread(REPO, "conv-old", "stale-tools-hash")
 
-        reset = app.coordinator.reconcile_stale_threads()
+        with patch.object(self.runner, "summarize_chat", return_value="Earlier context") as worker:
+            reset = app.coordinator.reconcile_stale_threads()
+            await asyncio.wait_for(self.runner.summary_jobs[(REPO, first, last)], 3)
+            worker.assert_awaited_once()
         self.assertEqual(reset, [REPO])
         self.assertIsNone(self.runner.thread(REPO))
         latest = self.runner.latest_chat(REPO)
@@ -2293,6 +2296,7 @@ EMPTY= # comment
         app.repos[REPO] = [{"id": "project", "name": "Fixture"}]
         conv_id = "conv-compact-1"
         self.runner.save_thread(REPO, conv_id, TOOLS_HASH)
+        first = self.runner.chat("user", "Before compaction", repo=REPO)
         logs = self.home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs"
         logs.mkdir(parents=True)
         (logs / "transcript_full.jsonl").write_text("\n".join([
@@ -2309,11 +2313,15 @@ EMPTY= # comment
             app.coordinator.last_replies[repo] = "Compacted."
             return "completed"
 
-        with patch.object(app.coordinator, "_run_turn", side_effect=append_checkpoint):
+        with patch.object(app.coordinator, "_run_turn", side_effect=append_checkpoint), \
+             patch.object(self.runner, "summarize_chat", return_value="Previous context") as worker:
             await app.handle(REPO, "/compact", "/compact")
+            await asyncio.wait_for(self.runner.summary_jobs[(REPO, first, first)], 3)
+            worker.assert_awaited_once()
         msgs = (await app.state(0, project="project"))["messages"]
         self.assertEqual(msgs[-1]["text"], "Coordinator context compacted.")
-        self.assertEqual(msgs[-1]["meta"]["kind"], "compaction")
+        self.assertEqual(msgs[-1]["meta"]["kind"], "new_session")
+        self.assertEqual(msgs[-1]["meta"]["reason"], "compaction")
         self.assertIn("**New summary**", msgs[-1]["meta"]["compactionText"])
         self.assertIn("<strong>New summary</strong>", msgs[-1]["meta"]["compactionHtml"])
         self.assertNotIn("<script>", msgs[-1]["meta"]["compactionHtml"])

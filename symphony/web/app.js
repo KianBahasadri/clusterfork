@@ -1874,6 +1874,7 @@ function resetChatView(repo) {
     chatFrame = null;
   }
   lastMessage = 0;
+  latestSummaryMessage = 0;
   pendingMessages = [];
   pendingMessageIds.clear();
   shownMessageIds.clear();
@@ -2443,9 +2444,7 @@ function createMessage(item) {
     timeEl.setAttribute("datetime", new Date(item.createdAt * 1000).toISOString());
     heading.append(timeEl);
   }
-  const compaction = item.meta?.kind === "compaction"
-    && (typeof item.meta.compactionHtml === "string" || typeof item.meta.compactionText === "string")
-    && (item.meta.compactionHtml || item.meta.compactionText);
+  const compaction = item.meta?.compactionHtml || item.meta?.compactionText;
   if (compaction) {
     const details = element("details", "", "compaction-details");
     const summary = element("summary", item.text || "Coordinator context compacted.");
@@ -2510,6 +2509,7 @@ function isSessionBoundary(item) {
 function sessionResetBadgeText(reason) {
   if (reason === "tools_updated") return "Reset · tools updated";
   if (reason === "session_lost") return "Reset · context lost";
+  if (reason === "compaction") return "Compacted";
   return "";
 }
 
@@ -2529,6 +2529,7 @@ function copyTextToClipboard(text) {
 }
 
 const summaryCopies = new WeakMap();
+let latestSummaryMessage = 0;
 
 function resetComposerSummary() {
   const button = byId("copy-context-btn");
@@ -2537,6 +2538,7 @@ function resetComposerSummary() {
   button.textContent = button.dataset.defaultLabel;
   button.title = button.dataset.defaultTitle;
   button.dataset.state = "";
+  button.removeAttribute("aria-busy");
 }
 
 async function summarizeAndCopyContext(button, range = null) {
@@ -2546,7 +2548,8 @@ async function summarizeAndCopyContext(button, range = null) {
   const {defaultLabel, defaultTitle} = button.dataset;
   const project = selected;
   const cached = summaryCopies.get(button);
-  const copy = {project, summary: cached?.project === project ? cached.summary : ""};
+  const reuse = cached?.project === project && (range || cached.endId >= latestSummaryMessage);
+  const copy = {project, summary: reuse ? cached.summary : "", endId: reuse ? cached.endId : latestSummaryMessage};
   summaryCopies.set(button, copy);
   const isCurrent = () => summaryCopies.get(button) === copy;
   const showResult = (label, state, delay) => {
@@ -2561,24 +2564,26 @@ async function summarizeAndCopyContext(button, range = null) {
     }, delay);
   };
   button.disabled = true;
-  button.textContent = "Summarizing…";
+  button.setAttribute("aria-busy", "true");
+  button.textContent = range ? "Checking summary…" : "Summarizing…";
   button.dataset.state = "loading";
+  let summaryStatus = "";
   try {
     let summary = copy.summary;
     let clipboardWrite;
     if (!summary) {
       const payload = {project};
-      if (range && Number.isFinite(range.startId) && Number.isFinite(range.endId)) {
-        payload.startId = range.startId;
-        payload.endId = range.endId;
-      }
+      if (range) Object.assign(payload, range);
       const request = api("/api/chat/summarize", {
         method: "POST",
         headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+        signal: globalThis.AbortSignal?.timeout(range ? 10000 : 110000),
         body: JSON.stringify(payload),
       }).then((result) => {
+        summaryStatus = result?.status;
+        if (Number.isFinite(result?.endId)) copy.endId = result.endId;
         const text = String(result?.summary || "").trim();
-        if (!text) throw new Error("Empty summary returned.");
+        if (!text) throw new Error(result?.error || "No summary is available for this session.");
         return text;
       });
       if (globalThis.ClipboardItem && globalThis.navigator?.clipboard?.write) {
@@ -2601,6 +2606,10 @@ async function summarizeAndCopyContext(button, range = null) {
         await copyTextToClipboard(summary);
       } catch (error) {
         if (!isCurrent()) return;
+        if (!range && copy.endId < latestSummaryMessage) {
+          resetComposerSummary();
+          return;
+        }
         copy.summary = summary;
         button.textContent = "Copy generated summary";
         button.title = error.message || "Click to copy the generated summary.";
@@ -2614,10 +2623,18 @@ async function summarizeAndCopyContext(button, range = null) {
     showResult("Copied!", "copied", 2000);
   } catch (error) {
     if (!isCurrent()) return;
-    button.title = error?.message || "Could not summarize context.";
-    showResult("Summary failed", "error", 3000);
+    if (range && summaryStatus === "pending") {
+      button.title = "The previous session’s summary is still being generated. Try again in a moment.";
+      showResult("Summary pending", "pending", 3000);
+    } else {
+      button.title = error?.message || "Could not summarize context.";
+      showResult(range ? "Summary unavailable" : "Summary failed", "error", 3000);
+    }
   } finally {
-    if (isCurrent()) button.disabled = false;
+    if (isCurrent()) {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    }
   }
 }
 
@@ -2627,7 +2644,8 @@ function renderSessionCollapseActions(actions, startId, endId) {
   btn.type = "button";
   btn.dataset.startId = String(startId);
   btn.dataset.endId = String(endId);
-  btn.title = "Summarize this previous session and copy to clipboard";
+  btn.title = "Copy the previous session’s saved summary";
+  btn.setAttribute("aria-live", "polite");
   btn.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -2670,6 +2688,11 @@ function buildCollapsedSession(priorNodes, meaningful, reason) {
 function insertMessage(item) {
   const id = Number(item.id);
   if (shownMessageIds.has(id)) return;
+  if (id > latestSummaryMessage) {
+    latestSummaryMessage = id;
+    const copy = summaryCopies.get(byId("copy-context-btn"));
+    if (copy?.summary && copy.endId < id) resetComposerSummary();
+  }
   const entry = createMessage(item);
   const boundary = isSessionBoundary(item);
   const reason = item.meta?.reason || "manual";

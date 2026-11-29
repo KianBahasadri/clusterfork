@@ -233,8 +233,7 @@ def chat_message(row):
     except (TypeError, ValueError):
         meta = {}
     if isinstance(meta, dict) and meta:
-        if (meta.get("kind") == "compaction"
-                and isinstance(meta.get("compactionText"), str) and meta["compactionText"].strip()):
+        if isinstance(meta.get("compactionText"), str) and meta["compactionText"].strip():
             meta = {**meta, "compactionHtml": markdown(meta["compactionText"])}
         if isinstance(meta.get("activity"), list):
             meta = {**meta, "activity": _render_activity_items(meta["activity"])}
@@ -1490,17 +1489,25 @@ class Symphony:
         project = body.get("project")
         if project is not None and not isinstance(project, str):
             raise ValueError("Expected a project string.")
-        start_id = body.get("startId", body.get("afterId"))
-        end_id = body.get("endId", body.get("beforeId"))
-        for label, value in (("startId", start_id), ("endId", end_id)):
-            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
-                raise ValueError(f"Invalid {label}.")
+        if project and not self.mapped_project(project):
+            raise ValueError("The selected project is unavailable. Refresh the project list.")
         repo = self.resolve_repo(project)
-        transcript, count = self.runner.chat_transcript_for_summary(repo, start_id=start_id, end_id=end_id)
-        if not transcript:
+        if "startId" in body or "endId" in body:
+            start_id, end_id = body.get("startId"), body.get("endId")
+            if (type(start_id) is not int or type(end_id) is not int
+                    or not 0 < start_id <= end_id < 2**63):
+                raise ValueError("Expected a valid previous session range.")
+            key = repo, start_id, end_id
+            summary = self.runner.cached_chat_summary(key)
+            status = "pending" if key in self.runner.summary_jobs else "unavailable"
+            return {**(summary or {"status": status}), "repo": repo}
+        key = self.runner.chat_summary_range(repo)
+        if not key:
             raise ValueError("No chat messages to summarize.")
-        summary = await self.runner.summarize_chat(transcript)
-        return {"summary": summary, "messageCount": count, "repo": repo}
+        summary = self.runner.cached_chat_summary(key)
+        if summary is None:
+            summary = await asyncio.shield(self.runner.start_chat_summary(key))
+        return {**summary, "repo": repo, "endId": key[2]}
 
     async def checkout_cwd(self, repo):
         if not repo:

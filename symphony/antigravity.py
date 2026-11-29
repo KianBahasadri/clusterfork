@@ -2378,8 +2378,7 @@ class Antigravity:
             fallback = self.last_replies.get(repo, "").strip()
             compaction_text = redact(after_text if (after_text and after_index != before_index)
                                      else (fallback or after_text))[:64000]
-            meta = {"kind": "compaction", "compactionText": compaction_text} if compaction_text else None
-            self.runner.chat("system", "Coordinator context compacted.", repo=repo, meta=meta)
+            self.runner.record_session_reset(repo, reason="compaction", compaction_text=compaction_text)
         return outcome
 
     async def interrupt(self, repo):

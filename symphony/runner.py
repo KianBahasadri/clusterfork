@@ -98,6 +98,11 @@ CREATE TABLE IF NOT EXISTS chat (
     repo TEXT NOT NULL DEFAULT '',
     meta TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS chat_summaries (
+    repo TEXT NOT NULL, start_id INTEGER NOT NULL, end_id INTEGER NOT NULL,
+    summary TEXT NOT NULL, message_count INTEGER NOT NULL,
+    PRIMARY KEY (repo, start_id, end_id)
+);
 CREATE TABLE IF NOT EXISTS threads (
     repo TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
     tools_hash TEXT NOT NULL, context_used INTEGER,
@@ -479,6 +484,7 @@ SESSION_RESET_MESSAGES = {
     "manual": "Started a new coordinator session.",
     "tools_updated": "Coordinator session reset (Symphony tools updated). Previous messages are no longer in context.",
     "session_lost": "Coordinator session reset (previous session could not be resumed). Previous messages are no longer in context.",
+    "compaction": "Coordinator context compacted.",
 }
 
 
@@ -511,6 +517,8 @@ class Runner:
         self.db.executescript(SCHEMA)
         self._migrate_schema()
         self.jobs = set()
+        self.summary_jobs = {}
+        self.summary_slots = asyncio.Semaphore(2)
         self.task_jobs = {}
         self.active_procs = {}
         self.cloning = {}
@@ -570,6 +578,7 @@ class Runner:
                 self.db.execute("ALTER TABLE chat ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
             if "created_at" not in chat_cols:
                 self.db.execute("ALTER TABLE chat ADD COLUMN created_at REAL")
+            self.db.execute("CREATE INDEX IF NOT EXISTS chat_by_repo ON chat(repo, id)")
             # Cleanly migrate legacy phases and stale Codex settings from previous PVC databases.
             self.db.execute("UPDATE tasks SET phase='queued' WHERE phase IN ('approving', 'approved')")
             self.db.execute("UPDATE tasks SET phase='parked' WHERE phase IN ('review', 'blocked')")
@@ -936,54 +945,77 @@ class Runner:
         ).fetchone()
         return dict(row) if row else None
 
-    def record_session_reset(self, repo, reason="manual", text=None):
-        clean_repo = repo or ""
-        latest = self.latest_chat(clean_repo)
-        if reason != "manual":
-            if latest is None or is_session_boundary_row(latest):
-                return None
-        message = text or SESSION_RESET_MESSAGES.get(reason) or SESSION_RESET_MESSAGES["session_lost"]
-        return self.chat("system", message, repo=clean_repo, meta={"kind": "new_session", "reason": reason})
+    def chat_summary_range(self, repo):
+        start_id = end_id = None
+        for row in self.db.execute(
+            """SELECT id, role, CASE WHEN role='system' THEN text END AS text,
+               CASE WHEN role='system' THEN meta END AS meta FROM chat WHERE repo=? ORDER BY id DESC""",
+            (repo,),
+        ):
+            if row["role"] == "system" and is_session_boundary_row(dict(row)):
+                break
+            start_id = row["id"]
+            if end_id is None:
+                end_id = start_id
+        return (repo, start_id, end_id) if start_id is not None else None
 
-    def chat_transcript_for_summary(self, repo, *, start_id=None, end_id=None, max_chars=48000):
-        clean_repo = repo or ""
-        if start_id is not None or end_id is not None:
-            clauses = ["repo=?"]
-            params = [clean_repo]
-            if start_id is not None:
-                clauses.append("id >= ?")
-                params.append(int(start_id))
-            if end_id is not None:
-                clauses.append("id <= ?")
-                params.append(int(end_id))
-            rows = self.rows(f"SELECT * FROM chat WHERE {' AND '.join(clauses)} ORDER BY id ASC", params)
-        else:
-            all_rows = self.rows("SELECT * FROM chat WHERE repo=? ORDER BY id ASC", (clean_repo,))
-            boundary_idx = -1
-            for idx, row in enumerate(all_rows):
-                if is_session_boundary_row(row):
-                    boundary_idx = idx
-            rows = all_rows[boundary_idx + 1:]
-        entries = []
-        for row in rows:
-            if is_session_boundary_row(row):
-                continue
-            text = redact((row.get("text") or "").strip())
-            if not text:
-                continue
-            role = (row.get("role") or "system").upper()
-            entries.append(f"[{role}]\n{text}")
-        if not entries:
-            return "", 0
+    def record_session_reset(self, repo, reason="manual", *, compaction_text=""):
+        previous = self.chat_summary_range(repo)
+        if previous is None and reason not in {"manual", "compaction"}:
+            return None
+        meta = {"kind": "new_session", "reason": reason}
+        if compaction_text:
+            meta["compactionText"] = compaction_text
+        message_id = self.chat("system", SESSION_RESET_MESSAGES[reason], repo=repo, meta=meta)
+        if previous and not self.cached_chat_summary(previous):
+            self.start_chat_summary(previous)
+        return message_id
+
+    def chat_transcript_for_summary(self, key, *, max_chars=48000):
         kept = []
         total = 0
-        for entry in reversed(entries):
+        for row in self.db.execute(
+            "SELECT role, text FROM chat WHERE repo=? AND id BETWEEN ? AND ? ORDER BY id DESC", key,
+        ):
+            text = redact(row["text"].strip())
+            if not text:
+                continue
+            entry = f"[{row['role'].upper()}]\n{text}"[:max_chars]
             if kept and total + len(entry) + 2 > max_chars:
                 break
             kept.append(entry)
             total += len(entry) + 2
         kept.reverse()
         return "\n\n".join(kept), len(kept)
+
+    def cached_chat_summary(self, key):
+        row = self.db.execute(
+            "SELECT summary, message_count FROM chat_summaries WHERE repo=? AND start_id=? AND end_id=?", key,
+        ).fetchone()
+        if row:
+            return {"status": "ready", "summary": redact(row["summary"]), "messageCount": row["message_count"]}
+        return None
+
+    def start_chat_summary(self, key):
+        task = self.summary_jobs.get(key)
+        if task is None:
+            task = self.job(self.generate_chat_summary(key))
+            self.summary_jobs[key] = task
+            task.add_done_callback(lambda _: self.summary_jobs.pop(key, None))
+        return task
+
+    async def generate_chat_summary(self, key):
+        try:
+            async with asyncio.timeout(95), self.summary_slots:
+                transcript, count = self.chat_transcript_for_summary(key)
+                summary = await self.summarize_chat(transcript)
+                with self.db:
+                    self.db.execute("INSERT INTO chat_summaries VALUES (?, ?, ?, ?, ?)", (*key, summary, count))
+                return {"status": "ready", "summary": summary, "messageCount": count}
+        except TimeoutError:
+            return {"status": "unavailable", "error": "Context summary timed out."}
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+            return {"status": "unavailable", "error": redact(str(error)) or "Could not summarize context."}
 
     async def summarize_chat(self, transcript, *, timeout=90):
         if not transcript or not transcript.strip():

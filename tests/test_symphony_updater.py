@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -193,7 +193,7 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(checker.pending)
         self.assertFalse((await self.app.set_draining(True))["draining"])
 
-    async def test_edit_queued_message_and_summarize_chat_context_endpoints(self):
+    async def test_edit_queued_message(self):
         self.app.queue_for("owner/repo").append({
             "id": 7, "repo": "owner/repo", "text": "original msg", "message": "original msg",
             "images": [], "deferred": True,
@@ -204,25 +204,87 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception):
             await self.app.edit_queued_message({"id": 999, "text": "missing"})
 
-        m1 = self.runner.chat("user", "Old topic", repo="owner/repo")
-        m2 = self.runner.chat("assistant", "Old reply", repo="owner/repo")
-        self.runner.record_session_reset("owner/repo", reason="manual")
-        self.runner.chat("user", "New topic", repo="owner/repo")
-        self.runner.chat("assistant", "New reply", repo="owner/repo")
-        current_text, current_count = self.runner.chat_transcript_for_summary("owner/repo")
-        self.assertEqual(current_count, 2)
-        self.assertIn("New topic", current_text)
-        self.assertNotIn("Old topic", current_text)
-        old_text, old_count = self.runner.chat_transcript_for_summary("owner/repo", start_id=m1, end_id=m2)
-        self.assertEqual(old_count, 2)
-        self.assertIn("Old topic", old_text)
-        self.assertNotIn("New topic", old_text)
-        with patch.object(self.runner, "summarize_chat", return_value="## Goal\nSummary text") as mock_sum:
-            self.app.repos = {"owner/repo": [{"id": "p1", "name": "Repo"}]}
-            out = await self.app.summarize_chat_context({"project": "p1", "startId": m1, "endId": m2})
-        self.assertEqual(out["summary"], "## Goal\nSummary text")
-        self.assertEqual(out["messageCount"], 2)
-        self.assertIn("Old topic", mock_sum.call_args.args[0])
+    async def test_active_chat_summary_cache_persists_and_new_messages_change_the_key(self):
+        repo = "owner/repo"
+        self.app.repos = {repo: [{"id": "p1", "name": "Repo"}]}
+        first = self.runner.chat("user", "Old topic", repo=repo)
+        request = {"project": "p1"}
+        summarizer = AsyncMock(side_effect=["First summary", "Second summary"])
+        with patch.object(self.runner, "summarize_chat", summarizer):
+            one = await self.app.summarize_chat_context(request)
+            self.assertEqual(one, await self.app.summarize_chat_context(request))
+            last = self.runner.chat("assistant", "New reply", repo=repo)
+            two = await self.app.summarize_chat_context(request)
+            self.runner.record_session_reset(repo)
+            self.assertFalse(self.runner.summary_jobs)
+        self.assertEqual((one["endId"], one["summary"]), (first, "First summary"))
+        self.assertEqual((two["endId"], two["messageCount"], two["summary"]), (last, 2, "Second summary"))
+        self.assertEqual(summarizer.await_count, 2)
+        self.assertEqual(summarizer.await_args.args[0], "[USER]\nOld topic\n\n[ASSISTANT]\nNew reply")
+        reloaded = Runner(self.root, None)
+        self.addCleanup(reloaded.db.close)
+        self.assertEqual(reloaded.cached_chat_summary((repo, first, last))["summary"], "Second summary")
+        self.assertIsNone(reloaded.cached_chat_summary(("other/repo", first, last)))
+
+    async def test_previous_chat_summary_lookup_never_starts_a_worker(self):
+        repo = "owner/repo"
+        self.app.repos = {repo: [{"id": "p1", "name": "Repo"}]}
+        first = self.runner.chat("user", "Old topic", repo=repo)
+        last = self.runner.chat("assistant", "Old reply", repo=repo)
+        previous = {"project": "p1", "startId": first, "endId": last}
+        release = asyncio.Event()
+
+        async def summarize(transcript):
+            self.assertEqual(transcript, "[USER]\nOld topic\n\n[ASSISTANT]\nOld reply")
+            await asyncio.wait_for(release.wait(), 3)
+            return "Background summary"
+
+        with patch.object(self.runner, "summarize_chat", side_effect=summarize) as worker:
+            self.assertEqual((await self.app.summarize_chat_context(previous))["status"], "unavailable")
+            worker.assert_not_awaited()
+            self.runner.record_session_reset(repo, reason="tools_updated")
+            self.runner.chat("user", "New topic", repo=repo)
+            self.assertEqual((await self.app.summarize_chat_context(previous))["status"], "pending")
+            self.assertTrue(await self.app.idle())
+            release.set()
+            await asyncio.wait_for(self.runner.summary_jobs[(repo, first, last)], 3)
+            out = await self.app.summarize_chat_context(previous)
+            self.assertEqual((out["status"], out["summary"], out["messageCount"]), ("ready", "Background summary", 2))
+            worker.assert_awaited_once()
+
+    async def test_failed_or_canceled_pregeneration_stays_unavailable(self):
+        repo = "owner/repo"
+        self.app.repos = {repo: [{"id": "p1", "name": "Repo"}]}
+        first = self.runner.chat("user", "First topic", repo=repo)
+        request = {"project": "p1", "startId": first, "endId": first}
+        with patch.object(self.runner, "summarize_chat", side_effect=RuntimeError("Unavailable")) as worker:
+            self.runner.record_session_reset(repo)
+            await asyncio.wait_for(self.runner.summary_jobs[(repo, first, first)], 3)
+            self.assertEqual((await self.app.summarize_chat_context(request))["status"], "unavailable")
+            worker.assert_awaited_once()
+
+        next_id = self.runner.chat("user", "Next topic", repo=repo)
+        started = asyncio.Event()
+        cleaned_up = asyncio.Event()
+
+        async def summarize(_):
+            started.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), 3)
+            finally:
+                cleaned_up.set()
+
+        with patch.object(self.runner, "summarize_chat", side_effect=summarize):
+            self.runner.record_session_reset(repo)
+            await asyncio.wait_for(started.wait(), 3)
+            task, = self.runner.jobs
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        self.assertTrue(cleaned_up.is_set())
+        self.assertFalse(self.runner.summary_jobs)
+        self.assertEqual((await self.app.summarize_chat_context(
+            {"project": "p1", "startId": next_id, "endId": next_id}))["status"], "unavailable")
 
     async def test_idle_http_handler(self):
         loop = asyncio.get_running_loop()
