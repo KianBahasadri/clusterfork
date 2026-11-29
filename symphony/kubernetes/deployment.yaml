@@ -12,7 +12,8 @@ spec:
     metadata:
       labels: {app: symphony}
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: symphony
+      automountServiceAccountToken: true
       terminationGracePeriodSeconds: 25
       securityContext:
         runAsNonRoot: true

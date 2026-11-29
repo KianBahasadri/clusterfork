@@ -1,0 +1,91 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: symphony
+  namespace: symphony
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: symphony-workloads
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, pods, services, configmaps, secrets, persistentvolumeclaims, events, serviceaccounts]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies, ingresses]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: symphony-workloads
+subjects:
+  - {kind: ServiceAccount, name: symphony, namespace: symphony}
+roleRef:
+  {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: symphony-workloads}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: symphony-protected-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      # PATCH reaches admission as UPDATE (or CREATE for apply on a new object).
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: ["*/*"]
+  matchConditions:
+    - name: symphony-service-account
+      expression: request.userInfo.username == 'system:serviceaccount:symphony:symphony'
+  variables:
+    - name: protected
+      expression: >-
+        ['kube-system', 'kube-public', 'kube-node-lease', 'symphony', 'kairos-operator',
+         'flux-system', 'monitoring', 'openebs']
+  validations:
+    - expression: >-
+        !(request.namespace in variables.protected) &&
+        !(request.resource.group == '' && request.resource.resource == 'namespaces' &&
+          (request.name in variables.protected ||
+           (object != null && object.metadata.name in variables.protected) ||
+           (oldObject != null && oldObject.metadata.name in variables.protected)))
+      message: Symphony cannot modify protected namespaces or resources in them.
+      reason: Forbidden
+    - expression: >-
+        request.resource.group != '' || request.resource.resource != 'namespaces' ||
+        object == null || !has(object.metadata.labels) ||
+        ((!('pod-security.kubernetes.io/enforce' in object.metadata.labels) ||
+          object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted') &&
+         (!('pod-security.kubernetes.io/enforce-version' in object.metadata.labels) ||
+          object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest'))
+      message: Symphony namespaces must retain Guaranine's restricted Pod Security defaults.
+      reason: Forbidden
+    - expression: >-
+        request.resource.group != '' || request.resource.resource != 'secrets' ||
+        object == null || !has(object.type) || object.type != 'kubernetes.io/service-account-token'
+      message: Symphony cannot create or update service account token Secrets.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: symphony-protected-namespaces
+spec:
+  policyName: symphony-protected-namespaces
+  validationActions: [Deny]

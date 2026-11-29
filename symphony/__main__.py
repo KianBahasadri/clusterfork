@@ -25,7 +25,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .antigravity import Antigravity, TOOL_SPECS, is_usage_error
+from .antigravity import Antigravity, KUBECTL_BRIDGE_SECONDS, TOOL_SPECS, is_usage_error
 from .execution import card_stage, execution_payload, history_summary
 from .issue_details import issue_details, markdown, open_asset
 from .metrics import render_metrics
@@ -657,9 +657,11 @@ class Symphony:
                 "state": actual_state, "priority": priority, "estimate": estimate,
                 "blockedBy": links, "message": message}
 
-    async def tool(self, name, args):
+    async def tool(self, name, args, *, turn_id=""):
         if name not in TOOL_SPECS:
             raise ValueError("Unknown tool.")
+        if name == "kubectl":
+            return await self.coordinator.request_kubectl(args, turn_id)
         if name == "create_issue":
             return await self.create_issue(args)
         if name == "enqueue_task":
@@ -1184,6 +1186,13 @@ class Symphony:
             values = await self.runner.repo_env(repo, entries)
         return {"repo": repo, "entries": [{"name": name, "value": value} for name, value in values.items()]}
 
+    async def approve_kubectl(self, body):
+        if (not isinstance(body, dict) or body.keys() != {"id", "decision"}
+                or not isinstance(body["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", body["id"])
+                or body["decision"] not in ("approve", "reject")):
+            raise ValueError("Expected a kubectl request ID and an approve or reject decision.")
+        return self.coordinator.decide_kubectl(body["id"], body["decision"])
+
     def show_thinking(self):
         return self.runner.setting("show_thinking") == "1"
 
@@ -1257,6 +1266,8 @@ class Symphony:
         raw_waiting = self.runner.waiting_plan_repos(backlog_by_repo, task_issues) if backlog_by_repo else set()
         waiting_repos = raw_waiting if isinstance(raw_waiting, set) else set()
         waiting_repos.update(task["repo"] for task in tasks if task["repo"] and task["phase"] == "preview")
+        waiting_repos.update(repo for repo, (card, *_) in self.coordinator.kubectl_active.items()
+                             if repo and card["status"] == "pending")
         all_status_repos = stopped_repos | worker_repos | coord_repos | waiting_repos
         work_by_repo = {}
         repo_work_detail = {}
@@ -1280,6 +1291,7 @@ class Symphony:
         repo_queue = self.repo_queues.get(active_repo, ())
         state = {
             "messages": messages,
+            "kubectlApprovals": [dict(card) for card in self.coordinator.kubectl_cards.get(active_repo, ())],
             "queuedMessages": [
                 {
                     "id": entry["id"],
@@ -1847,11 +1859,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Tool request is too large.")
             raw = self.rfile.read(length)
             body = json.loads(raw)
+            if len(raw) != length or not isinstance(body, dict):
+                raise ValueError("Expected a complete tool request.")
             name = body.get("name")
             arguments = body.get("arguments") or {}
             if not isinstance(name, str) or not isinstance(arguments, dict):
                 raise ValueError("Expected tool name and arguments object.")
-            result = self.run_async(self.server.app.tool(name, arguments))
+            if name == "kubectl":
+                result = self.run_async(self.server.app.tool(
+                    name, arguments, turn_id=self.headers.get("X-Symphony-Turn", "")
+                ), timeout=KUBECTL_BRIDGE_SECONDS)
+            else:
+                result = self.run_async(self.server.app.tool(name, arguments))
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             self.json_response({"ok": True, "text": text})
         except (KeyError, TypeError, ValueError, RuntimeError, OSError) as error:
@@ -1865,6 +1884,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/chat", "/api/chat/queued", "/api/chat/summarize",
             "/api/drain", "/api/config", "/api/approve", "/api/issue-status", "/api/preview",
             "/api/repo-env",
+            "/api/kubectl-approval",
         }:
             self.json_response({"error": "Page not found."}, 404)
             return
@@ -1877,7 +1897,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Transfer-Encoding") is not None:
                 raise ValueError("Transfer-Encoding is not supported.")
             length = int(self.headers["Content-Length"])
-            limit = (APPROVE_BODY_LIMIT if self.path in {"/api/approve", "/api/issue-status", "/api/chat/summarize"}
+            limit = (APPROVE_BODY_LIMIT if self.path in {
+                         "/api/approve", "/api/issue-status", "/api/chat/summarize", "/api/kubectl-approval"}
                      else PREVIEW_BODY_LIMIT if self.path == "/api/preview"
                      else CONFIG_BODY_LIMIT if self.path == "/api/config"
                      else REPO_ENV_BODY_LIMIT if self.path == "/api/repo-env"
@@ -1906,6 +1927,9 @@ class Handler(BaseHTTPRequestHandler):
                         or not isinstance(body["entries"], list)):
                     raise ValueError("Expected a repository and a list of .env entries.")
                 self.json_response(self.run_async(self.server.app.repo_env(body["repo"], body["entries"])))
+                return
+            if self.path == "/api/kubectl-approval":
+                self.json_response(self.run_async(self.server.app.approve_kubectl(body)))
                 return
             if self.path == "/api/approve":
                 self.json_response(self.run_async(self.server.app.approve_plan(body)))

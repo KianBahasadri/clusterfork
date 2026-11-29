@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shlex
 import shutil
 from stat import S_ISREG
 import struct
@@ -19,6 +20,7 @@ import termios
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from .execution import ENV_NAME, redact, register_secrets, write_private_text
 from .services import stop_process
@@ -28,7 +30,31 @@ from .runner import BusyError, ESCALATION_TIMEOUT_SECONDS, SKILL_ROOT, WORKER_SK
 LINEAR_MCP_URL = "https://mcp.linear.app/mcp"
 PROTECTED_ENV = {
     "HOME", "PATH", "PYTHONPATH", "SYMPHONY_INTERNAL_TOKEN", "SYMPHONY_INTERNAL_URL",
-    "LINEAR_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+    "SYMPHONY_TURN_ID", "KUBECONFIG", "POD_NAMESPACE", "LINEAR_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+}
+KUBECTL_APPROVAL_SECONDS = 300
+KUBECTL_COMMAND_SECONDS = 60
+KUBECTL_BRIDGE_SECONDS = KUBECTL_APPROVAL_SECONDS + KUBECTL_COMMAND_SECONDS + 15
+KUBECTL_BYTES = 32 * 1024
+KUBECTL_BIN_DIR = "/opt/symphony-tools"
+PROTECTED_NAMESPACES = frozenset({
+    "kube-system", "kube-public", "kube-node-lease", "symphony", "kairos-operator",
+    "flux-system", "monitoring", "openebs",
+})
+RBAC_RESOURCES = frozenset({
+    "role", "roles", "rolebinding", "rolebindings", "clusterrole", "clusterroles",
+    "clusterrolebinding", "clusterrolebindings", "rbac.authorization.k8s.io",
+})
+KUBECTL_COMMANDS = {
+    "get", "describe", "logs", "apply", "create", "delete", "patch", "replace", "annotate", "label",
+    "rollout", "scale", "set", "wait", "explain", "diff", "version", "api-resources", "api-versions",
+}
+KUBECTL_BLOCKED_FLAGS = {
+    "--all-namespaces", "--as", "--as-group", "--as-uid", "--cache-dir", "--certificate-authority",
+    "--client-certificate", "--client-key", "--cluster", "--context", "--insecure-skip-tls-verify",
+    "--kuberc", "--kubeconfig", "--kustomize", "--log-file", "--password", "--patch-file",
+    "--profile", "--profile-output", "--raw", "--server", "--tls-server-name", "--token",
+    "--user", "--username",
 }
 SECRET_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 MCP_FIELDS = {
@@ -87,6 +113,7 @@ How Symphony executes work:
 - Use the official `linear` MCP server for everything else in Linear: reading and searching issues, projects, milestones, labels, comments, relations, and editing issue fields.
 - For mutations the Linear MCP server does not expose (such as updating or deleting a project external link via entityExternalLinkUpdate), fall back to https://api.linear.app/graphql with $LINEAR_API_KEY. Never print or log the token.
 - Use worker_status and retry_task to inspect or re-queue tasks, render_diagram to show Mermaid diagrams in the UI panel, and list_repo_buttons / set_repo_button / delete_repo_button when asked to manage quick prompt buttons.
+- Use the symphony.kubectl tool for Kubernetes operations. Every command waits for user approval. Pass inline manifests via stdin with -f - and include the reason for the request.
 - When a project genuinely requires a Debian-only system package that cannot be run ephemerally in user space via `uv`, `pnpm`, or `pixi`, you may autonomously create a `Clusterfork` `Todo` issue via `symphony.create_issue` to add it to `symphony/Dockerfile` with a build-time smoke test so CI validates it before rollout.
 """
 
@@ -154,6 +181,8 @@ TOOL_SPECS = {
     "delete_repo_button": ("Remove a custom composer prompt button from a repository.", ("repo", "label")),
     "render_diagram": ("Render or update a Mermaid diagram in the dedicated Symphony Web UI diagram panel.",
                        ("repo", "title", "mermaid")),
+    "kubectl": ("Request approval to run a Kubernetes workload command. Pass inline manifests with -f -.",
+                ("args", "stdin", "reason")),
 }
 
 
@@ -166,6 +195,17 @@ def _build_tools():
             schema = ENQUEUE_TASK_SCHEMA
         elif name == "set_plan":
             schema = SET_PLAN_SCHEMA
+        elif name == "kubectl":
+            schema = {
+                "type": "object",
+                "properties": {
+                    "args": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "stdin": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["args"],
+                "additionalProperties": False,
+            }
         else:
             schema = {
                 "type": "object",
@@ -197,6 +237,9 @@ STRIP_COMMON_ENV = {
     "CODEX_HOME",
     "DISPLAY",
     "WAYLAND_DISPLAY",
+    "KUBECONFIG",
+    "POD_NAMESPACE",
+    "SYMPHONY_TURN_ID",
 }
 STRIP_WORKER_ENV = STRIP_COMMON_ENV | {
     "GITHUB_TOKEN",
@@ -483,6 +526,96 @@ def expand_server(template, secrets):
     return config
 
 
+def validate_kubectl(arguments):
+    if not isinstance(arguments, dict) or arguments.keys() - {"args", "stdin", "reason"}:
+        raise ValueError("Expected kubectl args and optional stdin and reason.")
+    args, stdin, reason = arguments.get("args"), arguments.get("stdin", ""), arguments.get("reason", "")
+    if (not isinstance(args, list) or not args
+            or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in args)):
+        raise ValueError("Pass kubectl args as a non-empty list of strings.")
+    if (not isinstance(stdin, str) or "\0" in stdin or not isinstance(reason, str) or "\0" in reason
+            or len(stdin.encode()) > KUBECTL_BYTES or len(reason.encode()) > 2000
+            or sum(len(arg.encode()) for arg in args) > 8192 or len(args) > 200):
+        raise ValueError("kubectl arguments, manifest or reason are invalid or too large.")
+    if args[0] not in KUBECTL_COMMANDS:
+        raise ValueError("Start with a supported kubectl workload command (such as get, apply or logs).")
+
+    manifest_from_stdin = False
+    for index, arg in enumerate(args[1:], 1):
+        flag, equals, value = arg.partition("=")
+        if arg == "--" or flag in KUBECTL_BLOCKED_FLAGS or re.match(r"^-[Ask]", arg):
+            raise ValueError("kubectl cannot override its connection or use all namespaces or local files.")
+        if flag in {"-f", "--filename"} or arg.startswith("-f"):
+            filename = value if equals else arg[2:] if flag not in {"-f", "--filename"} else (
+                args[index + 1] if index + 1 < len(args) else "")
+            if filename != "-":
+                raise ValueError("Pass the manifest in stdin with -f -.")
+            manifest_from_stdin = True
+        # Check namespace forms including -nNAME, --namespace=NAME, NAME and namespace/NAME.
+        target = arg[2:] if arg.startswith("-n") else arg
+        namespaces = PROTECTED_NAMESPACES.intersection(re.findall(r"[a-z0-9_-]+", target.lower()))
+        if namespaces:
+            raise ValueError(f"Protected Kubernetes namespace: {sorted(namespaces)[0]}.")
+        resource = value if flag == "--api-group" and equals else arg
+        if not resource.startswith("-") and any(
+            token in RBAC_RESOURCES or token.partition(".")[0] in RBAC_RESOURCES
+            or token.endswith(".rbac.authorization.k8s.io")
+            for token in re.split("[,/]", resource.lower())
+        ):
+            raise ValueError("Kubernetes RBAC resources are outside Symphony's scope.")
+    if bool(stdin) != manifest_from_stdin:
+        raise ValueError("Supply stdin together with -f - to review the exact manifest.")
+    manifest_tokens = set(re.findall(r"[a-z0-9_.-]+", stdin.lower()))
+    if PROTECTED_NAMESPACES & manifest_tokens:
+        raise ValueError("The manifest references a protected Kubernetes namespace.")
+    if RBAC_RESOURCES & manifest_tokens:
+        raise ValueError("Kubernetes RBAC resources are outside Symphony's scope.")
+    return args, stdin, reason
+
+
+async def run_approved_kubectl(args, stdin, home):
+    env = {key: os.environ[key] for key in ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT")
+           if key in os.environ}
+    env.update(
+        HOME=str(home), PATH=KUBECTL_BIN_DIR + os.pathsep + os.environ.get("PATH", os.defpath),
+        KUBECONFIG="/dev/null", KUBECTL_KUBERC="false", POD_NAMESPACE="default",
+    )
+    process = None
+
+    async def read_output(stream):
+        data = bytearray()
+        truncated = False
+        while chunk := await stream.read(4096):
+            if len(data) + len(chunk) <= KUBECTL_BYTES and not truncated:
+                data.extend(chunk)
+            else:
+                truncated = True
+        return ("Output exceeded 32 KiB." if truncated else redact(data.decode(errors="replace")))[:KUBECTL_BYTES]
+
+    async def send_input(writer):
+        with suppress(BrokenPipeError, ConnectionResetError):
+            writer.write(stdin.encode())
+            await writer.drain()
+        writer.close()
+
+    try:
+        async with asyncio.timeout(KUBECTL_COMMAND_SECONDS):
+            process = await asyncio.create_subprocess_exec(
+                "kubectl", *args, env=env, start_new_session=True,
+                stdin=asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            async with asyncio.TaskGroup() as tasks:
+                stdout = tasks.create_task(read_output(process.stdout))
+                stderr = tasks.create_task(read_output(process.stderr))
+                if stdin:
+                    tasks.create_task(send_input(process.stdin))
+            return {"stdout": stdout.result(), "stderr": stderr.result(), "exitCode": await process.wait()}
+    finally:
+        if process is not None and process.returncode is None:
+            await stop_process(process)
+
+
 def _retry_notice_text(payload):
     if isinstance(payload, str):
         return payload.strip()
@@ -504,7 +637,8 @@ def _retry_notice_text(payload):
 
 class Antigravity:
     def __init__(self, runner, tool, alert_repo=None, *, home_dir=None, internal_token="",
-                 internal_url="http://127.0.0.1:8080/internal/tool", agy_bin="agy"):
+                 internal_url="http://127.0.0.1:8080/internal/tool", agy_bin="agy",
+                 kubectl_approval_seconds=KUBECTL_APPROVAL_SECONDS):
         self.runner = runner
         self.tool = tool
         self.alert_repo = alert_repo
@@ -549,6 +683,9 @@ class Antigravity:
         self.account_revision = 0
         self.coordinator_secrets = {}
         self.custom_mcp_servers = {}
+        self.kubectl_approval_seconds = kubectl_approval_seconds
+        self.kubectl_cards = {}
+        self.kubectl_active = {}
 
     @property
     def account_users(self):
@@ -965,7 +1102,7 @@ class Antigravity:
     def validate_secret(name, value=""):
         if not isinstance(name, str) or not ENV_NAME.fullmatch(name):
             raise ValueError("Enter a valid environment variable name.")
-        if name in PROTECTED_ENV:
+        if name in PROTECTED_ENV or name.startswith("KUBERNETES_"):
             raise ValueError(f"{name} is managed by Symphony.")
         if not isinstance(value, str) or "\0" in value:
             raise ValueError("Enter a valid environment variable value.")
@@ -992,7 +1129,8 @@ class Antigravity:
 
     def agy_env(self, *, worker=False, account_id=None, home_override=None):
         strip = STRIP_WORKER_ENV | self.coordinator_secrets.keys() if worker else STRIP_COMMON_ENV
-        env = {key: value for key, value in os.environ.items() if key not in strip}
+        env = {key: value for key, value in os.environ.items()
+               if key not in strip and not key.startswith("KUBERNETES_")}
         if home_override is not None:
             home = Path(home_override)
         elif worker:
@@ -1029,6 +1167,7 @@ class Antigravity:
         servers["symphony"] = {
             "command": sys.executable,
             "args": ["-m", "symphony.mcp_bridge"],
+            "timeoutSeconds": KUBECTL_BRIDGE_SECONDS + 15,
         }
         linear_key = os.environ.get("LINEAR_API_KEY", "").strip()
         if linear_key:
@@ -1093,6 +1232,75 @@ class Antigravity:
 
     def turn_for(self, repo=""):
         return self.turns.get(repo, "")
+
+    async def request_kubectl(self, arguments, turn_id):
+        args, stdin, reason = validate_kubectl(arguments)
+        repo = next((repo for repo, turn in self.turns.items() if turn == turn_id), None)
+        if not turn_id or repo is None or repo in self.interrupted_repos:
+            raise ValueError("kubectl requires an active coordinator turn.")
+        if repo in self.kubectl_active:
+            raise BusyError("This repository already has an active kubectl request.")
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.kubectl_approval_seconds
+        future = loop.create_future()
+        card = {
+            "id": uuid4().hex, "turnId": turn_id, "status": "pending",
+            "command": shlex.join(["kubectl", *(redact(arg) for arg in args)]),
+            "manifest": redact(stdin)[:KUBECTL_BYTES], "reason": redact(reason)[:2000],
+        }
+        cards = self.kubectl_cards.setdefault(repo, [])
+        cards.append(card)
+        del cards[:-8]
+        self.kubectl_active[repo] = (card, future, deadline, asyncio.current_task())
+        try:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    decision = await future
+            except TimeoutError:
+                card["status"] = "expired"
+                raise ValueError("kubectl approval timed out.") from None
+            if decision == "reject":
+                raise ValueError("The user rejected this kubectl command.")
+            try:
+                result = await run_approved_kubectl(args, stdin, self.home_dir)
+            except TimeoutError:
+                card.update(status="failed", error="kubectl command timed out.")
+                raise ValueError(card["error"]) from None
+            except Exception as error:
+                card.update(status="failed", error=redact(error)[:1000] or "kubectl could not run.")
+                raise ValueError(card["error"]) from None
+            if result["exitCode"] == 0:
+                card.update(status="completed", **result)
+            else:
+                card.update(status="failed", **result)
+            return result
+        except asyncio.CancelledError:
+            card["status"] = "interrupted"
+            raise ValueError("The coordinator turn ended before kubectl finished.") from None
+        finally:
+            self.kubectl_active.pop(repo, None)
+
+    def decide_kubectl(self, request_id, decision):
+        for repo, (card, future, deadline, _) in self.kubectl_active.items():
+            if card["id"] != request_id:
+                continue
+            if (card["status"] != "pending" or future.done() or asyncio.get_running_loop().time() >= deadline
+                    or self.turns.get(repo) != card["turnId"] or repo in self.interrupted_repos):
+                break
+            card["status"] = "running" if decision == "approve" else "rejected"
+            future.set_result(decision)
+            return {"id": request_id, "status": card["status"]}
+        raise BusyError("This kubectl approval already resolved or expired.")
+
+    def cancel_kubectl(self, repo):
+        active = self.kubectl_active.get(repo)
+        if active:
+            card, _, _, task = active
+            if card["status"] in {"pending", "running"}:
+                card["status"] = "interrupted"
+                if not task.cancelling():
+                    task.cancel()
 
     def stream_for(self, repo=""):
         return redact(self.streams.get(repo, ""))
@@ -1870,7 +2078,7 @@ class Antigravity:
         if conv_id:
             args += ["--conversation", conv_id]
         started = time.time()
-        turn_id = f"turn-{int(started * 1000)}"
+        turn_id = "turn-" + uuid4().hex
         self.turns[repo] = turn_id
         self.turn_timings[repo] = {"startedAt": int(started), "completedAt": None, "durationMs": None}
         self.streams[repo] = ""
@@ -1878,10 +2086,12 @@ class Antigravity:
             self.activities[repo] = []
         self.interrupted_repos.discard(repo)
         try:
+            env = self.agy_env(worker=False, account_id=account_id)
+            env["SYMPHONY_TURN_ID"] = turn_id
             process = await asyncio.create_subprocess_exec(
                 *args,
                 cwd=cwd,
-                env=self.agy_env(worker=False, account_id=account_id),
+                env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -1961,6 +2171,7 @@ class Antigravity:
             exit_code = await process.wait()
             await stderr_task
         finally:
+            self.cancel_kubectl(repo)
             await stop_process(process)
             stderr_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -2079,6 +2290,7 @@ class Antigravity:
 
     async def interrupt(self, repo):
         process = self.active_procs.get(repo)
+        self.cancel_kubectl(repo)
         if not process:
             if repo in self.turns:
                 self.interrupted_repos.add(repo)
@@ -2204,6 +2416,7 @@ class Antigravity:
         failed = []
         for repo in repos:
             self.interrupted_repos.add(repo)
+            self.cancel_kubectl(repo)
             proc = self.active_procs.get(repo)
             if proc is not None:
                 try:
@@ -2224,6 +2437,12 @@ class Antigravity:
         return {"coordinators": stopped_repos, "escalations": stopped_escalations, "failed": failed}
 
     async def close(self):
+        requests = list(self.kubectl_active.items())
+        for repo, _ in requests:
+            self.cancel_kubectl(repo)
+        if requests:
+            async with asyncio.timeout(8):
+                await asyncio.gather(*(active[-1] for _, active in requests), return_exceptions=True)
         await self.cancel_login()
         for process in list(self.active_procs.values()):
             await stop_process(process)

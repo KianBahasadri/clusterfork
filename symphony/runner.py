@@ -219,8 +219,8 @@ it in {artifacts / 'blocked.txt'} and stop. Keep the video and temporary harness
 
 
 def worker_prompt(row, artifacts, instruction=""):
-    extra = f"\n\nAdditional direction:\n{instruction}" if instruction else ""
-    return f"""Implement {row['issue']} ({row['title']}) in this Git worktree. Read and follow the repository's AGENTS.md.
+    extra = f"\n\nAdditional direction:\n{redact(instruction)}" if instruction else ""
+    return f"""Implement {row['issue']} ({redact(row['title'])}) in this Git worktree. Read and follow the repository's AGENTS.md.
 You are running inside a headless Linux container (non-root, no X11/Wayland display, no host desktop systemd): adapt desktop-only AGENTS.md steps to headless equivalents when available (e.g. `--generate-only` or explicit virtual monitor flags), skip host-only side effects (live GUI window reloads, desktop notifications, host service restarts), and note any remaining local-desktop verification in {artifacts / 'notes.md'}.
 Keep changes scoped, clean, and leave all code changes in the worktree.
 Symphony owns publication. Do not push, change Linear, or open a pull request.
@@ -232,13 +232,13 @@ Use the configured Context7 and Exa MCP tools for library docs and web search.
 For browser checks, use the preinstalled Playwright package from `/opt/symphony/bin/python` with `--no-sandbox`, `--disable-dev-shm-usage`, and `--disable-gpu`.
 
 Task:
-{row['plan']}{extra}{preview_direction(row, artifacts)}
+{redact(row['plan'])}{extra}{preview_direction(row, artifacts)}
 """
 
 
 def escalation_prompt(row, artifacts, receipt):
     base = "the existing preview branch" if row.get("preview_feedback") else "origin/main"
-    return f"""Implement {row['issue']} ({row['title']}) in this clean Git worktree reset to {base}.
+    return f"""Implement {row['issue']} ({redact(row['title'])}) in this clean Git worktree reset to {base}.
 Read and follow the repository's AGENTS.md. Do not push, change Linear, or open a pull request.
 You are running inside a headless Linux container (non-root, no X11/Wayland display, no host desktop systemd): adapt desktop-only AGENTS.md steps to headless equivalents when available, skip host-only side effects (live GUI reloads, desktop notifications, host service restarts), and record any remaining local-desktop verification in {artifacts / 'notes.md'}.
 You may use ephemeral user-space tools (`uv`/`uvx`, `pnpm`/`npx`, `pixi exec --spec <pkg> -- ...`) for temporary test/experiment dependencies.
@@ -246,10 +246,10 @@ If the repository has targeted checks/tests for the changed area (under 30 secon
 If genuinely blocked by missing root/Debian-only system tooling or credentials outside user space, write the blocker to {artifacts / 'blocked.txt'} and stop.
 
 Task:
-{row['plan']}
+{redact(row['plan'])}
 
 Prior Tier-1 (DeepSeek-V4.1-Flash) failure receipt (worktree has been reset cleanly to {base}):
-{receipt}
+{redact(receipt)}
 {preview_direction(row, artifacts)}"""
 
 
@@ -707,7 +707,8 @@ class Runner:
                and key not in {"GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "OPENAI_API_KEY",
                               "CODEX_HOME", "OPENCODE_GO_API_KEY", "LINEAR_WEBHOOK_SECRET",
                               "LINEAR_WEBHOOK_PATH_TOKEN", "SYMPHONY_INTERNAL_TOKEN",
-                              "SYMPHONY_INTERNAL_URL"}}
+                              "SYMPHONY_INTERNAL_URL", "SYMPHONY_TURN_ID", "KUBECONFIG", "POD_NAMESPACE"}
+               and not key.startswith("KUBERNETES_")}
         home = self.directory / "worker-home"
         home.mkdir(exist_ok=True)
         env["HOME"] = str(home)

@@ -1891,6 +1891,7 @@ function resetChatView(repo) {
   compacting = "";
   clearDiagramPanel(false);
   messages.replaceChildren();
+  renderKubectlApprovals([]);
   renderAdhocPreviews(new Map());
   queuedMessagesEl?.replaceChildren?.();
   if (pendingPlanActionsEl) {
@@ -1902,6 +1903,81 @@ function resetChatView(repo) {
   byId("welcome").hidden = false;
   following = !chatScroll.has(repo);
   pendingChatScrollRepo = repo;
+}
+
+const kubectlApprovals = byId("kubectl-approvals");
+let renderedKubectlKey = "";
+
+function renderKubectlApprovals(cards) {
+  if (!kubectlApprovals) return;
+  const key = JSON.stringify(cards);
+  if (key === renderedKubectlKey) return;
+  renderedKubectlKey = key;
+  const openManifests = new Set(
+    [...kubectlApprovals.querySelectorAll("details[open]")].map((details) => details.dataset.id)
+  );
+  const labels = {
+    pending: "Approval required", running: "Running", rejected: "Rejected", expired: "Approval expired",
+    interrupted: "Interrupted", completed: "Completed", failed: "Failed",
+  };
+  const nodes = [];
+  for (const item of cards) {
+    const card = element("article", "", "kubectl-card");
+    const status = element("p", labels[item.status], "kubectl-status");
+    status.dataset.status = item.status;
+    const command = element("pre", item.command, "kubectl-command");
+    card.append(status, command);
+    if (item.reason) card.append(element("p", item.reason, "kubectl-reason"));
+    if (item.manifest) {
+      const details = element("details");
+      details.dataset.id = item.id;
+      details.open = openManifests.has(item.id);
+      details.append(element("summary", "Manifest"), element("pre", item.manifest));
+      card.append(details);
+    }
+    if (item.status === "pending") {
+      const actions = element("div", "", "editor-actions");
+      const reject = element("button", "Reject", "plan-secondary-button");
+      const approve = element("button", "Approve", "plan-accept-button");
+      reject.type = approve.type = "button";
+      const feedback = element("p", "", "config-feedback");
+      feedback.setAttribute("role", "alert");
+      feedback.hidden = true;
+      const decide = async (decision) => {
+        reject.disabled = approve.disabled = true;
+        feedback.hidden = true;
+        try {
+          await api("/api/kubectl-approval", {
+            method: "POST",
+            headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+            body: JSON.stringify({id: item.id, decision}),
+            signal: AbortSignal.timeout(10000),
+          });
+        } catch (error) {
+          feedback.hidden = false;
+          feedback.dataset.error = "true";
+          feedback.textContent = error.message;
+          reject.disabled = approve.disabled = false;
+        } finally {
+          wakePoll();
+        }
+      };
+      reject.addEventListener("click", () => decide("reject"));
+      approve.addEventListener("click", () => decide("approve"));
+      actions.append(reject, approve);
+      card.append(actions, feedback);
+    }
+    if (item.error) card.append(element("p", item.error, "kubectl-reason"));
+    if (Number.isInteger(item.exitCode)) {
+      card.append(element("p", "Exit code " + item.exitCode, "muted"));
+      if (item.stdout) card.append(element("pre", item.stdout));
+      if (item.stderr) card.append(element("pre", item.stderr));
+    }
+    nodes.push(card);
+  }
+  kubectlApprovals.replaceChildren(...nodes);
+  kubectlApprovals.hidden = nodes.length === 0;
+  if (following && nodes.length) chatLog.scrollTop = chatLog.scrollHeight;
 }
 
 function syncProjectTabSelection() {
@@ -3371,6 +3447,7 @@ async function poll() {
       if (item.repo !== undefined && item.repo !== activeRepo) continue;
       queueMessage(item);
     }
+    renderKubectlApprovals(state.kubectlApprovals || []);
     if (state.messages.length) {
       const latest = Number(state.messages[state.messages.length - 1].id);
       if (Number.isFinite(latest) && latest > lastMessage) lastMessage = latest;

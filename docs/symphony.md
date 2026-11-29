@@ -160,15 +160,12 @@ unset. The bridge forwards Antigravity tool calls to loopback
 token (`SYMPHONY_INTERNAL_TOKEN`). Exposed `symphony` MCP tools are
 `enqueue_task`, `list_repos`, `set_plan`, `worker_status`, `retry_task`,
 `create_issue`, `set_issue_state`, `list_repo_buttons`, `set_repo_button`,
-`delete_repo_button`, and `render_diagram`. The coordinator uses `linear` for
+`delete_repo_button`, `render_diagram`, and `kubectl`. The coordinator uses `linear` for
 reading/searching issues, projects, milestones, labels, comments, relations, and
 editing issue fields; it falls back to `https://api.linear.app/graphql` with
 `$LINEAR_API_KEY` (never printed or logged) for mutations Linear MCP does not
 expose, such as updating or deleting a project external link via
-`entityExternalLinkUpdate`. Symphony also links the bundled `skills/linear` and `skills/guaranine`
-skills into the coordinator's Antigravity skills directory (and `skills/guaranine`
-only into Tier-1 OpenCode and Tier-2 Antigravity worker homes, keeping `linear`
-isolated to the coordinator). When a project genuinely requires a Debian-only
+`entityExternalLinkUpdate`. When a project genuinely requires a Debian-only
 system package unavailable via `uv`/`pnpm`/`pixi`, the coordinator may
 autonomously create a `Clusterfork` `Todo` issue to add it to
 `symphony/Dockerfile` with a build-time smoke test. `set_issue_state`
@@ -206,6 +203,28 @@ immediately (even mid-turn), `/show-tools` toggles tool activity visibility
 immediately, and **Interrupt** (or `/interrupt`) terminates an active
 coordinator subprocess cleanly.
 
+On a repository tab, **.env** opens an editor for the primary checkout. Values
+are masked by default and can be revealed per row. Symphony clones the checkout
+on first use and saves `repos/<owner>/<repo>/.env` atomically with mode `0600`.
+Save adds `/.env` to `.git/info/exclude` and verifies Git ignores it. Symphony
+rejects symlinks and files tracked in Git. Normal refreshes preserve the local
+file. If `origin/main` starts tracking `.env`, Symphony refuses to reset over
+the local file. Saving rewrites assignments as quoted values and supports
+multiline values.
+
+### Kubernetes commands
+
+The coordinator's `kubectl` MCP tool takes `args` and optional `stdin` and
+`reason`. Pass inline manifests with `-f -`. Each request, including a read,
+opens an **Approve** / **Reject** card in the originating chat. The tool uses
+the in-cluster Symphony identity and defaults to namespace `default`. It
+rejects all-namespace flags, explicit protected namespace targets, RBAC
+resources, credential overrides, and file or URL manifest references.
+Approvals expire after five minutes. Rejection or interruption releases the
+waiter. Approved commands have a 60-second limit, and the card records the exit
+code and bounded, redacted output. Cards are retained in memory for the last
+eight commands per chat until Symphony restarts.
+
 The composer status line shows the active Antigravity model, the session's
 account name immediately to the right of the model name, context usage percentage,
 its model group's 5-hour and weekly quota (polled from Code Assist `loadCodeAssist` /
@@ -222,10 +241,8 @@ the conversation `brain/` store, MCP config, and bundled coordinator skills, so
 concurrent coordinators and escalations can run simultaneously across accounts
 without blocking each other. Tier-2 Hydrogen escalation workers instead use
 separate `.symphony-worker-accounts/<account_id|default>` homes containing only
-the account's private OAuth token (`0600`), a shared `brain/` symlink, and safe
-worker reference skills (`guaranine` and `design-guide`); they
-never receive `mcp_config.json`, `skills/linear`, or `LINEAR_API_KEY`, so live
-Linear MCP access cannot leak into worker runs.
+the account's private OAuth token (`0600`), a worker-only shared `brain/` store,
+and the worker reference skills. OpenCode also uses a separate home.
 New coordinator sessions (including `/new`) alternate round-robin across saved
 accounts and pin their assigned account to the session. Symphony rotates to the
 next available saved account when a model group's five-hour or weekly allowance
@@ -265,6 +282,16 @@ coordinator turn:
 - **Appearance:** Persists **Chat timestamps** (showing message timestamps in
   the chat pane) and **Theme** (`system`, `light`, or `dark`) in SQLite
   `settings` via `POST /api/config` (`action: "set_appearance"`).
+- **Coordinator secrets:** Add, overwrite, or remove environment variables.
+  Config returns their names. Values are injected into coordinator processes
+  and stored in `home/.gemini/antigravity-cli/coordinator-env.json` (mode `0600`).
+  Names use shell variable syntax. Symphony's internal names are reserved.
+- **Custom MCP servers:** Save an object keyed by MCP server name. Reference
+  coordinator variables with `${API_TOKEN}` syntax. The template is stored in
+  `home/.gemini/antigravity-cli/custom-mcp-servers.json` (mode `0600`), and
+  references expand only in the generated coordinator MCP config. Servers with
+  missing references are disabled. The `symphony` and `linear` names are
+  reserved. Changes apply to new coordinator turns.
 - **OpenCode Go:** Stored in OpenCode's native PVC credential store under
   `worker-data/opencode/opencode.db` (mode `0600`, with read-only recognition of
   pre-migration `auth.json`), managed via `opencode auth --standalone` over
@@ -291,10 +318,19 @@ coordinator turn:
   after 60 seconds. Conversation IDs and chat history survive account changes.
 
 Symphony links `agents/AGENTS.md` into `worker-config/opencode/AGENTS.md` so
-OpenCode workers discover the shared defaults natively. The coordinator and
-both worker tiers receive the bundled `design-guide` skill and its references
-and assets for UI work. A missing, unreadable,
-or oversized shared file prevents startup or appears as a viewer error.
+OpenCode workers discover the shared defaults natively. The coordinator
+discovers all bundled directories with a `SKILL.md`, preferring matching skills
+from the Clusterfork checkout on the PVC and preserving directories added
+directly to its home. Both worker tiers receive only the bundled `guaranine`
+and `design-guide` reference skills. Missing, unreadable, or oversized shared
+defaults prevent startup or appear as a viewer error.
+
+Symphony omits coordinator secrets, coordinator MCP config and tools, Kubernetes
+connection variables, and the primary checkout's `.env` from the worker launch
+environment and worktrees. Both tiers share the application container and UID.
+Symphony masks known values from the coordinator and repository stores in
+execution logs, coordinator activity, and Kubernetes tool output. Values
+shorter than four characters are excluded from masking.
 
 ## 2-tier workers, auto-escalation, and shipping
 
@@ -341,7 +377,8 @@ or oversized shared file prevents startup or appears as a viewer error.
    its stopped task and repository alert badge without `/retry`.
 
 The container image installs `agy` (SHA512-verified from the official release
-manifest), pinned `@opencode/cli`, `pnpm`, `mermaid`, pinned SHA256-verified
+manifest), pinned `@opencode/cli`, `pnpm`, `mermaid`, a pinned SHA256-verified
+`kubectl` on the tool's private PATH, and pinned SHA256-verified
 `pixi` (caching into `worker-cache/` via `PIXI_CACHE_DIR` / `RATTLER_CACHE_DIR`
 for ephemeral user-space worker dependencies), `conky-all` + `fontconfig` +
 `fonts-noto-color-emoji` + `lua5.3` (with a build-time Conky Lua Cairo check),
@@ -422,6 +459,7 @@ through the Config dialog rather than Kubernetes secrets.
 
 ```bash
 kubectl apply -f symphony/kubernetes/namespace.yaml
+kubectl apply -f symphony/kubernetes/rbac.yaml
 kubectl apply -f symphony/kubernetes/storage-and-network.yaml
 kubectl set image --local -f symphony/kubernetes/deployment.yaml \
   symphony=ghcr.io/kianbahasadri/symphony:FULL_COMMIT_SHA -o yaml | kubectl apply -f -
@@ -440,8 +478,21 @@ deployment to the pinned `@sha256:...` digest once no coordinator turn, queued
 message, or active task (`working`, `publishing`, `ci`, `finishing`, plus
 `finish_failed` while draining) is running. If `deployment/symphony` has zero
 ready replicas while scaled up, the updater rolls forward even when `/idle` is
-unreachable. The Symphony pod keeps `automountServiceAccountToken: false` and
-has no Kubernetes API egress.
+unreachable.
+
+Enabling Kubernetes commands on an existing install requires a one-time
+operator `kubectl apply` of `rbac.yaml`, `storage-and-network.yaml`, and the
+updated `deployment.yaml`. Flux's `symphony-reconciler` is namespace-scoped and
+excludes `Deployment/symphony`, so it cannot apply the cluster role, cluster
+binding, or admission policy and does not update the Deployment. Apply the
+admission policy and binding before starting the token-enabled pod. The
+`symphony` service account has workload permissions. Its admission policy blocks
+writes (including patches) to resources in `kube-system`, `kube-public`,
+`kube-node-lease`, `symphony`, `kairos-operator`, `flux-system`, `monitoring`, and
+`openebs` and to those Namespace objects. It also blocks weakening namespace
+Pod Security enforcement and writing long-lived service account token Secrets.
+Guaranine's Pod Security policy and workload service account permissions still
+govern admitted workloads.
 
 Each image bakes its source commit as `SYMPHONY_COMMIT`. Symphony checks GHCR
 and GitHub Actions `main` builds (`test` / `image`) every 60 seconds, showing
@@ -456,7 +507,8 @@ reload when a newer server `version` is detected once the composer and modals
 are idle.
 
 Kubernetes NetworkPolicy enforces default-deny in the namespace, allowing the
-Symphony pod only DNS, public TCP 443 egress, port 8081 ingress from
+Symphony pod DNS, public TCP 443 egress, Kubernetes API egress on
+`10.43.0.1:443` and tailnet TCP `6443`, port 8081 ingress from
 `symphony-updater` and Guaranine Prometheus (`monitoring` namespace, scraping
 `GET /metrics` in Prometheus 0.0.4 format including
 `symphony_worker_escalations_total{repo,trigger}`,

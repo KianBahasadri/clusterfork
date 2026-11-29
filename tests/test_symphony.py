@@ -767,6 +767,149 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((path / "README.md").is_file())
         self.assertEqual((path / ".env").read_text(), 'TOKEN="local-clone-canary"\n')
 
+    async def test_kubectl_approval_runs_exact_argv_and_redacts_output_for_same_turn(self):
+        app = self.app()
+        agy = app.coordinator
+        app.repos = {REPO: [], "owner/other": []}
+        app.fetched_projects = time.monotonic()
+        agy.turns.update({REPO: "turn-one", "owner/other": "turn-two"})
+        agy.save_coordinator_secret("CLUSTER_SECRET", "kubectl-coordinator-canary")
+        await app.repo_env(REPO, [{"name": "APP_SECRET", "value": "kubectl-repo-canary"}])
+        receipt = self.root / "kubectl-receipt"
+        stub = self.root / "bin" / "kubectl"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(receipt)!r}).write_text(json.dumps([sys.argv[1:], sys.stdin.read(), "
+            "{k: os.environ.get(k) for k in ('POD_NAMESPACE', 'LINEAR_API_KEY', 'SYMPHONY_INTERNAL_TOKEN')}]))\n"
+            "print('kubectl-coordinator-canary')\n"
+            "print('kubectl-repo-canary', file=sys.stderr)\n"
+        )
+        stub.chmod(0o755)
+        self.enterContext(patch("symphony.antigravity.KUBECTL_BIN_DIR", str(stub.parent)))
+        args = ["apply", "-n", "demo", "-f", "-"]
+        manifest = "kind: ConfigMap\nmetadata:\n  name: sample\ndata:\n  value: kubectl-repo-canary"
+        request = asyncio.create_task(app.tool(
+            "kubectl", {"args": args, "stdin": manifest, "reason": "Inspect kubectl-coordinator-canary"},
+            turn_id="turn-one",
+        ))
+        self.addAsyncCleanup(self.cancel_test_request, request)
+        async with asyncio.timeout(5):
+            while REPO not in agy.kubectl_active:
+                await asyncio.sleep(.01)
+        state = await app.state(0, repo=REPO)
+        card, = state["kubectlApprovals"]
+        self.assertEqual(card["status"], "pending")
+        self.assertEqual(card["turnId"], "turn-one")
+        self.assertEqual(card["command"], "kubectl apply -n demo -f -")
+        self.assertIn("[redacted]", card["manifest"])
+        self.assertEqual(card["reason"], "Inspect [redacted]")
+        self.assertFalse(receipt.exists())
+        self.assertEqual((await app.state(0, repo="owner/other"))["kubectlApprovals"], [])
+        decision = {"id": card["id"], "decision": "approve"}
+        self.assertEqual((await app.approve_kubectl(decision))["status"], "running")
+        with self.assertRaises(BusyError):
+            await app.approve_kubectl(decision)
+        result = await asyncio.wait_for(request, 5)
+        self.assertEqual(result, {"exitCode": 0, "stdout": "[redacted]\n", "stderr": "[redacted]\n"})
+        self.assertEqual(json.loads(receipt.read_text()), [
+            args, manifest, {"POD_NAMESPACE": "default", "LINEAR_API_KEY": None, "SYMPHONY_INTERNAL_TOKEN": None},
+        ])
+        completed, = (await app.state(0, repo=REPO))["kubectlApprovals"]
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["exitCode"], 0)
+        self.assertFalse(agy.kubectl_active)
+
+    @staticmethod
+    async def cancel_test_request(request):
+        if not request.done():
+            request.cancel()
+        async with asyncio.timeout(5):
+            await asyncio.gather(request, return_exceptions=True)
+
+    async def test_kubectl_reject_timeout_and_interrupt_clean_up_waiters(self):
+        app = self.app()
+        agy = app.coordinator
+        agy.turns[REPO] = "turn"
+
+        with patch("symphony.antigravity.run_approved_kubectl", new_callable=AsyncMock) as run:
+            for action, expected_error, expected_status in (
+                ("reject", "rejected", "rejected"),
+                ("expire", "timed out", "expired"),
+                ("interrupt", "turn ended", "interrupted"),
+                ("shutdown", "turn ended", "interrupted"),
+            ):
+                agy.interrupted_repos.clear()
+                agy.kubectl_approval_seconds = .1 if action == "expire" else 5
+                task = asyncio.create_task(app.tool("kubectl", {"args": ["get", "pods"]}, turn_id="turn"))
+                self.addAsyncCleanup(self.cancel_test_request, task)
+                async with asyncio.timeout(2):
+                    while REPO not in agy.kubectl_active:
+                        await asyncio.sleep(.01)
+                card = agy.kubectl_cards[REPO][-1]
+                if action == "reject":
+                    await app.approve_kubectl({"id": card["id"], "decision": "reject"})
+                elif action == "interrupt":
+                    await agy.interrupt(REPO)
+                elif action == "shutdown":
+                    await agy.close()
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    await asyncio.wait_for(task, 2)
+                self.assertEqual(card["status"], expected_status)
+                with self.assertRaises(BusyError):
+                    await app.approve_kubectl({"id": card["id"], "decision": "approve"})
+                self.assertFalse(agy.kubectl_active)
+            run.assert_not_awaited()
+
+    async def test_kubectl_validation_and_coordinator_only_config(self):
+        app = self.app()
+        agy = app.coordinator
+        agy.turns[REPO] = "turn"
+        for args, error in (
+            ([], "non-empty"), (["get", 1], "strings"), (["get", "pods", "--namespace=kube-system"], "Protected"),
+            (["get", "pods", "-nkube-public"], "Protected"), (["delete", "ns/monitoring"], "Protected"),
+            (["get", "clusterrolebindings"], "RBAC"), (["get", "roles.rbac.authorization.k8s.io"], "RBAC"),
+            (["create", "clusterrolebinding", "sample"], "RBAC"), (["get", "pods", "-A"], "all namespaces"),
+            (["get", "pods", "--kubeconfig=/tmp/foo"], "connection"), (["plugin", "exec"], "supported"),
+            (["apply", "-f", "mutable-file.yaml"], "stdin"),
+        ):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, error):
+                await app.tool("kubectl", {"args": args}, turn_id="turn")
+        for manifest in ("kind: Namespace\nmetadata:\n  name: openebs", "kind: RoleBinding"):
+            with self.assertRaisesRegex(ValueError, "protected|RBAC"):
+                await app.tool("kubectl", {"args": ["apply", "-f", "-"], "stdin": manifest}, turn_id="turn")
+        for turn_id in ("", "wrong-turn"):
+            with self.assertRaisesRegex(ValueError, "active coordinator"):
+                await app.tool("kubectl", {"args": ["get", "pods"]}, turn_id=turn_id)
+        self.assertFalse(agy.kubectl_cards)
+        agy.install_mcp_config()
+        mcp_tools = (await agy.mcp_servers())[-1]["tools"]
+        self.assertTrue(any(tool["name"] == "kubectl" for tool in mcp_tools))
+        kube_env = {"KUBERNETES_SERVICE_HOST": "test", "KUBERNETES_SERVICE_PORT": "443",
+                    "KUBECONFIG": "/protected", "SYMPHONY_TURN_ID": "turn", "POD_NAMESPACE": "symphony"}
+        with patch.dict(os.environ, kube_env):
+            flash = self.runner.opencode_auth_env()
+            hydrogen = agy.agy_env(worker=True)
+            for env in (flash, hydrogen):
+                self.assertTrue(kube_env.keys().isdisjoint(env))
+                self.assertFalse((Path(env["HOME"]) / ".gemini/config/mcp_config.json").exists())
+
+    async def test_approved_kubectl_bounds_output_and_process_time(self):
+        from symphony.antigravity import KUBECTL_BYTES, run_approved_kubectl
+
+        stub = self.root / "bin" / "kubectl"
+        stub.write_text(f"#!/usr/bin/env python3\nprint('x' * {KUBECTL_BYTES + 1})\nraise SystemExit(7)\n")
+        stub.chmod(0o755)
+        self.enterContext(patch("symphony.antigravity.KUBECTL_BIN_DIR", str(stub.parent)))
+        result = await asyncio.wait_for(run_approved_kubectl(["get", "pods"], "", self.home), 5)
+        self.assertEqual(result, {"stdout": "Output exceeded 32 KiB.", "stderr": "", "exitCode": 7})
+        stub.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+        with patch("symphony.antigravity.KUBECTL_COMMAND_SECONDS", .1):
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(3):
+                    await run_approved_kubectl(["get", "pods"], "", self.home)
+
     async def test_repo_env_rejects_unenrolled_tracked_and_symlink_paths(self):
         app = self.app()
         app.repos = {REPO: []}
@@ -1821,6 +1964,7 @@ EMPTY= # comment
         tool_names = {tool["name"] for tool in listed["result"]["tools"]}
         self.assertIn("enqueue_task", tool_names)
         self.assertIn("create_issue", tool_names)
+        self.assertIn("kubectl", tool_names)
         self.assertIsNone(mcp_handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))
 
         app = self.app()
@@ -1856,6 +2000,26 @@ EMPTY= # comment
         self.assertEqual(payload["issue"], "ADHOC-1")
         self.assertEqual(self.runner.task("ADHOC-1")["phase"], "queued")
         self.assertTrue(self.runner.task("ADHOC-1")["preview"])
+
+        call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "kubectl", "arguments": {"args": ["get", "pods"]}}}
+        app.coordinator.turns[REPO] = "turn-kube"
+        app.coordinator.kubectl_approval_seconds = 2
+        with patch.dict(os.environ, {"SYMPHONY_INTERNAL_URL": url, "SYMPHONY_INTERNAL_TOKEN": app.internal_token}):
+            no_turn = await asyncio.wait_for(asyncio.to_thread(mcp_handle_message, call), 3)
+            self.assertTrue(no_turn["result"]["isError"])
+            self.assertFalse(app.coordinator.kubectl_active)
+            with patch.dict(os.environ, {"SYMPHONY_TURN_ID": "turn-kube"}):
+                pending = asyncio.create_task(asyncio.to_thread(mcp_handle_message, call))
+                self.addAsyncCleanup(self.cancel_test_request, pending)
+                async with asyncio.timeout(2):
+                    while REPO not in app.coordinator.kubectl_active:
+                        await asyncio.sleep(.01)
+                card = app.coordinator.kubectl_cards[REPO][-1]
+                await app.approve_kubectl({"id": card["id"], "decision": "reject"})
+                denied = await asyncio.wait_for(pending, 3)
+                self.assertTrue(denied["result"]["isError"])
+                self.assertIn("rejected", denied["result"]["content"][0]["text"])
 
     async def test_mcp_command_lists_symphony_and_configured_servers(self):
         app = self.app()
@@ -4116,6 +4280,29 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 
 
 class ChatHttpTests(unittest.TestCase):
+    def test_kubectl_approval_http_enforces_origin_body_limit_and_conflict(self):
+        app = SimpleNamespace(approve_kubectl=AsyncMock(side_effect=BusyError("Decision already resolved.")))
+
+        def post(raw, same_origin=True):
+            handler = self.get_handler("/api/kubectl-approval")
+            handler.server.app = app
+            handler.headers["Content-Length"] = str(len(raw))
+            handler.headers["Content-Type"] = "application/json"
+            handler.headers["Host"] = "symphony.tail"
+            handler.headers["Origin"] = "https://symphony.tail" if same_origin else "https://evil.example"
+            handler.headers["X-Symphony"] = "1"
+            handler.rfile = BytesIO(raw)
+            with patch.object(Handler, "run_async", side_effect=asyncio.run):
+                handler.do_POST()
+            return handler.send_response.call_args.args[0]
+
+        good = json.dumps({"id": "a" * 32, "decision": "approve"}).encode()
+        self.assertEqual(post(good, same_origin=False), 403)
+        self.assertEqual(post(b"x" * 1025), 400)
+        self.assertEqual(post(b'{"id":'), 400)
+        app.approve_kubectl.assert_not_called()
+        self.assertEqual(post(good), 409)
+
     def test_repo_env_http_validates_origin_body_and_scope_parameter(self):
         app = SimpleNamespace(repo_env=AsyncMock(return_value={"entries": []}))
 

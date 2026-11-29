@@ -1234,6 +1234,32 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   line-height: 1;
   padding: 9px 16px;
 }
+#kubectl-approvals { display: grid; gap: 10px; }
+.kubectl-card {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 8px;
+  padding: 14px;
+  border-radius: 6px;
+  background: var(--surface);
+}
+.kubectl-card pre {
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--canvas);
+  font: 13px/1.4 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.kubectl-status { font-weight: 600; }
+.kubectl-status[data-status="pending"] { color: var(--caution); }
+.kubectl-status[data-status="failed"] { color: var(--danger); }
+.kubectl-reason { white-space: pre-wrap; overflow-wrap: anywhere; }
+.kubectl-card summary { cursor: pointer; }
+.kubectl-card details[open] pre { margin-top: 6px; }
 button.editor-primary { background: var(--action-primary); color: var(--ink-strong); font-weight: 600; }
 button.editor-primary:hover:not(:disabled) { background: var(--action-primary-hover); }
 #repo-env-dialog {

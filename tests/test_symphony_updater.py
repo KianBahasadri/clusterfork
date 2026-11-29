@@ -743,14 +743,61 @@ class UpdaterScriptTests(unittest.TestCase):
 
 
 class KubernetesManifestTests(unittest.TestCase):
-    def test_symphony_pod_remains_without_k8s_credentials_and_api_egress(self):
+    def test_symphony_pod_has_scoped_k8s_credentials_and_api_egress(self):
+        from symphony.antigravity import PROTECTED_NAMESPACES
+
         deploy = load_manifests("deployment.yaml")[0]
-        self.assertIs(deploy["spec"]["template"]["spec"]["automountServiceAccountToken"], False)
+        pod = deploy["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "symphony")
+        self.assertIs(pod["automountServiceAccountToken"], True)
+        docs = {doc["kind"]: doc for doc in load_manifests("rbac.yaml")}
+        self.assertEqual(docs["ServiceAccount"]["metadata"], {"name": "symphony", "namespace": "symphony"})
+        role = docs["ClusterRole"]
+        binding = docs["ClusterRoleBinding"]
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "symphony", "namespace": "symphony"}])
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                                             "name": role["metadata"]["name"]})
+        rules = role["rules"]
+        self.assertEqual({g for rule in rules for g in rule["apiGroups"]},
+                         {"", "apps", "batch", "networking.k8s.io", "events.k8s.io"})
+        self.assertEqual({r for rule in rules for r in rule["resources"]}, {
+            "namespaces", "pods", "pods/log", "services", "configmaps", "secrets",
+            "persistentvolumeclaims", "events", "serviceaccounts", "deployments", "replicasets",
+            "statefulsets", "jobs", "cronjobs", "networkpolicies", "ingresses",
+        })
+        for rule in rules:
+            self.assertLessEqual(set(rule["verbs"]), {"get", "list", "watch", "create", "update", "patch", "delete"})
+            if "pods/log" in rule["resources"]:
+                self.assertEqual(rule["verbs"], ["get"])
+        policy = docs["ValidatingAdmissionPolicy"]
+        policy_binding = docs["ValidatingAdmissionPolicyBinding"]
+        self.assertEqual(policy["apiVersion"], "admissionregistration.k8s.io/v1")
+        self.assertEqual(policy_binding["apiVersion"], policy["apiVersion"])
+        self.assertEqual(policy_binding["spec"], {"policyName": policy["metadata"]["name"], "validationActions": ["Deny"]})
+        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
+        self.assertEqual(policy["spec"]["matchConditions"][0]["expression"],
+                         "request.userInfo.username == 'system:serviceaccount:symphony:symphony'")
+        rule = policy["spec"]["matchConstraints"]["resourceRules"][0]
+        self.assertEqual(rule, {"apiGroups": ["*"], "apiVersions": ["*"],
+                                "operations": ["CREATE", "UPDATE", "DELETE"], "resources": ["*/*"]})
+        expression = policy["spec"]["variables"][0]["expression"].replace("'", '"')
+        self.assertEqual(set(json.loads(expression)), PROTECTED_NAMESPACES)
+        check = policy["spec"]["validations"][0]["expression"]
+        for fragment in ("request.namespace in variables.protected", "request.resource.resource == 'namespaces'",
+                         "request.name in variables.protected", "object.metadata.name in variables.protected",
+                         "oldObject.metadata.name in variables.protected"):
+            self.assertIn(fragment, check)
+        self.assertIn("pod-security.kubernetes.io/enforce", policy["spec"]["validations"][1]["expression"])
+        self.assertIn("kubernetes.io/service-account-token", policy["spec"]["validations"][2]["expression"])
 
         netpols = {d["metadata"]["name"]: d for d in load_manifests("storage-and-network.yaml") if d["kind"] == "NetworkPolicy"}
         self.assertIn("default-deny", netpols)
         sym = netpols["symphony"]
         self.assertEqual(sym["spec"]["podSelector"], {"matchLabels": {"app": "symphony"}})
+        for cidr, port in (("10.43.0.1/32", 443), ("100.64.0.0/10", 6443)):
+            rule = {"to": [{"ipBlock": {"cidr": cidr}}], "ports": [{"port": port, "protocol": "TCP"}]}
+            self.assertIn(rule, sym["spec"]["egress"])
+            self.assertNotIn(rule, netpols["symphony-webhook"]["spec"]["egress"])
         self.assertEqual(sym["spec"]["ingress"], [
             {"from": [{"podSelector": {"matchLabels": {"app": "symphony-updater"}}}],
              "ports": [{"port": 8081, "protocol": "TCP"}]},

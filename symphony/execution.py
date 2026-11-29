@@ -1,6 +1,7 @@
 """Linear stage history and recorded execution diagnostics for the issue modal."""
 
 from datetime import datetime, timezone
+from base64 import b64encode
 import json
 import os
 import re
@@ -249,6 +250,7 @@ def register_secrets(values):
             quoted = json.dumps(value, ensure_ascii=False)[1:-1]
             _runtime_secrets.update((quoted, quoted.translate(DOTENV_SHELL_ESCAPES)))
             _runtime_secrets.add(json.dumps(value)[1:-1])
+            _runtime_secrets.add(b64encode(value.encode()).decode("ascii"))
 
 
 @lru_cache(maxsize=1)

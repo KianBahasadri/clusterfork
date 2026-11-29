@@ -155,6 +155,59 @@ class ChatBrowserTests(unittest.TestCase):
         page.get_by_role("tab", name="All repositories").click()
         button.wait_for(state="hidden")
 
+    def test_kubectl_approval_card_submits_decisions_and_renders_outcome(self):
+        self.page.set_default_timeout(5000)
+        self.page.evaluate("""() => {
+          selectedRepo = "owner/project";
+          window.approvalRequests = [];
+          const cards = [{
+            id: "request-one", status: "pending", command: "kubectl apply -n demo -f -",
+            reason: "Install the demo", manifest: "kind: ConfigMap\\nmetadata:\\n  name: demo",
+          }];
+          window.nextKubectlCard = () => {
+            cards.push({id: "request-two", status: "pending", command: "kubectl get pods"});
+            renderKubectlApprovals(cards);
+          };
+          window.fetch = async (path, options) => {
+            if (path === "/api/kubectl-approval") {
+              const body = JSON.parse(options.body);
+              window.approvalRequests.push(body);
+              const card = cards.find((card) => card.id === body.id);
+              if (body.decision === "approve") {
+                Object.assign(card, {status: "completed", exitCode: 0, stdout: "configmap/demo created"});
+              } else {
+                card.status = "rejected";
+              }
+              return {ok: true, json: async () => ({id: card.id, status: card.status})};
+            }
+            if (path.startsWith("/api/state")) {
+              return {ok: true, json: async () => ({
+                repo: selectedRepo, kubectlApprovals: cards, messages: [], stream: "",
+                tasks: [], signedIn: true,
+              })};
+            }
+            throw new Error("Unexpected request " + path);
+          };
+          renderKubectlApprovals(cards);
+        }""")
+        card = self.page.locator(".kubectl-card").first
+        self.assertEqual(card.locator(".kubectl-command").text_content(), "kubectl apply -n demo -f -")
+        self.assertTrue(card.get_by_text("Install the demo").is_visible())
+        self.assertTrue(card.get_by_text("kind: ConfigMap", exact=False).is_hidden())
+        card.get_by_text("Manifest", exact=True).click()
+        self.assertTrue(card.get_by_text("kind: ConfigMap", exact=False).is_visible())
+        card.get_by_role("button", name="Approve", exact=True).click()
+        card.get_by_text("Exit code 0").wait_for()
+        self.assertTrue(card.get_by_text("configmap/demo created").is_visible())
+        self.assertTrue(card.get_by_role("button", name="Approve", exact=True).is_hidden())
+        self.page.evaluate("window.nextKubectlCard()")
+        read_card = self.page.locator(".kubectl-card").last
+        read_card.get_by_role("button", name="Reject", exact=True).click()
+        read_card.get_by_text("Rejected", exact=True).wait_for()
+        self.assertEqual(self.page.evaluate("window.approvalRequests"), [
+            {"id": "request-one", "decision": "approve"}, {"id": "request-two", "decision": "reject"},
+        ])
+
     def test_preview_button_opens_issue_at_walkthrough_and_preserves_video_on_refresh(self):
         self.page.set_default_timeout(5000)
         issue = self.issue("KIAN-1226", "In Progress")

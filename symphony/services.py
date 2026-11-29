@@ -557,7 +557,7 @@ async def stop_process(process):
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    await process.wait()
+    await asyncio.wait_for(process.wait(), 5)
 
 
 async def command(*args, cwd=None, env=None, timeout=120):

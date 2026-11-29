@@ -4,6 +4,7 @@ FROM node:24-bookworm-slim
 ARG TARGETARCH
 ARG TERRAFORM_VERSION=1.15.9
 ARG PIXI_VERSION=0.85.0
+ARG KUBECTL_VERSION=v1.37.2
 LABEL org.opencontainers.image.source="https://github.com/KianBahasadri/clusterfork"
 
 RUN apt-get update \
@@ -31,6 +32,21 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/pixi; \
     rm "$archive"; \
     pixi --version
+
+RUN set -eux; \
+    cd /tmp; \
+    arch="${TARGETARCH:-amd64}"; \
+    case "$arch" in \
+      amd64) checksum=c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4 ;; \
+      arm64) checksum=fcc16f63186659d9722014b7e02d5fdd2d4e669cb8c0ab66365d7d3b8ba03509 ;; \
+      *) echo "Unsupported TARGETARCH: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --connect-timeout 10 --max-time 120 \
+      "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl" -o kubectl; \
+    printf '%s  kubectl\n' "$checksum" | sha256sum --check --strict -; \
+    install -D -m 0755 kubectl /opt/symphony-tools/kubectl; \
+    rm kubectl; \
+    timeout 10s /opt/symphony-tools/kubectl version --client
 
 RUN set -eux; \
     cd /tmp; \

@@ -6,7 +6,7 @@ import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .antigravity import TOOLS
+from .antigravity import KUBECTL_BRIDGE_SECONDS, TOOLS
 
 
 def _call_symphony(name, arguments):
@@ -16,9 +16,11 @@ def _call_symphony(name, arguments):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if name == "kubectl":
+        headers["X-Symphony-Turn"] = os.environ.get("SYMPHONY_TURN_ID", "")
     request = Request(url, data=payload, headers=headers, method="POST")
     try:
-        with urlopen(request, timeout=55) as response:
+        with urlopen(request, timeout=KUBECTL_BRIDGE_SECONDS + 5 if name == "kubectl" else 55) as response:
             body = json.loads(response.read().decode("utf-8"))
         return bool(body.get("ok")), str(body.get("text") or "")
     except HTTPError as error:
