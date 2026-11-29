@@ -519,6 +519,26 @@ function openHardStopConfirmation() {
 
 function renderConfigProviders() {
   const data = configData;
+  const secretNames = byId("config-secret-names");
+  if (secretNames) {
+    const names = data?.coordinatorSecrets || [];
+    secretNames.textContent = names.length ? names.join(", ") : data ? "No variables saved." : "";
+    byId("config-secret-options").replaceChildren(...names.map((name) => {
+      const option = element("option");
+      option.value = name;
+      return option;
+    }));
+    for (const formId of ["config-secret-form", "config-mcp-form"]) {
+      for (const control of byId(formId).querySelectorAll("input, textarea, button")) {
+        control.disabled = !data || configPending;
+      }
+    }
+    const template = byId("config-mcp-template");
+    if (data && !template.dataset.loaded) {
+      template.value = JSON.stringify(data.customMcpServers || {}, null, 2);
+      template.dataset.loaded = "1";
+    }
+  }
   renderControlSection(data?.control || null);
   if (data?.appearance) applyAppearance(data.appearance);
   if (configAppearanceTimestamps) configAppearanceTimestamps.disabled = configPending;
@@ -639,7 +659,7 @@ async function loadConfigState() {
   const request = ++configDataRequest;
   renderConfigProviders();
   try {
-    const result = await api("/api/config");
+    const result = await api("/api/config", {signal: AbortSignal.timeout(15000)});
     if (request !== configDataRequest || !configDialog.open) return;
     configData = result;
     renderConfigProviders();
@@ -662,6 +682,7 @@ async function mutateConfig(payload, feedbackNode, successText, clearInput = fal
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(55000),
     });
     configData = result;
     if (clearInput) {
@@ -671,6 +692,7 @@ async function mutateConfig(payload, feedbackNode, successText, clearInput = fal
     feedbackNode.textContent = successText;
     feedbackNode.dataset.error = "";
     wakePoll();
+    return true;
   } catch (error) {
     feedbackNode.textContent = error.message;
     feedbackNode.dataset.error = "true";
@@ -715,6 +737,15 @@ function openConfig() {
     configControlFeedback.dataset.error = "";
   }
   configData = null;
+  byId("config-secret-name").value = "";
+  byId("config-secret-value").value = "";
+  const template = byId("config-mcp-template");
+  template.value = "";
+  delete template.dataset.loaded;
+  template.removeAttribute("aria-invalid");
+  template.setAttribute("aria-describedby", "config-mcp-hint");
+  byId("config-secret-feedback").textContent = "";
+  byId("config-mcp-feedback").textContent = "";
   if (!configDialog.open) configDialog.showModal();
   byId("config-close").focus();
   loadConfigState();
@@ -3581,6 +3612,42 @@ byId("usage-notify-enable").addEventListener("click", async () => {
 configButton.addEventListener("click", openConfig);
 byId("control-notice-config")?.addEventListener("click", openConfig);
 byId("config-close").addEventListener("click", closeConfig);
+byId("config-secret-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const name = byId("config-secret-name").value;
+  const input = byId("config-secret-value");
+  if (await mutateConfig({action: "set_coordinator_secret", name, value: input.value},
+    byId("config-secret-feedback"), "Variable saved.")) input.value = "";
+});
+byId("config-secret-remove")?.addEventListener("click", () => {
+  const input = byId("config-secret-name");
+  if (input.reportValidity()) {
+    mutateConfig({action: "delete_coordinator_secret", name: input.value},
+      byId("config-secret-feedback"), "Variable removed.");
+  }
+});
+byId("config-mcp-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = byId("config-mcp-template");
+  const feedback = byId("config-mcp-feedback");
+  let servers;
+  try {
+    servers = JSON.parse(input.value);
+  } catch {
+    feedback.textContent = "Enter valid JSON";
+    feedback.dataset.error = "true";
+    input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-describedby", "config-mcp-hint config-mcp-feedback");
+    input.focus();
+    return;
+  }
+  await mutateConfig({action: "set_custom_mcp_servers", servers}, feedback, "Servers saved.");
+});
+byId("config-mcp-template")?.addEventListener("input", (event) => {
+  event.target.removeAttribute("aria-invalid");
+  event.target.setAttribute("aria-describedby", "config-mcp-hint");
+  byId("config-mcp-feedback").textContent = "";
+});
 configControlPause?.addEventListener("click", () => {
   mutateConfig(
     {action: "pause_symphony"},
@@ -3675,7 +3742,7 @@ configAntigravityRenameForm?.addEventListener("submit", (event) => {
 configDialog.addEventListener("keydown", (event) => {
   if (event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
   const controls = [...configDialog.querySelectorAll(
-    "button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex='0']"
+    "button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex='0']"
   )].filter((control) => control.checkVisibility());
   const first = controls[0];
   const last = controls.at(-1);
@@ -3693,6 +3760,7 @@ configDialog.addEventListener("close", () => {
   configDataRequest++;
   configOpenCodeKey.value = "";
   configAntigravityCode.value = "";
+  byId("config-secret-value").value = "";
   configButton.setAttribute("aria-expanded", "false");
   configButton.focus({preventScroll: true});
   maybeAutoReload();

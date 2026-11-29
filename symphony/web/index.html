@@ -287,6 +287,34 @@
         </form>
         <p id="config-opencode-feedback" class="config-feedback muted" role="status"></p>
       </section>
+      <section class="config-section config-provider" aria-labelledby="config-secrets-heading">
+        <h2 id="config-secrets-heading">Coordinator secrets</h2>
+        <p id="config-secret-names" class="muted config-details"></p>
+        <form id="config-secret-form" class="config-editor">
+          <label for="config-secret-name">Variable name <span aria-hidden="true">*</span></label>
+          <input id="config-secret-name" list="config-secret-options" pattern="[A-Za-z_][A-Za-z0-9_]*" required autocomplete="off" spellcheck="false">
+          <datalist id="config-secret-options"></datalist>
+          <label for="config-secret-value">Value</label>
+          <input id="config-secret-value" type="password" autocomplete="new-password" spellcheck="false">
+          <div class="editor-actions">
+            <button id="config-secret-remove" class="button-danger" type="button">Remove</button>
+            <button class="editor-primary" type="submit">Save variable</button>
+          </div>
+          <p id="config-secret-feedback" class="config-feedback muted" role="status"></p>
+        </form>
+      </section>
+      <section class="config-section config-provider" aria-labelledby="config-mcp-heading">
+        <h2 id="config-mcp-heading">Custom MCP servers</h2>
+        <form id="config-mcp-form" class="config-editor">
+          <label for="config-mcp-template">Server definitions (JSON)</label>
+          <textarea id="config-mcp-template" aria-describedby="config-mcp-hint" spellcheck="false"></textarea>
+          <p id="config-mcp-hint" class="muted">Use server names as keys and <code>${VARIABLE_NAME}</code> for secrets. Servers wait for all referenced variables.</p>
+          <div class="editor-actions">
+            <button class="editor-primary" type="submit">Save servers</button>
+          </div>
+          <p id="config-mcp-feedback" class="config-feedback muted" role="status"></p>
+        </form>
+      </section>
       <section class="config-section config-provider" aria-labelledby="config-antigravity-heading">
         <h2 id="config-antigravity-heading">Antigravity</h2>
         <p id="config-antigravity-status" role="status"></p>

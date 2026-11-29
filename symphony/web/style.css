@@ -1209,6 +1209,33 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 .config-section { display: flex; flex: none; flex-direction: column; }
 .config-provider { padding-bottom: 16px; border-bottom: 1px solid var(--line); }
 .config-section h2 { margin-bottom: 6px; }
+.config-editor { display: grid; gap: 6px; min-width: 0; margin-top: 8px; }
+.config-editor label { color: var(--ink-strong); font-size: 13.5px; font-weight: 500; }
+.config-editor input, .config-editor textarea {
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 9px 12px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 13px/1.4 var(--mono);
+}
+.config-editor input:hover, .config-editor textarea:hover { background: var(--surface-raised); }
+.config-editor input:disabled, .config-editor textarea:disabled {
+  opacity: .5;
+  background: var(--canvas);
+  cursor: not-allowed;
+}
+.config-editor textarea { min-height: 96px; resize: vertical; }
+.config-editor [aria-invalid="true"] { border-color: var(--danger); border-radius: 0; }
+.editor-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-top: 6px; }
+.editor-actions button {
+  font-size: 14px;
+  line-height: 1;
+  padding: 9px 16px;
+}
+button.editor-primary { background: var(--action-primary); color: var(--ink-strong); font-weight: 600; }
+button.editor-primary:hover:not(:disabled) { background: var(--action-primary-hover); }
 .config-note { margin-bottom: 8px; }
 .config-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .config-controls input, .config-controls select {

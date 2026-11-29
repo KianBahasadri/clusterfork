@@ -518,7 +518,7 @@ const fetch = async (path, options = {}) => {
   }
   return {ok: true, json: async () => ({messages: [], busy: false, canInterrupt: false, stream: "", streamHtml: "", tasks: [], signedIn: false, login: null, paused: "", view: "", coordinator: {rateLimits: {}, turnTiming: {}}, issueError: ""})};
 };
-const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console});
+const ctx = vm.createContext({document: doc, fetch, AbortSignal, setInterval: () => 0, setTimeout, clearTimeout, console});
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 (async () => {
   const draft = doc.getElementById("message");
@@ -2182,7 +2182,7 @@ const fetch = async (path, options = {}) => {
   return {ok: true, json: async () => ({content: "", html: ""})};
 };
 const ctx = vm.createContext({
-  document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console,
+  document: doc, fetch, AbortSignal, setInterval: () => 0, setTimeout, clearTimeout, console,
 });
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
@@ -2331,7 +2331,7 @@ const fetch = async (path, options = {}) => {
   return {ok: true, json: async () => ({content: "", html: ""})};
 };
 const ctx = vm.createContext({
-  document: doc, fetch, localStorage, navigator: {platform: "Linux"},
+  document: doc, fetch, AbortSignal, localStorage, navigator: {platform: "Linux"},
   setInterval: () => 0, setTimeout, clearTimeout, console,
 });
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);

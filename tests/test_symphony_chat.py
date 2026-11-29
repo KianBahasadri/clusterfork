@@ -1732,7 +1732,7 @@ class ChatBrowserTests(unittest.TestCase):
           focus: document.activeElement.id,
           outline: getComputedStyle(document.activeElement).outlineStyle,
         })""")
-        self.assertEqual(focus_ring, {"focus": "config-opencode-key", "outline": "solid"})
+        self.assertEqual(focus_ring, {"focus": "config-appearance-timestamps", "outline": "solid"})
         self.page.locator("#config-agents-content").focus()
         pre_ring = self.page.evaluate("""() => ({
           focus: document.activeElement.id,

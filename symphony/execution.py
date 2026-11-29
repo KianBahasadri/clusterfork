@@ -4,6 +4,9 @@ from datetime import datetime, timezone
 import json
 import os
 import re
+from contextlib import suppress
+from functools import lru_cache
+from tempfile import NamedTemporaryFile
 
 from .services import ISSUE_ID
 
@@ -14,8 +17,10 @@ FAILURE_CONCLUSIONS = {
 }
 SECRET_NAMES = {
     "GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "OPENAI_API_KEY", "OPENCODE_GO_API_KEY",
-    "LINEAR_WEBHOOK_SECRET", "LINEAR_WEBHOOK_PATH_TOKEN",
+    "LINEAR_WEBHOOK_SECRET", "LINEAR_WEBHOOK_PATH_TOKEN", "SYMPHONY_INTERNAL_TOKEN",
 }
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_runtime_secrets = set()
 SECRET_PATTERN = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|lin_api_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b"
@@ -222,13 +227,38 @@ def card_stage(issue, summary):
     }
 
 
+def write_private_text(path, text):
+    """Replace a file atomically without ever publishing permissive modes."""
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        temporary = stream.name
+        try:
+            stream.write(text)
+            stream.close()
+            os.replace(temporary, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary)
+
+
+def register_secrets(values):
+    # Keep old values masked for turns and logs created before an edit.
+    for value in values:
+        if len(value) >= 4:
+            _runtime_secrets.update(part for part in (value, *value.splitlines()) if len(part) >= 4)
+            _runtime_secrets.add(json.dumps(value, ensure_ascii=False)[1:-1])
+            _runtime_secrets.add(json.dumps(value)[1:-1])
+
+
+@lru_cache(maxsize=1)
+def _secret_pattern(values):
+    return re.compile("|".join([*(re.escape(value) for value in values), SECRET_PATTERN.pattern]))
+
+
 def redact(text):
-    text = str(text or "")
-    for name in SECRET_NAMES:
-        secret = os.environ.get(name, "")
-        if len(secret) >= 4:
-            text = text.replace(secret, "[redacted]")
-    return SECRET_PATTERN.sub("[redacted]", text)
+    values = _runtime_secrets.copy()
+    values.update(os.environ.get(name, "") for name in SECRET_NAMES)
+    pattern = _secret_pattern(tuple(sorted((v for v in values if len(v) >= 4), key=lambda v: (-len(v), v))))
+    return pattern.sub("[redacted]", str(text or ""))
 
 
 def redact_value(value):

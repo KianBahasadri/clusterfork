@@ -51,7 +51,7 @@ STATIC = {
 }
 BODY_LIMIT = 14 * 1024 * 1024
 DRAIN_BODY_LIMIT = 1024
-CONFIG_BODY_LIMIT = 8192
+CONFIG_BODY_LIMIT = 32 * 1024
 APPROVE_BODY_LIMIT = 1024
 PREVIEW_BODY_LIMIT = 24576
 TOOL_BODY_LIMIT = 256 * 1024
@@ -1077,6 +1077,8 @@ class Symphony:
         return {
             "control": self.control_state(),
             "appearance": self.appearance_state(),
+            "coordinatorSecrets": sorted(self.coordinator.coordinator_secrets),
+            "customMcpServers": self.coordinator.custom_mcp_servers,
             "opencodeGo": {**self.runner.opencode_go_status(), "busy": self.runner.opencode_go_busy()},
             "antigravity": {
                 "signedIn": bool(self.coordinator.account),
@@ -1091,7 +1093,16 @@ class Symphony:
         if not isinstance(body, dict) or not isinstance(body.get("action"), str):
             raise ValueError("Unsupported config action.")
         action = body["action"]
-        if action == "set_opencode_key":
+        if action in {"set_coordinator_secret", "delete_coordinator_secret"}:
+            fields = {"action", "name", "value"} if action == "set_coordinator_secret" else {"action", "name"}
+            if set(body) != fields or ("value" in body and not isinstance(body["value"], str)):
+                raise ValueError("Enter a variable name and a string value to save.")
+            self.coordinator.save_coordinator_secret(body["name"], body.get("value"))
+        elif action == "set_custom_mcp_servers":
+            if set(body) != {"action", "servers"}:
+                raise ValueError("Expected a custom MCP server object.")
+            self.coordinator.save_custom_servers(body["servers"])
+        elif action == "set_opencode_key":
             if set(body) != {"action", "apiKey"}:
                 raise ValueError("Unsupported config fields.")
             await self.runner.set_opencode_go_key(body["apiKey"])

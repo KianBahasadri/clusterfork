@@ -406,6 +406,7 @@ class Runner:
         self.directory = directory
         self.linear = linear
         self.escalator = escalator
+        self.coordinator_secret_names = set()
         install_agent_instructions(directory)
         self.db = sqlite3.connect(directory / "symphony.sqlite3")
         self.db.row_factory = sqlite3.Row
@@ -600,10 +601,14 @@ class Runner:
 
     def opencode_auth_env(self):
         env = {key: value for key, value in os.environ.items()
-               if key not in {"GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "OPENAI_API_KEY",
+               if key not in self.coordinator_secret_names
+               and key not in {"GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "OPENAI_API_KEY",
                               "CODEX_HOME", "OPENCODE_GO_API_KEY", "LINEAR_WEBHOOK_SECRET",
                               "LINEAR_WEBHOOK_PATH_TOKEN", "SYMPHONY_INTERNAL_TOKEN",
                               "SYMPHONY_INTERNAL_URL"}}
+        home = self.directory / "worker-home"
+        home.mkdir(exist_ok=True)
+        env["HOME"] = str(home)
         env["XDG_DATA_HOME"] = str(self.directory / "worker-data")
         env["XDG_CONFIG_HOME"] = str(self.directory / "worker-config")
         env["XDG_STATE_HOME"] = str(self.directory / "worker-state")

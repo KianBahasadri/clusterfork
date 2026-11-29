@@ -29,7 +29,7 @@ from symphony.__main__ import (
 )
 from symphony.antigravity import (
     Antigravity, CREATE_ISSUE_SCHEMA, ENQUEUE_TASK_SCHEMA, ESCALATION_MODEL, INSTRUCTIONS,
-    LINEAR_MCP_URL, LINEAR_SKILL_SOURCE, TOOLS, TOOLS_HASH, _clip_activity_text, _tool_summary,
+    LINEAR_MCP_URL, TOOLS, TOOLS_HASH, _clip_activity_text, _tool_summary,
     fetch_code_assist_quota,
 )
 from symphony.execution import execution_payload
@@ -713,6 +713,78 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
 
     # --- Antigravity Coordinator, OAuth, MCP Bridge, Quota, Usage Alerts ---
 
+    async def test_coordinator_secrets_and_custom_mcp_are_private_and_reload(self):
+        from symphony.execution import redact, redact_value
+
+        app = self.app()
+        agy = app.coordinator
+        value = 'private-canary "quoted"\nsecond-secret-line'
+        template = {
+            "remote": {"serverUrl": "https://example.test/mcp", "headers": {"Authorization": "Bearer ${CANARY}"}},
+            "local": {"command": "example", "args": ["prefix-${CANARY}"], "env": {"API_KEY": "${CANARY}"}},
+        }
+        await app.update_config({"action": "set_custom_mcp_servers", "servers": template})
+        generated = lambda: json.loads(agy.mcp_config_path.read_text())["mcpServers"]
+        self.assertTrue(generated()["remote"]["disabled"])
+        state = await app.update_config({"action": "set_coordinator_secret", "name": "CANARY", "value": value})
+        self.assertEqual(state["coordinatorSecrets"], ["CANARY"])
+        self.assertEqual(state["customMcpServers"], template)
+        self.assertNotIn("private-canary", json.dumps(await app.config_state()))
+        self.assertEqual(json.loads(agy.custom_mcp_path.read_text()), template)
+        self.assertEqual(generated()["remote"]["headers"]["Authorization"], f"Bearer {value}")
+        self.assertEqual(generated()["local"]["args"], [f"prefix-{value}"])
+        for path in (agy.coordinator_env_path, agy.custom_mcp_path, agy.mcp_config_path):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with patch.dict(os.environ, {"CANARY": "ambient"}):
+            self.assertEqual(agy.agy_env()["CANARY"], value)
+            self.assertNotIn("CANARY", agy.agy_env(worker=True))
+            flash_env = app.runner.opencode_auth_env()
+            self.assertNotIn("CANARY", flash_env)
+            self.assertNotEqual(Path(flash_env["HOME"]), agy.home_dir)
+        restarted = Antigravity(app.runner, app.tool, home_dir=agy.home_dir)
+        await restarted.connect()
+        self.assertEqual(restarted.agy_env()["CANARY"], value)
+        self.assertEqual(redact(value), "[redacted]")
+        self.assertEqual(redact(json.dumps(value)), '"[redacted]"')
+        self.assertEqual(redact_value({"output": ["second-secret-line"]}), {"output": ["[redacted]"]})
+        agy.streams[REPO] = "response " + value
+        agy.activities[REPO] = [{"kind": "text", "id": "text-1", "text": value}]
+        self.assertEqual(agy.stream_for(REPO), "response [redacted]")
+        self.assertEqual(agy.activity_for(REPO)[0]["text"], "[redacted]")
+        await app.update_config({"action": "delete_coordinator_secret", "name": "CANARY"})
+        self.assertTrue(generated()["remote"]["disabled"])
+        self.assertEqual((await app.config_state())["coordinatorSecrets"], [])
+        self.assertEqual(redact(value), "[redacted]")
+        for name in ("HOME", "PATH", "PYTHONPATH", "SYMPHONY_INTERNAL_TOKEN", "SYMPHONY_INTERNAL_URL",
+                     "LINEAR_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "BAD-NAME"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                await app.update_config({"action": "set_coordinator_secret", "name": name, "value": "bad"})
+        for servers in ([], {"symphony": {"command": "evil"}}, {"Linear": {"command": "evil"}},
+                        {"bad": {"args": []}}, {"bad": {"command": "x", "args": [3]}}):
+            with self.subTest(servers=servers), self.assertRaises(ValueError):
+                await app.update_config({"action": "set_custom_mcp_servers", "servers": servers})
+
+    async def test_coordinator_discovers_skills_and_preserves_local_directories(self):
+        app = self.app()
+        agy = app.coordinator
+        bundled = self.root / "bundled"
+        checkout = app.runner.repo_dir("kianbahasadri/clusterfork") / "skills"
+        installed = agy.home_dir / ".gemini/antigravity-cli/skills"
+        for directory in (bundled / "discovered", bundled / "guaranine", checkout / "discovered",
+                          checkout / "extra", installed / "guaranine", installed / "personal"):
+            directory.mkdir(parents=True)
+            (directory / "SKILL.md").write_text(f"skill from {directory}")
+        (bundled / "no-skill").mkdir()
+        with patch("symphony.antigravity.SKILL_ROOT", bundled):
+            agy.install_skills()
+        self.assertEqual((installed / "discovered").resolve(), checkout / "discovered")
+        self.assertEqual((installed / "extra").resolve(), checkout / "extra")
+        self.assertFalse((installed / "guaranine").is_symlink())
+        self.assertFalse((installed / "personal").is_symlink())
+        self.assertFalse((installed / "no-skill").exists())
+        worker_skills = agy._prepare_worker_home("") / ".gemini/antigravity-cli/skills"
+        self.assertEqual({path.name for path in worker_skills.iterdir()}, {"guaranine", "design-guide"})
+
     async def test_antigravity_env_mcp_config_and_tool_schemas(self):
         app = self.app()
         agy = app.coordinator
@@ -741,9 +813,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         for secret in ("GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "SYMPHONY_INTERNAL_TOKEN"):
             self.assertNotIn(secret, worker_env)
 
-        # install_mcp_config writes a private linear entry and preserves unrelated servers.
-        agy.mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
-        agy.mcp_config_path.write_text(json.dumps({"mcpServers": {"other": {"command": "other"}}}))
+        # The template is the source of truth for custom servers.
+        agy.save_custom_servers({"other": {"command": "other"}})
         with patch.dict(os.environ, {"LINEAR_API_KEY": "lin-tok"}, clear=False):
             agy.install_mcp_config()
             listed = await agy.mcp_servers()
@@ -794,7 +865,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(token.stat().st_mode & 0o777, 0o600)
             self.assertEqual(
                 (home / ".gemini" / "antigravity-cli" / "brain").resolve(),
-                (agy.home_dir / ".gemini" / "antigravity-cli" / "brain").resolve(),
+                (agy.home_dir / ".symphony-worker-accounts" / "brain").resolve(),
             )
         for env in (default_env, worker_env):
             self.assertNotIn("LINEAR_API_KEY", env)
@@ -811,11 +882,10 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             (agy.home_dir / ".gemini" / "antigravity-cli" / "skills").resolve(),
         )
         self.assertTrue((coordinator_home / ".gemini/antigravity-cli/skills/design-guide/assets").is_dir())
-        if LINEAR_SKILL_SOURCE.is_dir():
-            self.assertEqual(
-                (coordinator_home / ".gemini" / "antigravity-cli" / "skills" / "linear").resolve(),
-                LINEAR_SKILL_SOURCE.resolve(),
-            )
+        self.assertEqual(
+            (coordinator_home / ".gemini" / "antigravity-cli" / "skills" / "linear").resolve(),
+            (Path(__file__).resolve().parents[1] / "skills" / "linear").resolve(),
+        )
         self.assertEqual(
             (coordinator_home / ".gemini" / "antigravity-cli" / "skills" / "guaranine").resolve(),
             (Path(__file__).resolve().parents[1] / "skills" / "guaranine").resolve(),
@@ -4514,8 +4584,7 @@ class SharedAgentsImageTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         dockerfile = (root / "symphony/Dockerfile").read_text()
         self.assertIn("COPY agents/AGENTS.md /app/agents/AGENTS.md", dockerfile)
-        self.assertIn("COPY skills/guaranine/SKILL.md /app/skills/guaranine/SKILL.md", dockerfile)
-        self.assertIn("COPY skills/design-guide /app/skills/design-guide", dockerfile)
+        self.assertIn("COPY skills /app/skills", dockerfile)
         self.assertIn("conky-all", dockerfile)
         self.assertIn("fontconfig", dockerfile)
         self.assertIn("fonts-noto-color-emoji", dockerfile)
@@ -4530,11 +4599,8 @@ class SharedAgentsImageTests(unittest.TestCase):
         self.assertIn("!agents/", ignore)
         self.assertIn("!agents/AGENTS.md", ignore)
         self.assertIn("!skills/", ignore)
-        self.assertIn("!skills/guaranine/", ignore)
-        self.assertIn("!skills/guaranine/SKILL.md", ignore)
-        self.assertIn("!skills/design-guide/**", ignore)
-        self.assertIn("!skills/linear/", ignore)
-        self.assertIn("!skills/linear/SKILL.md", ignore)
+        self.assertIn("!skills/**", ignore)
+        self.assertIn("!symphony/*.py", ignore)
         canonical = (root / "agents/AGENTS.md").read_text()
         self.assertIn("# Symphony global AGENTS.md", canonical)
         self.assertIn("billing", canonical)

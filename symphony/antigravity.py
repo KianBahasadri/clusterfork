@@ -20,13 +20,22 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .execution import redact
+from .execution import ENV_NAME, redact, register_secrets, write_private_text
 from .services import stop_process
 from .runner import BusyError, ESCALATION_TIMEOUT_SECONDS, SKILL_ROOT, WORKER_SKILLS
 
 
 LINEAR_MCP_URL = "https://mcp.linear.app/mcp"
-LINEAR_SKILL_SOURCE = SKILL_ROOT / "linear"
+PROTECTED_ENV = {
+    "HOME", "PATH", "PYTHONPATH", "SYMPHONY_INTERNAL_TOKEN", "SYMPHONY_INTERNAL_URL",
+    "LINEAR_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+}
+SECRET_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+MCP_FIELDS = {
+    "command": str, "serverUrl": str, "cwd": str, "authProviderType": str, "disabled": bool,
+    "args": list, "enabledTools": list, "disabledTools": list, "timeoutSeconds": int,
+    "env": dict, "headers": dict, "oauth": dict, "tools": dict,
+}
 DEFAULT_CHAT_MODEL = "gemini-4-neon-high"
 ESCALATION_MODEL = "gemini-4-hydrogen-high"
 LOGIN_MODEL = "gemini-4-hydrogen-low"
@@ -416,6 +425,64 @@ def _tool_summary(name, params):
     return ""
 
 
+def validate_custom_servers(servers):
+    if not isinstance(servers, dict):
+        raise ValueError("Enter a JSON object keyed by MCP server name.")
+    json.dumps(servers, ensure_ascii=False).encode("utf-8")
+    for name, config in servers.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ValueError("Use letters, numbers, hyphens, or underscores in server names.")
+        if name.lower() in {"symphony", "linear"}:
+            raise ValueError(f"The {name} MCP server is managed by Symphony.")
+        if not isinstance(config, dict) or len({"command", "serverUrl"} & config.keys()) != 1:
+            raise ValueError(f"{name} needs exactly one transport, command or serverUrl.")
+        for field, value in config.items():
+            if type(value) is not MCP_FIELDS.get(field):
+                raise ValueError(f"{name} has an unknown field or invalid type for {field}.")
+            if isinstance(value, str) and (not value.strip() or "\0" in value):
+                raise ValueError(f"{name}.{field} must be a non-empty string.")
+            if isinstance(value, list) and not all(isinstance(item, str) and "\0" not in item for item in value):
+                raise ValueError(f"{name}.{field} must be a list of strings.")
+            if field == "timeoutSeconds" and value <= 0:
+                raise ValueError(f"{name}.timeoutSeconds must be positive.")
+            if field in {"env", "headers", "oauth"} and not all(
+                isinstance(item, str) and "\0" not in item for item in value.values()
+            ):
+                raise ValueError(f"{name}.{field} must contain string values.")
+            if field == "tools" and not all(
+                isinstance(tool, dict) and tool.keys() <= {"eager", "background"}
+                and isinstance(tool.get("eager", False), bool)
+                and tool.get("background", "off") in ("off", "always")
+                for tool in value.values()
+            ):
+                raise ValueError(f"{name}.tools must contain valid per-tool settings.")
+
+
+def expand_server(template, secrets):
+    missing = False
+
+    def substitute(match):
+        nonlocal missing
+        if match[1] in secrets:
+            return secrets[match[1]]
+        missing = True
+        return match[0]
+
+    def expand(value):
+        if isinstance(value, str):
+            return SECRET_REF.sub(substitute, value)
+        if isinstance(value, list):
+            return [expand(item) for item in value]
+        if isinstance(value, dict):
+            return {key: expand(item) for key, item in value.items()}
+        return value
+
+    config = expand(template)
+    if missing:
+        config["disabled"] = True
+    return config
+
+
 def _retry_notice_text(payload):
     if isinstance(payload, str):
         return payload.strip()
@@ -480,6 +547,8 @@ class Antigravity:
         self.accounts_loaded = False
         self.login_expires = 0
         self.account_revision = 0
+        self.coordinator_secrets = {}
+        self.custom_mcp_servers = {}
 
     @property
     def account_users(self):
@@ -600,17 +669,13 @@ class Antigravity:
 
     def install_skills(self):
         skills_root = self.home_dir / ".gemini" / "antigravity-cli" / "skills"
-        for name in (*WORKER_SKILLS, "linear"):
-            source = SKILL_ROOT / name
+        checkout_root = self.runner.repo_dir("kianbahasadri/clusterfork") / "skills"
+        sources = {skill.name: skill for root in (SKILL_ROOT, checkout_root) if root.is_dir()
+                   for skill in root.iterdir() if (skill / "SKILL.md").is_file()}
+        for name, source in sorted(sources.items()):
             target = skills_root / name
-            if source.is_dir():
+            if target.is_symlink() or not target.exists():
                 self._ensure_symlink(target, source)
-            elif target.is_symlink() or target.exists():
-                with suppress(OSError):
-                    if target.is_dir() and not target.is_symlink():
-                        shutil.rmtree(target)
-                    else:
-                        target.unlink()
 
     def _prepare_account_home(self, account_id):
         self.install_mcp_config()
@@ -631,7 +696,7 @@ class Antigravity:
         return acct_home
 
     def _prepare_worker_home(self, account_id):
-        shared_brain = self.home_dir / ".gemini" / "antigravity-cli" / "brain"
+        shared_brain = self.home_dir / ".symphony-worker-accounts" / "brain"
         shared_brain.mkdir(parents=True, exist_ok=True)
         worker_home = self.worker_account_home(account_id)
         (worker_home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
@@ -678,14 +743,7 @@ class Antigravity:
 
     def _write_private_json(self, path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        # Create with private permissions before writing credentials.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            json.dump(data, stream)
-            stream.write("\n")
-        tmp.replace(path)
+        write_private_text(path, json.dumps(data) + "\n")
 
     def _save_accounts(self):
         self._write_private_json(self.accounts_path, {
@@ -879,8 +937,61 @@ class Antigravity:
     def mcp_config_path(self):
         return self.home_dir / ".gemini" / "config" / "mcp_config.json"
 
+    @property
+    def coordinator_env_path(self):
+        return self.accounts_path.with_name("coordinator-env.json")
+
+    @property
+    def custom_mcp_path(self):
+        return self.accounts_path.with_name("custom-mcp-servers.json")
+
+    def _load_coordinator_config(self):
+        for path in (self.coordinator_env_path, self.custom_mcp_path):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError(f"{path.name} must be a regular file.")
+        if self.coordinator_env_path.exists():
+            self.coordinator_secrets = json.loads(self.coordinator_env_path.read_text(encoding="utf-8"))
+            if not isinstance(self.coordinator_secrets, dict):
+                raise ValueError("Coordinator secrets must be a JSON object.")
+            for name, value in self.coordinator_secrets.items():
+                self.validate_secret(name, value)
+        if self.custom_mcp_path.exists():
+            self.custom_mcp_servers = json.loads(self.custom_mcp_path.read_text(encoding="utf-8"))
+            validate_custom_servers(self.custom_mcp_servers)
+        self.runner.coordinator_secret_names.update(self.coordinator_secrets)
+        register_secrets(self.coordinator_secrets.values())
+
+    @staticmethod
+    def validate_secret(name, value=""):
+        if not isinstance(name, str) or not ENV_NAME.fullmatch(name):
+            raise ValueError("Enter a valid environment variable name.")
+        if name in PROTECTED_ENV:
+            raise ValueError(f"{name} is managed by Symphony.")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError("Enter a valid environment variable value.")
+        value.encode("utf-8")
+
+    def save_coordinator_secret(self, name, value=None):
+        self.validate_secret(name, "" if value is None else value)
+        updated = self.coordinator_secrets.copy()
+        if value is None:
+            updated.pop(name, None)
+        else:
+            updated[name] = value
+        self._write_private_json(self.coordinator_env_path, updated)
+        self.coordinator_secrets = updated
+        self.runner.coordinator_secret_names.update(updated)
+        register_secrets(updated.values())
+        self.install_mcp_config()
+
+    def save_custom_servers(self, servers):
+        validate_custom_servers(servers)
+        self._write_private_json(self.custom_mcp_path, servers)
+        self.custom_mcp_servers = servers
+        self.install_mcp_config()
+
     def agy_env(self, *, worker=False, account_id=None, home_override=None):
-        strip = STRIP_WORKER_ENV if worker else STRIP_COMMON_ENV
+        strip = STRIP_WORKER_ENV | self.coordinator_secrets.keys() if worker else STRIP_COMMON_ENV
         env = {key: value for key, value in os.environ.items() if key not in strip}
         if home_override is not None:
             home = Path(home_override)
@@ -897,6 +1008,7 @@ class Antigravity:
             env["PIXI_CACHE_DIR"] = str(worker_cache / "pixi")
             env["RATTLER_CACHE_DIR"] = str(worker_cache / "rattler")
         if not worker:
+            env.update(self.coordinator_secrets)
             if env.get("GITHUB_TOKEN"):
                 env["GH_TOKEN"] = env["GITHUB_TOKEN"]
             if self.internal_token:
@@ -912,15 +1024,8 @@ class Antigravity:
     def install_mcp_config(self):
         path = self.mcp_config_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        existing = {}
-        if path.is_file() and not path.is_symlink():
-            with suppress(OSError, ValueError):
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-        servers = existing.get("mcpServers")
-        if not isinstance(servers, dict):
-            servers = {}
+        servers = {name: expand_server(config, self.coordinator_secrets)
+                   for name, config in self.custom_mcp_servers.items()}
         servers["symphony"] = {
             "command": sys.executable,
             "args": ["-m", "symphony.mcp_bridge"],
@@ -931,10 +1036,7 @@ class Antigravity:
                 "serverUrl": LINEAR_MCP_URL,
                 "headers": {"Authorization": f"Bearer {linear_key}"},
             }
-        else:
-            servers.pop("linear", None)
-        existing["mcpServers"] = servers
-        self._write_private_json(path, existing)
+        self._write_private_json(path, {"mcpServers": servers})
         self.install_skills()
 
     def _read_token_data(self, path=None):
@@ -982,8 +1084,8 @@ class Antigravity:
 
     async def connect(self):
         self.home_dir.mkdir(parents=True, exist_ok=True)
+        self._load_coordinator_config()
         self.install_mcp_config()
-        self.install_skills()
         self._load_accounts()
         self.read_account()
         self.ready = True
@@ -993,10 +1095,11 @@ class Antigravity:
         return self.turns.get(repo, "")
 
     def stream_for(self, repo=""):
-        return self.streams.get(repo, "")
+        return redact(self.streams.get(repo, ""))
 
     def activity_for(self, repo=""):
-        return [dict(item) for item in self.activities.get(repo, ())]
+        return [{key: redact(value) if isinstance(value, str) and key in ("text", "summary", "input", "output")
+                 else value for key, value in item.items()} for item in self.activities.get(repo, ())]
 
     def any_turn(self):
         return next(iter(self.turns.values()), "")
@@ -1682,7 +1785,7 @@ class Antigravity:
         cleaned = []
         for item in items:
             if item.get("kind") == "text":
-                text = (item.get("text") or "").strip()
+                text = redact(item.get("text")).strip()
                 if not text:
                     continue
                 cleaned.append({"id": item["id"], "kind": "text", "text": text})
@@ -1878,7 +1981,7 @@ class Antigravity:
             self.activities.pop(repo, None)
             return "interrupted"
 
-        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+        stderr_text = redact(b"".join(stderr_chunks).decode("utf-8", errors="replace")).strip()
         if isinstance(result_payload, dict):
             new_conv = result_payload.get("conversation_id") or conv_id
             usage = result_payload.get("usage")
@@ -1904,12 +2007,12 @@ class Antigravity:
                 )
             status = str(result_payload.get("status") or "").upper()
             if status and status != "SUCCESS":
-                error_msg = str(result_payload.get("error") or stderr_text or f"Antigravity turn failed ({status}).")
+                error_msg = redact(result_payload.get("error") or stderr_text or f"Antigravity turn failed ({status}).")
                 if is_usage_error(error_msg):
                     raise UsageLimitError(error_msg, new_conv)
                 self.activities.pop(repo, None)
                 raise RuntimeError(error_msg)
-            reply = str(result_payload.get("response") or streamed or "").strip()
+            reply = redact(result_payload.get("response") or streamed).strip()
             self.last_replies[repo] = reply
             self.activities.pop(repo, None)
             if record_chat and (reply or captured_activity):
@@ -1927,6 +2030,7 @@ class Antigravity:
                 raise UsageLimitError(message, conv_id)
             self.activities.pop(repo, None)
             raise RuntimeError(message)
+        streamed = redact(streamed)
         self.last_replies[repo] = streamed.strip()
         self.activities.pop(repo, None)
         if record_chat and (streamed.strip() or captured_activity):
@@ -1967,8 +2071,8 @@ class Antigravity:
             self.compacted_repos.add(repo)
             after_index, after_text = read_latest_compaction(conv_id, self.home_dir)
             fallback = self.last_replies.get(repo, "").strip()
-            compaction_text = (after_text if (after_text and after_index != before_index)
-                               else (fallback or after_text))[:64000]
+            compaction_text = redact(after_text if (after_text and after_index != before_index)
+                                     else (fallback or after_text))[:64000]
             meta = {"kind": "compaction", "compactionText": compaction_text} if compaction_text else None
             self.runner.chat("system", "Coordinator context compacted.", repo=repo, meta=meta)
         return outcome
