@@ -226,6 +226,16 @@ class HexInstallerTests(unittest.TestCase):
         self.assertEqual(self.mode, self.original)
         self.assertFalse(any("enable" in command for command in self.processes))
 
+    def test_graphical_session_units_order_after_graphical_session_target(self):
+        for unit in (ROOT / "hex/hex-linear-issue.service", ROOT / "hex/hex-vocabulary-review.service"):
+            text = unit.read_text()
+            self.assertIn("WantedBy=graphical-session.target", text, unit.name)
+            after_lines = [line.split("=", 1)[1] for line in text.splitlines() if line.startswith("After=")]
+            self.assertTrue(
+                any("graphical-session.target" in line.split() for line in after_lines),
+                f"{unit.name} must order After=graphical-session.target to avoid GNOME logout cycles",
+            )
+
 
 class HexFullInstallerTests(unittest.TestCase):
     def test_main_installer_includes_hex_and_forwards_flags_in_disposable_home(self):

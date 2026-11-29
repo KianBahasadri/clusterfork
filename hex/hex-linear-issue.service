@@ -1,7 +1,7 @@
 [Unit]
 Description=Hex dictation shortcuts for Linear and typed text
 PartOf=graphical-session.target
-After=hex.service xdg-desktop-portal.service
+After=graphical-session.target hex.service xdg-desktop-portal.service
 
 [Service]
 Type=simple
