@@ -91,7 +91,12 @@ let renderedChipOrderKey = "";
 let issueDay = new Date().toDateString();
 let stream = "";
 let renderedStream = "";
+let streamActivity = [];
+let renderedActivityKey = "";
 let pendingStream = null;
+let showThinking = false;
+let showTools = true;
+const expandedActivity = new Set();
 let pendingMessages = [];
 let pendingMessageIds = new Set();
 let shownMessageIds = new Set();
@@ -931,13 +936,15 @@ function resetChatView(repo) {
   pendingStream = null;
   stream = "";
   renderedStream = "";
+  streamActivity = [];
+  renderedActivityKey = "";
   queuedMessages = [];
   renderedQueuedKey = "";
   compacting = "";
   clearDiagramPanel(false);
   messages.replaceChildren();
   queuedMessagesEl?.replaceChildren?.();
-  updateStream("", "");
+  updateStream("", "", []);
   byId("welcome").hidden = false;
   following = !chatScroll.has(repo);
   pendingChatScrollRepo = repo;
@@ -1253,6 +1260,86 @@ function keepBottom() {
   if (following) chatLog.scrollTop = chatLog.scrollHeight;
 }
 
+function applyActivityVisibility() {
+  if (!chatLog?.dataset) return;
+  chatLog.dataset.showThinking = showThinking ? "true" : "false";
+  chatLog.dataset.showTools = showTools ? "true" : "false";
+}
+
+function renderActivityItem(item) {
+  if (!item || typeof item !== "object") return null;
+  const kind = item.kind;
+  const id = String(item.id || "");
+  if (kind === "text") {
+    const block = element("div", "", "activity-item activity-text issue-markdown");
+    if (id) block.dataset.activityId = id;
+    block.innerHTML = item.html || "";
+    return block;
+  }
+  if (kind === "notice") {
+    const level = item.level || "warning";
+    const block = element("div", "", "activity-item activity-notice");
+    if (id) block.dataset.activityId = id;
+    block.dataset.level = level;
+    const labelMap = {retry: "Retry", warning: "Warning", error: "Error", info: "Info"};
+    block.append(
+      element("span", labelMap[level] || "Notice", "activity-badge"),
+      element("span", item.text || "", "activity-notice-text"),
+    );
+    return block;
+  }
+  if (kind === "thinking") {
+    const details = element("details", "", "activity-item activity-thinking");
+    if (id) details.dataset.activityId = id;
+    details.dataset.state = item.state || "done";
+    details.open = item.state === "active" || (id && expandedActivity.has(id));
+    details.addEventListener("toggle", () => {
+      if (!id) return;
+      if (details.open) expandedActivity.add(id);
+      else expandedActivity.delete(id);
+    });
+    const summary = element("summary", "", "activity-summary");
+    summary.append(element("span", item.state === "active" ? "Thinking…" : "Thought", "activity-label"));
+    const body = element("pre", item.text || "", "activity-body");
+    details.append(summary, body);
+    return details;
+  }
+  if (kind === "tool") {
+    const details = element("details", "", "activity-item activity-tool");
+    if (id) details.dataset.activityId = id;
+    details.dataset.state = item.state || "done";
+    details.open = id ? expandedActivity.has(id) : false;
+    details.addEventListener("toggle", () => {
+      if (!id) return;
+      if (details.open) expandedActivity.add(id);
+      else expandedActivity.delete(id);
+    });
+    const summary = element("summary", "", "activity-summary");
+    summary.append(element("code", item.name || "tool", "activity-tool-name"));
+    if (item.summary) summary.append(element("span", item.summary, "activity-tool-summary"));
+    const statusText = item.state === "active" ? "running"
+      : item.state === "error" ? "error"
+      : item.duration != null ? item.duration + "s" : "done";
+    const stateBadge = element("span", statusText, "activity-state");
+    stateBadge.dataset.state = item.state || "done";
+    summary.append(stateBadge);
+    details.append(summary);
+    const body = element("div", "", "activity-tool-body");
+    if (item.input) {
+      body.append(element("p", "Input", "activity-section-label"), element("pre", item.input, "activity-body"));
+    }
+    if (item.output) {
+      body.append(element("p", "Output", "activity-section-label"), element("pre", item.output, "activity-body"));
+    }
+    if (!item.input && !item.output) {
+      body.append(element("p", item.state === "active" ? "Running…" : "No output.", "muted"));
+    }
+    details.append(body);
+    return details;
+  }
+  return null;
+}
+
 function createMessage(item) {
   const role = item.role;
   const label = {user: "You", assistant: "Coordinator", system: "Symphony", worker: "Worker"};
@@ -1270,12 +1357,21 @@ function createMessage(item) {
     details.append(summary, body);
     entry.append(heading, details);
   } else {
+    entry.append(heading);
+    if (role === "assistant" && Array.isArray(item.meta?.activity) && item.meta.activity.length) {
+      const activityBox = element("div", "", "turn-activity");
+      for (const act of item.meta.activity) {
+        const node = renderActivityItem(act);
+        if (node) activityBox.append(node);
+      }
+      if (activityBox.childNodes.length) entry.append(activityBox);
+    }
     const content = element("div", role === "assistant" ? "" : item.text || "", "message-text");
     if (role === "assistant") {
       content.classList.add("issue-markdown");
       content.innerHTML = item.html || "";
     }
-    entry.append(heading, content);
+    if (role !== "assistant" || item.html || item.text) entry.append(content);
   }
   if (item.meta?.kind === "plan_proposal" && item.meta.issue && item.meta.planHash) {
     const actions = element("div", "", "plan-proposal-actions");
@@ -1378,7 +1474,28 @@ function restoreSelection(saved) {
   }
 }
 
-function updateStream(text, html) {
+function updateStream(text, html, activity = []) {
+  const items = Array.isArray(activity) ? activity : [];
+  const nextActivityKey = items.length ? JSON.stringify(items) : "";
+  if (items.length) {
+    if (nextActivityKey === renderedActivityKey) return;
+    const target = byId("stream");
+    const saved = captureSelection(target);
+    const nodes = items.map(renderActivityItem).filter(Boolean);
+    target.replaceChildren(...nodes);
+    restoreSelection(saved);
+    renderedActivityKey = nextActivityKey;
+    renderedStream = text;
+    return;
+  }
+  if (renderedActivityKey) {
+    renderedActivityKey = "";
+    if (!text) {
+      byId("stream").replaceChildren();
+      renderedStream = "";
+      return;
+    }
+  }
   if (text === renderedStream) return;
   const target = byId("stream");
   if (!text) {
@@ -1403,9 +1520,10 @@ function queueMessage(item) {
   scheduleChatFrame();
 }
 
-function queueStream(text, html) {
-  if (pendingStream?.text === text && pendingStream?.html === html) return;
-  pendingStream = {text, html};
+function queueStream(text, html, activity = []) {
+  const activityKey = Array.isArray(activity) && activity.length ? JSON.stringify(activity) : "";
+  if (pendingStream?.text === text && pendingStream?.html === html && pendingStream?.activityKey === activityKey) return;
+  pendingStream = {text, html, activity: Array.isArray(activity) ? activity : [], activityKey};
   scheduleChatFrame();
 }
 
@@ -1423,9 +1541,9 @@ function flushChat() {
   if (pendingStream) {
     const next = pendingStream;
     pendingStream = null;
-    updateStream(next.text, next.html);
+    updateStream(next.text, next.html, next.activity);
   }
-  byId("welcome").hidden = shownMessageIds.size > 0 || queuedMessages.length > 0;
+  byId("welcome").hidden = shownMessageIds.size > 0 || queuedMessages.length > 0 || streamActivity.length > 0 || Boolean(stream);
   if (pendingChatScrollRepo !== null && pendingChatScrollRepo === selectedRepo) {
     const target = pendingChatScrollRepo;
     pendingChatScrollRepo = null;
@@ -1901,10 +2019,16 @@ async function poll() {
       const latest = Number(state.messages[state.messages.length - 1].id);
       if (Number.isFinite(latest) && latest > lastMessage) lastMessage = latest;
     }
-    if (stream !== state.stream) {
+    const nextActivity = Array.isArray(state.streamActivity) ? state.streamActivity : [];
+    const nextActivityKey = JSON.stringify(nextActivity);
+    if (stream !== state.stream || nextActivityKey !== JSON.stringify(streamActivity)) {
       stream = state.stream;
-      queueStream(stream, state.streamHtml);
+      streamActivity = nextActivity;
+      queueStream(stream, state.streamHtml, streamActivity);
     }
+    if (typeof state.showThinking === "boolean") showThinking = state.showThinking;
+    if (typeof state.showTools === "boolean") showTools = state.showTools;
+    applyActivityVisibility();
     renderQueuedMessages(state.queuedMessages || []);
     const nextCoordinator = state.coordinator || {};
     const tasksChanged = JSON.stringify(tasks) !== JSON.stringify(state.tasks);
@@ -1981,8 +2105,14 @@ async function submit(text, images = [], project = selected) {
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
       body: JSON.stringify({text, project, images}),
     });
+    if (typeof result.showThinking === "boolean") showThinking = result.showThinking;
+    if (typeof result.showTools === "boolean") showTools = result.showTools;
+    applyActivityVisibility();
     if (result.message && (result.message.repo === undefined || selectedRepo === null || result.message.repo === selectedRepo)) {
       queueMessage(result.message);
+    }
+    if (result.reply && (result.reply.repo === undefined || selectedRepo === null || result.reply.repo === selectedRepo)) {
+      queueMessage(result.reply);
     } else if (result.queued && (result.queued.repo === undefined || selectedRepo === null || result.queued.repo === selectedRepo)) {
       if (!queuedMessages.some((item) => item.id === result.queued.id)) {
         renderQueuedMessages([...queuedMessages, result.queued]);
@@ -2062,6 +2192,9 @@ const commands = [
   ["/compact", "Compact the conversation context"],
   ["/status", "Show Antigravity usage and active work"],
   ["/mcp", "Show all coordinator and MCP tools"],
+  ["/thinking", "Toggle thinking output visibility"],
+  ["/show-thinking", "Toggle thinking output visibility"],
+  ["/show-tools", "Toggle tool activity visibility"],
   ["/interrupt", "Stop the current Antigravity turn"],
   ["/login", "Sign in to Antigravity"],
   ["/continue", "Resume worker dispatch"],
@@ -2376,6 +2509,7 @@ imageDialog?.addEventListener("close", () => {
 backlogToggle.addEventListener("click", () => setPaneCollapsed("backlog", !backlogCollapsed));
 queueToggle.addEventListener("click", () => setPaneCollapsed("queue", !queueCollapsed));
 applyPaneState();
+applyActivityVisibility();
 document.addEventListener("keydown", (event) => {
   if (document.querySelector("dialog[open]")) return;
   if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing

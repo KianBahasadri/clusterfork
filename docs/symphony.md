@@ -146,8 +146,14 @@ while a turn is already running appear as queued below the active stream and are
 inserted into the transcript after the prior turn finishes. Coordinator
 compaction notices expand in place to reveal the captured compaction summary.
 Assistant Markdown renders incrementally in place with raw HTML escaped and
-unsafe URL schemes blocked; user and worker messages remain plain text. Use
-**Interrupt** (or `/interrupt`) to terminate an active coordinator subprocess cleanly.
+unsafe URL schemes blocked; user and worker messages remain plain text. Live
+Antigravity CLI activity (tool starts/inputs/outputs, retries, warnings, errors,
+thinking, and reply text) streams in chronological order and is retained on
+completed coordinator turns; tools are visible by default and thinking is hidden
+by default. `/thinking` and `/show-thinking` toggle thinking visibility
+immediately (even mid-turn), `/show-tools` toggles tool activity visibility
+immediately, and **Interrupt** (or `/interrupt`) terminates an active
+coordinator subprocess cleanly.
 
 The composer status line shows the active Antigravity model, the session's
 account name immediately to the right of the model name, context usage percentage,

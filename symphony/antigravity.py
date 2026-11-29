@@ -33,6 +33,9 @@ PARTNER_QUOTA_WINDOWS = ("other5h", "otherWeekly")
 ACCOUNT_NAMES_KEY = "antigravity_account_names"
 ACCOUNT_NAME_LIMIT = 40
 LAST_SESSION_ACCOUNT_KEY = "antigravity_last_session_account"
+ACTIVITY_ITEM_LIMIT = 80
+ACTIVITY_FIELD_LIMIT = 4000
+ACTIVITY_OUTPUT_LIMIT = 6000
 
 DEFAULT_MODELS = {
     "gemini-4-neon-high": "Gemini 4 Neon (High)",
@@ -350,6 +353,52 @@ def read_latest_compaction(conv_id, home_dir=None):
     return None, ""
 
 
+def _clip_activity_text(value, limit=ACTIVITY_FIELD_LIMIT):
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            text = str(value)
+    text = ANSI_RE.sub("", text).strip()
+    if len(text) > limit:
+        return text[:limit].rstrip() + "\n… (truncated)"
+    return text
+
+
+def _tool_summary(name, params):
+    if isinstance(params, dict):
+        for key in ("CommandLine", "command", "Path", "path", "file_path", "Query", "query",
+                    "url", "Url", "issue_id", "repo", "title", "TaskId", "Action"):
+            value = params.get(key)
+            if isinstance(value, str) and value.strip():
+                line = value.strip().splitlines()[0]
+                return line[:120] + ("…" if len(line) > 120 else "")
+    return ""
+
+
+def _retry_notice_text(payload):
+    if isinstance(payload, str):
+        return payload.strip()
+    if not isinstance(payload, dict):
+        return "Retrying Antigravity request…"
+    parts = []
+    attempt = payload.get("attempt") or payload.get("retry_attempt")
+    max_attempts = payload.get("max_attempts") or payload.get("max_retries")
+    if attempt is not None:
+        parts.append(f"Retry {attempt}/{max_attempts}" if max_attempts else f"Retry {attempt}")
+    delay = payload.get("delay_seconds") or payload.get("backoff_seconds") or payload.get("wait_seconds")
+    if isinstance(delay, (int, float)) and not isinstance(delay, bool):
+        parts.append(f"waiting {delay:.1f}s")
+    reason = payload.get("reason") or payload.get("message") or payload.get("error") or ""
+    if isinstance(reason, str) and reason.strip():
+        parts.append(reason.strip())
+    return " · ".join(parts) if parts else "Retrying Antigravity request…"
+
+
 class Antigravity:
     def __init__(self, runner, tool, alert_repo=None, *, home_dir=None, internal_token="",
                  internal_url="http://127.0.0.1:8080/internal/tool", agy_bin="agy"):
@@ -372,6 +421,7 @@ class Antigravity:
         self.active_procs = {}
         self.interrupted_repos = set()
         self.streams = {}
+        self.activities = {}
         self.models = dict(DEFAULT_MODELS)
         self.models_fetched = False
         self.rate_limits = {}
@@ -834,6 +884,9 @@ class Antigravity:
 
     def stream_for(self, repo=""):
         return self.streams.get(repo, "")
+
+    def activity_for(self, repo=""):
+        return [dict(item) for item in self.activities.get(repo, ())]
 
     def any_turn(self):
         return next(iter(self.turns.values()), "")
@@ -1322,6 +1375,7 @@ class Antigravity:
 
     async def new_session(self, repo, cwd=None):
         self.streams.pop(repo, None)
+        self.activities.pop(repo, None)
         self.turn_timings.pop(repo, None)
         self.context_usages.pop(repo, None)
         self.injected_rules.pop(repo, None)
@@ -1347,10 +1401,178 @@ class Antigravity:
             )
         return "\n\n".join(parts)
 
+    def _append_activity(self, repo, item):
+        items = self.activities.setdefault(repo, [])
+        if len(items) >= ACTIVITY_ITEM_LIMIT:
+            if item.get("kind") == "text" and items[-1].get("kind") == "text":
+                items[-1]["text"] = _clip_activity_text(items[-1]["text"] + item["text"], ACTIVITY_OUTPUT_LIMIT)
+            return items[-1]
+        items.append(item)
+        return item
+
+    def _record_notice(self, repo, level, text):
+        cleaned = _clip_activity_text(text, 1000)
+        if not cleaned:
+            return
+        items = self.activities.setdefault(repo, [])
+        if items and items[-1].get("kind") == "notice" and items[-1].get("text") == cleaned:
+            return
+        self._append_activity(repo, {
+            "id": f"notice-{len(items)}",
+            "kind": "notice",
+            "level": level,
+            "text": cleaned,
+        })
+
+    def _record_stream_event(self, repo, event, step_map, attempt_prefix=""):
+        kind = event.get("event")
+        if kind == "step_update":
+            step = event.get("step_update") or {}
+            if not isinstance(step, dict):
+                return
+            step_type = str(step.get("step_type") or "").lower()
+            step_index = step.get("step_index")
+            raw_state = str(step.get("state") or "").upper()
+            done_state = "error" if raw_state in {"ERROR", "FAILED", "CANCELED", "CANCELLED"} else (
+                "done" if raw_state in {"DONE", "COMPLETED", "SUCCESS"} else "active"
+            )
+            api_retry = step.get("api_retry")
+            if api_retry or step_type in {"api_retry", "retry"}:
+                self._record_notice(repo, "retry", _retry_notice_text(api_retry or step))
+            if step_type in {"warning", "error"}:
+                detail = step.get("message") or step.get("error") or step.get("text_delta") or ""
+                if detail:
+                    self._record_notice(repo, step_type, detail)
+                return
+
+            thinking_delta = step.get("thinking_delta") or ""
+            thinking_full = step.get("thinking") or ""
+            if step_type == "thinking" or thinking_delta or thinking_full:
+                key = (attempt_prefix, step_index, "thinking")
+                item = step_map.get(key)
+                chunk = thinking_delta or (step.get("text_delta") if step_type == "thinking" else "")
+                if item is None:
+                    text = chunk or thinking_full
+                    if text:
+                        item = self._append_activity(repo, {
+                            "id": f"{attempt_prefix}think-{step_index}-{len(self.activities.get(repo, ())) }",
+                            "kind": "thinking",
+                            "text": _clip_activity_text(text, ACTIVITY_OUTPUT_LIMIT),
+                            "state": done_state,
+                        })
+                        step_map[key] = item
+                else:
+                    if chunk:
+                        item["text"] = _clip_activity_text(item["text"] + chunk, ACTIVITY_OUTPUT_LIMIT)
+                    elif thinking_full and not item["text"]:
+                        item["text"] = _clip_activity_text(thinking_full, ACTIVITY_OUTPUT_LIMIT)
+                    item["state"] = done_state
+
+            tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+            subagent_info = step.get("subagent_info") if isinstance(step.get("subagent_info"), dict) else {}
+            if step_type in {"tool", "subagent"} or tool_info or step.get("tool_name") or subagent_info:
+                name = str(tool_info.get("name") or step.get("tool_name") or (
+                    "subagent" if step_type == "subagent" or subagent_info else "tool"
+                ))
+                params = tool_info.get("parameters")
+                if params is None and subagent_info:
+                    params = {k: v for k, v in subagent_info.items() if k in {"role", "type", "conversation_id"}}
+                output = tool_info.get("output")
+                err = tool_info.get("error") or step.get("error")
+                if err:
+                    done_state = "error"
+                    output = f"{output}\n{err}".strip() if output else str(err)
+                elif subagent_info and output is None:
+                    output = subagent_info
+                key = (attempt_prefix, step_index, "tool")
+                item = step_map.get(key)
+                input_text = _clip_activity_text(params, ACTIVITY_FIELD_LIMIT) if params is not None else ""
+                output_text = _clip_activity_text(output, ACTIVITY_OUTPUT_LIMIT) if output is not None else ""
+                summary = _tool_summary(name, params)
+                duration = step.get("duration_seconds")
+                if not isinstance(duration, (int, float)) or isinstance(duration, bool) or not math.isfinite(duration):
+                    duration = None
+                if item is None:
+                    item = self._append_activity(repo, {
+                        "id": f"{attempt_prefix}tool-{step_index}-{len(self.activities.get(repo, ())) }",
+                        "kind": "tool",
+                        "name": name,
+                        "summary": summary,
+                        "state": done_state,
+                        "input": input_text,
+                        "output": output_text,
+                        "duration": round(duration, 2) if duration is not None else None,
+                    })
+                    step_map[key] = item
+                else:
+                    if name:
+                        item["name"] = name
+                    if summary:
+                        item["summary"] = summary
+                    if input_text:
+                        item["input"] = input_text
+                    if output_text:
+                        item["output"] = output_text
+                    if duration is not None:
+                        item["duration"] = round(duration, 2)
+                    item["state"] = done_state
+                return
+
+            if step_type == "agent_response":
+                delta = step.get("text_delta") or ""
+                if delta:
+                    self.streams[repo] = self.streams.get(repo, "") + delta
+                    key = (attempt_prefix, step_index, "text")
+                    item = step_map.get(key)
+                    if item is None:
+                        item = self._append_activity(repo, {
+                            "id": f"{attempt_prefix}text-{step_index}-{len(self.activities.get(repo, ())) }",
+                            "kind": "text",
+                            "text": delta,
+                        })
+                        step_map[key] = item
+                    else:
+                        item["text"] += delta
+            return
+
+        if kind in {"api_retry", "retry"}:
+            self._record_notice(repo, "retry", _retry_notice_text(event.get("api_retry") or event))
+        elif kind in {"warning", "error"}:
+            detail = event.get("message") or event.get("error") or event.get("detail") or ""
+            if detail:
+                self._record_notice(repo, kind, detail)
+
+    @staticmethod
+    def _persisted_activity(items, reply):
+        if not items:
+            return []
+        non_text = [item for item in items if item.get("kind") != "text"]
+        if not non_text:
+            return []
+        # Preserve original order; drop trailing text block if it duplicates the final assistant reply.
+        cleaned = []
+        for item in items:
+            if item.get("kind") == "text":
+                text = (item.get("text") or "").strip()
+                if not text:
+                    continue
+                cleaned.append({"id": item["id"], "kind": "text", "text": text})
+            else:
+                copy = dict(item)
+                if copy.get("state") == "active":
+                    copy["state"] = "done"
+                cleaned.append(copy)
+        if cleaned and cleaned[-1].get("kind") == "text":
+            last_text = cleaned[-1]["text"]
+            if last_text == reply.strip() or (reply.strip() and reply.strip().endswith(last_text)):
+                cleaned.pop()
+        return cleaned
+
     async def _run_turn(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True, account_id=""):
         chosen = model or self.current_model()
         compacting = prompt == "/compact"
         self.turn_token_usage.pop(repo, None)
+        self.activities[repo] = []
         deadline = time.monotonic() + 1800
         attempts = max(1, len(self.accounts))
         tried = set()
@@ -1366,6 +1588,7 @@ class Antigravity:
                     return await self._run_turn_once(
                         repo, prompt, cwd, model=chosen,
                         conv_id=conv_id, record_chat=record_chat, account_id=chosen_account,
+                        attempt_index=attempt,
                     )
             except UsageLimitError as error:
                 self.record_usage_error(str(error), repo=repo, model=chosen, account_id=chosen_account)
@@ -1373,26 +1596,34 @@ class Antigravity:
                     tried.add(chosen_account)
                 # Resume a saved interrupted turn; never replay a potentially mutating prompt.
                 if not error.conversation_id:
+                    self.activities.pop(repo, None)
                     raise
                 conv_id = error.conversation_id
                 failure = error
+            except BaseException:
+                self.activities.pop(repo, None)
+                raise
             finally:
                 self._end_account_use(chosen_account)
                 self.status_wake.set()
             next_account = self._pick_available_account(chosen_account, chosen, tried=tried)
             if attempt + 1 == attempts or not next_account:
+                self.activities.pop(repo, None)
                 raise failure
             preferred = next_account
             label = self.account_label(next_account)
+            self._record_notice(repo, "retry", f"Switching to {label} after usage limit; continuing turn.")
             self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
             if next_account != self.active_account and not self.accounts_busy():
                 self.select_account(next_account, prime_round_robin=False)
             prompt = "/compact" if compacting else (
                 "Continue the previous request from where the usage limit interrupted it. "
                 "Inspect the current state and do not repeat completed actions.")
+        self.activities.pop(repo, None)
         raise failure
 
-    async def _run_turn_once(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True, account_id=""):
+    async def _run_turn_once(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True,
+                             account_id="", attempt_index=0):
         self.read_account()
         if not self.account and not self.accounts:
             raise ValueError("Antigravity needs sign-in. Open Config or type /login.")
@@ -1411,6 +1642,8 @@ class Antigravity:
         self.turns[repo] = turn_id
         self.turn_timings[repo] = {"startedAt": int(started), "completedAt": None, "durationMs": None}
         self.streams[repo] = ""
+        if attempt_index == 0:
+            self.activities[repo] = []
         self.interrupted_repos.discard(repo)
         try:
             process = await asyncio.create_subprocess_exec(
@@ -1426,6 +1659,7 @@ class Antigravity:
         except BaseException:
             self.turns.pop(repo, None)
             self.streams.pop(repo, None)
+            self.activities.pop(repo, None)
             raise
         self.active_procs[repo] = process
         if repo in self.interrupted_repos:
@@ -1433,19 +1667,39 @@ class Antigravity:
             self.active_procs.pop(repo, None)
             self.turns.pop(repo, None)
             self.streams.pop(repo, None)
+            self.activities.pop(repo, None)
             self.interrupted_repos.discard(repo)
             return "interrupted"
         result_payload = None
         step_context_pct = None
         stderr_chunks = []
+        step_map = {}
+        attempt_prefix = f"a{attempt_index}-"
 
         async def _drain_stderr():
+            buffer = ""
             while True:
                 chunk = await process.stderr.read(4096)
                 if not chunk:
                     break
                 if sum(len(c) for c in stderr_chunks) < 16384:
                     stderr_chunks.append(chunk)
+                buffer += chunk.decode("utf-8", errors="replace")
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    clean = ANSI_RE.sub("", line).strip()
+                    if not clean:
+                        continue
+                    lower = clean.lower()
+                    level = ("error" if "error" in lower or "failed" in lower else
+                             "retry" if "retry" in lower else "warning")
+                    self._record_notice(repo, level, clean)
+            tail = ANSI_RE.sub("", buffer).strip()
+            if tail:
+                lower = tail.lower()
+                level = ("error" if "error" in lower or "failed" in lower else
+                         "retry" if "retry" in lower else "warning")
+                self._record_notice(repo, level, tail)
 
         stderr_task = asyncio.create_task(_drain_stderr())
         try:
@@ -1462,10 +1716,7 @@ class Antigravity:
                 kind = event.get("event")
                 if kind == "step_update":
                     step = event.get("step_update") or {}
-                    if step.get("step_type") == "agent_response":
-                        delta = step.get("text_delta") or ""
-                        if delta:
-                            self.streams[repo] = self.streams.get(repo, "") + delta
+                    self._record_stream_event(repo, event, step_map, attempt_prefix)
                     pct = _context_percent(step.get("usage"), chosen_model)
                     if pct is not None:
                         step_context_pct = pct
@@ -1473,6 +1724,8 @@ class Antigravity:
                         self.runner.save_thread_context(repo, pct)
                 elif kind == "result":
                     result_payload = event.get("result") or event
+                else:
+                    self._record_stream_event(repo, event, step_map, attempt_prefix)
             exit_code = await process.wait()
             await stderr_task
         finally:
@@ -1483,6 +1736,7 @@ class Antigravity:
             self.active_procs.pop(repo, None)
             self.turns.pop(repo, None)
             streamed = self.streams.pop(repo, "")
+            captured_activity = list(self.activities.get(repo, ()))
             completed = time.time()
             self.turn_timings[repo] = {
                 "startedAt": int(started),
@@ -1492,6 +1746,7 @@ class Antigravity:
 
         if repo in self.interrupted_repos:
             self.interrupted_repos.discard(repo)
+            self.activities.pop(repo, None)
             return "interrupted"
 
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
@@ -1521,11 +1776,15 @@ class Antigravity:
                 error_msg = str(result_payload.get("error") or stderr_text or f"Antigravity turn failed ({status}).")
                 if is_usage_error(error_msg):
                     raise UsageLimitError(error_msg, new_conv)
+                self.activities.pop(repo, None)
                 raise RuntimeError(error_msg)
             reply = str(result_payload.get("response") or streamed or "").strip()
             self.last_replies[repo] = reply
-            if record_chat and reply:
-                self.runner.chat("assistant", reply, repo=repo)
+            self.activities.pop(repo, None)
+            if record_chat and (reply or captured_activity):
+                saved_activity = self._persisted_activity(captured_activity, reply)
+                meta = {"activity": saved_activity} if saved_activity else None
+                self.runner.chat("assistant", reply, repo=repo, meta=meta)
             self.usage_error = None
             self._sync_usage_notice(repo=repo)
             self.status_wake.set()
@@ -1535,10 +1794,14 @@ class Antigravity:
             message = stderr_text[:500] or f"Antigravity exited {exit_code}."
             if is_usage_error(message):
                 raise UsageLimitError(message, conv_id)
+            self.activities.pop(repo, None)
             raise RuntimeError(message)
         self.last_replies[repo] = streamed.strip()
-        if record_chat and streamed.strip():
-            self.runner.chat("assistant", streamed.strip(), repo=repo)
+        self.activities.pop(repo, None)
+        if record_chat and (streamed.strip() or captured_activity):
+            saved_activity = self._persisted_activity(captured_activity, streamed.strip())
+            meta = {"activity": saved_activity} if saved_activity else None
+            self.runner.chat("assistant", streamed.strip(), repo=repo, meta=meta)
         self.usage_error = None
         self._sync_usage_notice(repo=repo)
         self.status_wake.set()

@@ -2698,6 +2698,95 @@ else:
         self.assertTrue(app_v1.version.startswith("web-"))
         self.assertNotEqual(app_v1.version, app_v2.version)
 
+    async def test_live_activity_stream_and_visibility_slash_commands(self):
+        app = self.app()
+        app.repos = {REPO: [{"id": "project", "name": "Fixture"}]}
+        fake_home = self.root / "agy-activity-home"
+        token_path = fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(json.dumps({"access_token": "tok-1", "email": "act@example.com"}))
+        gate = self.root / "activity-gate"
+        fake_agy = self.root / "fake-agy-activity"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "def emit(obj):\n"
+            "    print(json.dumps(obj), flush=True)\n"
+            "emit({'event': 'init', 'conversation_id': 'conv-act'})\n"
+            "emit({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'ACTIVE', 'step_type': 'agent_response', 'thinking_delta': 'Checking repo state...'}})\n"
+            "emit({'event': 'step_update', 'step_update': {'step_index': 2, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'run_command', 'tool_info': {'name': 'run_command', 'parameters': {'CommandLine': 'git status'}}}})\n"
+            "emit({'event': 'step_update', 'step_update': {'step_index': 3, 'state': 'ACTIVE', 'step_type': 'api_retry', 'api_retry': {'attempt': 1, 'max_attempts': 3, 'reason': 'transient 503'}}})\n"
+            "print('Warning: slow upstream response', file=sys.stderr, flush=True)\n"
+            f"gate = Path({str(gate)!r})\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not gate.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "emit({'event': 'step_update', 'step_update': {'step_index': 2, 'state': 'DONE', 'step_type': 'tool', 'tool_name': 'run_command', 'duration_seconds': 0.25, 'tool_info': {'name': 'run_command', 'parameters': {'CommandLine': 'git status'}, 'output': 'clean'}}})\n"
+            "emit({'event': 'step_update', 'step_update': {'step_index': 4, 'state': 'DONE', 'step_type': 'agent_response', 'text_delta': 'All **clean**.'}})\n"
+            "emit({'event': 'result', 'result': {'conversation_id': 'conv-act', 'status': 'SUCCESS', 'response': 'All **clean**.'}})\n"
+        )
+        fake_agy.chmod(0o755)
+        app.coordinator = Antigravity(
+            self.runner, app.tool, alert_repo=app.resolve_repo, home_dir=fake_home, agy_bin=str(fake_agy),
+        )
+        await app.coordinator.connect()
+
+        # Defaults: thinking hidden, tools visible.
+        initial = await app.state(0, project="project")
+        self.assertFalse(initial["showThinking"])
+        self.assertTrue(initial["showTools"])
+
+        turn = asyncio.create_task(app.coordinator.respond(REPO, "check repo", self.repo))
+        try:
+            deadline = time.monotonic() + 5
+            live = None
+            while time.monotonic() < deadline:
+                state = await app.state(0, project="project")
+                kinds = [item["kind"] for item in state["streamActivity"]]
+                if "thinking" in kinds and "tool" in kinds and kinds.count("notice") >= 2:
+                    live = state
+                    break
+                await asyncio.sleep(0.03)
+            self.assertIsNotNone(live, "Expected live thinking, tool, and notice activity during turn")
+            self.assertEqual([item["kind"] for item in live["streamActivity"][:3]], ["thinking", "tool", "notice"])
+            tool_item = live["streamActivity"][1]
+            self.assertEqual(tool_item["name"], "run_command")
+            self.assertEqual(tool_item["state"], "active")
+            self.assertIn("git status", tool_item["input"])
+
+            # Mid-turn visibility commands execute immediately without queueing behind the active turn.
+            t1 = await app.submit({"text": "/thinking", "project": "project"})
+            self.assertTrue(t1["showThinking"])
+            self.assertIn("on", t1["reply"]["text"].lower())
+            t2 = await app.submit({"text": "/show-thinking", "project": "project"})
+            self.assertFalse(t2["showThinking"])
+            self.assertIn("off", t2["reply"]["text"].lower())
+            t3 = await app.submit({"text": "/show-tools", "project": "project"})
+            self.assertFalse(t3["showTools"])
+            self.assertIn("off", t3["reply"]["text"].lower())
+            t4 = await app.submit({"text": "/show-tools on", "project": "project"})
+            self.assertTrue(t4["showTools"])
+            self.assertEqual(len(app.queue_for(REPO)), 0)
+
+            gate.write_text("go")
+            self.assertEqual(await turn, "completed")
+        finally:
+            gate.write_text("go")
+            if not turn.done():
+                await self._cancel_task(turn)
+
+        done_state = await app.state(0, project="project")
+        self.assertEqual(done_state["streamActivity"], [])
+        assistant_msgs = [m for m in done_state["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_msgs), 1)
+        self.assertEqual(assistant_msgs[0]["text"], "All **clean**.")
+        saved_activity = assistant_msgs[0]["meta"]["activity"]
+        self.assertEqual([item["kind"] for item in saved_activity[:3]], ["thinking", "tool", "notice"])
+        self.assertEqual(saved_activity[1]["state"], "done")
+        self.assertEqual(saved_activity[1]["output"], "clean")
+        self.assertEqual(saved_activity[1]["duration"], 0.25)
+
     @staticmethod
     async def _cancel_task(task):
         task.cancel()

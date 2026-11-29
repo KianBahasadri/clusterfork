@@ -200,6 +200,19 @@ def valid_webhook(payload, now_ms=None):
     return now - WEBHOOK_CLOCK_SKEW_MS <= timestamp <= now + WEBHOOK_CLOCK_SKEW_MS
 
 
+def _render_activity_items(items):
+    rendered = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") == "text":
+            text = item.get("text") or ""
+            rendered.append({**item, "html": markdown(text) if text else ""})
+        else:
+            rendered.append(dict(item))
+    return rendered
+
+
 def chat_message(row):
     message = dict(row)
     try:
@@ -215,6 +228,8 @@ def chat_message(row):
         if (meta.get("kind") == "compaction"
                 and isinstance(meta.get("compactionText"), str) and meta["compactionText"].strip()):
             meta = {**meta, "compactionHtml": markdown(meta["compactionText"])}
+        if isinstance(meta.get("activity"), list):
+            meta = {**meta, "activity": _render_activity_items(meta["activity"])}
         message["meta"] = meta
     if message["role"] == "assistant":
         message["html"] = markdown(message["text"])
@@ -279,6 +294,7 @@ class Symphony:
         self.issue_error = ""
         self.history_cache = {}
         self.stream_caches = {}
+        self.activity_caches = {}
         self.webhook_secret = os.environ.get("LINEAR_WEBHOOK_SECRET", "")
         raw_path_token = os.environ.get("LINEAR_WEBHOOK_PATH_TOKEN", "").strip()
         self.webhook_path_token = raw_path_token if WEBHOOK_TOKEN_PATTERN.fullmatch(raw_path_token) else ""
@@ -850,6 +866,35 @@ class Symphony:
             raise ValueError("Unsupported config action.")
         return await self.config_state()
 
+    def show_thinking(self):
+        return self.runner.setting("show_thinking") == "1"
+
+    def show_tools(self):
+        return self.runner.setting("show_tools", "1") != "0"
+
+    def stream_activity_for(self, repo):
+        raw = self.coordinator.activity_for(repo)
+        if not raw:
+            self.activity_caches.pop(repo, None)
+            return []
+        key = json.dumps(raw, sort_keys=True, ensure_ascii=False)
+        cached_key, cached_items = self.activity_caches.get(repo, ("", []))
+        if cached_key != key:
+            cached_items = _render_activity_items(raw)
+            self.activity_caches[repo] = (key, cached_items)
+        return cached_items
+
+    @staticmethod
+    def _parse_toggle(argument, current, command_name):
+        cleaned = (argument or "").strip().lower()
+        if not cleaned:
+            return not current
+        if cleaned in {"on", "show", "true", "1"}:
+            return True
+        if cleaned in {"off", "hide", "false", "0"}:
+            return False
+        raise ValueError(f"Usage: {command_name} [on|off]")
+
     async def state(self, after, issue_revision="", project=None, repo=""):
         active_login = self.active_login()
         login = {"url": active_login["url"]} if active_login else None
@@ -864,6 +909,7 @@ class Symphony:
         if cached_text != text:
             cached_html = markdown(text) if text else ""
             self.stream_caches[active_repo] = (text, cached_html)
+        stream_activity = self.stream_activity_for(active_repo)
         raw_buttons = self.runner.repo_buttons(active_repo) if active_repo else []
         raw_diagram = self.runner.diagram(active_repo) if active_repo else None
         tasks = self.runner.status()
@@ -894,6 +940,9 @@ class Symphony:
             "canInterrupt": bool(self.coordinator.turn_for(active_repo)),
             "stream": text,
             "streamHtml": cached_html,
+            "streamActivity": stream_activity,
+            "showThinking": self.show_thinking(),
+            "showTools": self.show_tools(),
             "tasks": tasks,
             "workByRepo": work_by_repo,
             "signedIn": bool(self.coordinator.account),
@@ -956,6 +1005,27 @@ class Symphony:
             await self.coordinator.interrupt(repo)
             message_id = self.runner.chat("user", text, repo=repo)
             return {"message": self.saved_message(message_id)}
+        command, _, argument = text.partition(" ")
+        if command in {"/thinking", "/show-thinking", "/show-tools"}:
+            if project and not found:
+                raise ValueError("The selected project is unavailable. Refresh the project list.")
+            repo = found[0] if found else ""
+            if command in {"/thinking", "/show-thinking"}:
+                enabled = self._parse_toggle(argument, self.show_thinking(), command)
+                self.runner.save_setting("show_thinking", "1" if enabled else "")
+                notice = f"Thinking output is now {'on' if enabled else 'off'}."
+            else:
+                enabled = self._parse_toggle(argument, self.show_tools(), command)
+                self.runner.save_setting("show_tools", "1" if enabled else "0")
+                notice = f"Tool activity is now {'on' if enabled else 'off'}."
+            message_id = self.runner.chat("user", text, repo=repo)
+            notice_id = self.runner.chat("system", notice, repo=repo)
+            return {
+                "message": self.saved_message(message_id),
+                "reply": self.saved_message(notice_id),
+                "showThinking": self.show_thinking(),
+                "showTools": self.show_tools(),
+            }
         if project and not found:
             raise ValueError("The selected project is unavailable. Refresh the project list.")
         repo = found[0] if found else ""
@@ -1125,7 +1195,8 @@ class Symphony:
             self.runner.retry(argument)
         elif command.startswith("/"):
             raise ValueError(
-                "Available commands: /run, /stats, /login, /new, /compact, /status, /mcp, /model, /interrupt, /continue, /retry."
+                "Available commands: /run, /stats, /login, /new, /compact, /status, /mcp, /model, "
+                "/thinking, /show-thinking, /show-tools, /interrupt, /continue, /retry."
             )
         else:
             await self.respond(repo, message, (), attachments)

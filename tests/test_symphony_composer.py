@@ -1544,6 +1544,125 @@ vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), ctx);
         self.assertFalse(res["compactOpen"])
         self.assertEqual(res["statusPosts"], [{"issue": "KIAN-1", "stateId": "s-todo"}])
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_live_activity_rendering_and_thinking_tool_visibility_toggles(self):
+        web = Path(__file__).resolve().parents[1] / "symphony/web"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+const makeNode = (tag = "div", id = "") => {
+  const node = {
+    tag, id, tagName: tag.toUpperCase(), nodeType: 1, textContent: "", innerHTML: "", value: "",
+    hidden: false, disabled: false, open: false, dataset: {}, style: {setProperty() {}},
+    listeners: {}, children: [], get childNodes() { return this.children; },
+    className: "",
+    classList: {
+      add(...c) { node.className = [...new Set([...(node.className ? node.className.split(" ") : []), ...c])].join(" "); },
+      remove(...c) { node.className = (node.className || "").split(" ").filter((x) => !c.includes(x)).join(" "); },
+    },
+    addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    setAttribute(n, v) { this[n] = String(v); }, removeAttribute(n) { delete this[n]; },
+    toggleAttribute() {}, focus() {}, setSelectionRange() {}, contains() { return false; },
+    closest() { return makeNode("aside"); },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (n) => {
+        for (const c of n.children || []) {
+          if (sel.startsWith(".") && (c.className || "").split(" ").includes(sel.slice(1))) out.push(c);
+          visit(c);
+        }
+      };
+      visit(this);
+      return out;
+    },
+  };
+  return node;
+};
+const doc = {
+  activeElement: null,
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  querySelector(sel) { return sel === "main" ? this.getElementById("main") : null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const fetch = async (path, options = {}) => {
+  if (path === "/api/chat") {
+    const body = JSON.parse(options.body);
+    if (body.text === "/thinking") {
+      return {ok: true, json: async () => ({
+        message: {id: 1, role: "user", text: "/thinking", images: []},
+        reply: {id: 2, role: "system", text: "Thinking output is now on.", images: []},
+        showThinking: true, showTools: true,
+      })};
+    }
+    if (body.text === "/show-tools") {
+      return {ok: true, json: async () => ({
+        message: {id: 3, role: "user", text: "/show-tools", images: []},
+        reply: {id: 4, role: "system", text: "Tool activity is now off.", images: []},
+        showThinking: true, showTools: false,
+      })};
+    }
+  }
+  return {ok: true, json: async () => ({})};
+};
+const ctx = vm.createContext({
+  document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console,
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+(async () => {
+  const chatLog = doc.getElementById("chat-log");
+  const defaults = {thinking: chatLog.dataset.showThinking, tools: chatLog.dataset.showTools};
+  vm.runInContext(`
+    updateStream("Checking", "<p>Checking</p>", [
+      {id: "t1", kind: "thinking", text: "Let me inspect", state: "active"},
+      {id: "tool1", kind: "tool", name: "read_file", summary: "app.js", state: "active", input: "{}", output: ""},
+      {id: "n1", kind: "notice", level: "retry", text: "Retry 1/3"},
+      {id: "txt1", kind: "text", text: "Checking", html: "<p>Checking</p>"},
+    ]);
+  `, ctx);
+  const streamEl = doc.getElementById("stream");
+  const streamClasses = streamEl.children.map((c) => c.className);
+  await ctx.submit("/thinking");
+  const afterThinking = {thinking: chatLog.dataset.showThinking, tools: chatLog.dataset.showTools};
+  await ctx.submit("/show-tools");
+  const afterTools = {thinking: chatLog.dataset.showThinking, tools: chatLog.dataset.showTools};
+  const msgField = doc.getElementById("message");
+  doc.activeElement = msgField;
+  msgField.value = "/show";
+  const showMatches = ctx.matchingCommands().map(([cmd]) => cmd);
+  msgField.value = "/think";
+  const thinkMatches = ctx.matchingCommands().map(([cmd]) => cmd);
+  console.log(JSON.stringify({defaults, streamClasses, afterThinking, afterTools, showMatches, thinkMatches}));
+})();
+"""
+        run = subprocess.run(
+            ["node", "-e", probe, str(web / "panes.js"), str(web / "app.js")],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertEqual(res["defaults"], {"thinking": "false", "tools": "true"})
+        self.assertEqual(res["streamClasses"], [
+            "activity-item activity-thinking",
+            "activity-item activity-tool",
+            "activity-item activity-notice",
+            "activity-item activity-text issue-markdown",
+        ])
+        self.assertEqual(res["afterThinking"], {"thinking": "true", "tools": "true"})
+        self.assertEqual(res["afterTools"], {"thinking": "true", "tools": "false"})
+        self.assertEqual(res["showMatches"], ["/show-thinking", "/show-tools"])
+        self.assertEqual(res["thinkMatches"], ["/thinking"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@ const STATUS_GROUPS = ["Todo", "In Progress", "Done", "Canceled", "Duplicate"];
 function pollDelay(state, hidden) {
   if (state.messages.length === 200) return 0;
   if (hidden) return 2000;
-  if (state.busy || state.canInterrupt || state.stream) return 200;
+  if (state.busy || state.canInterrupt || state.stream || (state.streamActivity && state.streamActivity.length)) return 200;
   return 1000;
 }
 
