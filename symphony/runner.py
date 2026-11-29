@@ -942,16 +942,15 @@ class Runner:
         return task
 
     def issue_job(self, issue, coroutine):
-        task = asyncio.create_task(coroutine)
-        self.jobs.add(task)
-        self.task_jobs[issue] = task
+        task = self.job(coroutine)
+        if isinstance(task, asyncio.Task):
+            self.task_jobs[issue] = task
 
-        def _done(finished):
-            self.jobs.discard(finished)
-            if self.task_jobs.get(issue) is finished:
-                self.task_jobs.pop(issue, None)
+            def _done(finished):
+                if self.task_jobs.get(issue) is finished:
+                    self.task_jobs.pop(issue, None)
 
-        task.add_done_callback(_done)
+            task.add_done_callback(_done)
         return task
 
     def active_tasks(self):

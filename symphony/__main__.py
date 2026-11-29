@@ -806,8 +806,12 @@ class Symphony:
         }
         return self.login
 
+    def _manual_pause(self):
+        mode = self.runner.setting("manual_pause")
+        return mode if mode in {"paused", "hard_stopped"} else ""
+
     def is_holding_new_work(self):
-        return bool(self.runner.draining or self.runner.manual_pause())
+        return bool(self.runner.draining or self._manual_pause())
 
     def _repo_label(self, repo):
         if not repo:
@@ -816,7 +820,7 @@ class Symphony:
         names = ", ".join(project["name"] for project in projects if project.get("name"))
         return f"{names} ({repo})" if names else repo
 
-    def active_work_summary(self):
+    def active_work_summary(self, tasks=None):
         active_repos = sorted(set(self.coordinator.turns) | set(self.busy_repos) | set(self.repo_workers))
         coordinators = [
             {
@@ -826,18 +830,20 @@ class Symphony:
             }
             for repo in active_repos
         ]
+        all_tasks = self.runner.status() if tasks is None else tasks
         workers = [
             {
-                "issue": row["issue"],
-                "repo": row["repo"],
-                "title": row["title"],
-                "phase": row["phase"],
+                "issue": row.get("issue") or "",
+                "repo": row.get("repo") or "",
+                "title": row.get("title") or "",
+                "phase": row.get("phase") or "",
                 "tier": row.get("tier") or "",
             }
-            for row in self.runner.active_tasks()
+            for row in all_tasks
+            if row.get("phase") in ACTIVE_PHASES
         ]
         queued_messages = sum(len(queue) for queue in self.repo_queues.values())
-        queued_tasks = self.runner.rows("SELECT COUNT(*) AS cnt FROM tasks WHERE phase='queued'")[0]["cnt"]
+        queued_tasks = sum(1 for row in all_tasks if row.get("phase") == "queued")
         return {
             "coordinators": coordinators,
             "workers": workers,
@@ -848,7 +854,7 @@ class Symphony:
 
     def last_stop_outcome(self):
         raw = self.runner.setting(LAST_STOP_OUTCOME_KEY)
-        if not raw:
+        if not isinstance(raw, str) or not raw:
             return None
         try:
             parsed = json.loads(raw)
@@ -856,11 +862,11 @@ class Symphony:
             return None
         return parsed if isinstance(parsed, dict) else None
 
-    def control_state(self):
-        manual = self.runner.manual_pause()
+    def control_state(self, tasks=None):
+        manual = self._manual_pause()
         draining = bool(self.runner.draining)
         holding = bool(manual or draining)
-        active_work = self.active_work_summary()
+        active_work = self.active_work_summary(tasks=tasks)
         if not holding:
             state = "running"
         elif active_work["activeCount"] > 0:
@@ -1129,7 +1135,7 @@ class Symphony:
             "updateAvailable": self.updates.available,
             "update": self.updates.details(),
             "draining": self.runner.draining,
-            "control": self.control_state(),
+            "control": self.control_state(tasks=tasks),
             "version": self.version,
             "usageAlert": self.coordinator.usage_alert(),
         }
