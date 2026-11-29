@@ -217,6 +217,9 @@ def _render_activity_items(items):
 
 def chat_message(row):
     message = dict(row)
+    created_at = message.pop("created_at", None)
+    if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+        message["createdAt"] = created_at
     try:
         images = json.loads(message.pop("attachments") or "[]")
     except (TypeError, ValueError):
@@ -980,11 +983,21 @@ class Symphony:
         self.runner.chat("system", " ".join(parts), repo="")
         return self.control_state()
 
+    def appearance_state(self):
+        theme = self.runner.setting("appearance_theme", "system")
+        if theme not in {"system", "light", "dark"}:
+            theme = "system"
+        return {
+            "showTimestamps": self.runner.setting("appearance_timestamps") == "1",
+            "theme": theme,
+        }
+
     async def config_state(self):
         login = self.active_login()
         active_id = self.coordinator.active_account
         return {
             "control": self.control_state(),
+            "appearance": self.appearance_state(),
             "opencodeGo": {**self.runner.opencode_go_status(), "busy": self.runner.opencode_go_busy()},
             "antigravity": {
                 "signedIn": bool(self.coordinator.account),
@@ -1054,6 +1067,19 @@ class Symphony:
                 raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(30):
                 await self.hard_stop_symphony()
+        elif action == "set_appearance":
+            allowed = {"action", "showTimestamps", "theme"}
+            if not set(body) <= allowed or len(body) < 2:
+                raise ValueError("Unsupported config fields.")
+            if "showTimestamps" in body:
+                if not isinstance(body["showTimestamps"], bool):
+                    raise ValueError("showTimestamps must be a boolean.")
+                self.runner.save_setting("appearance_timestamps", "1" if body["showTimestamps"] else "0")
+            if "theme" in body:
+                theme = body["theme"]
+                if theme not in {"system", "light", "dark"}:
+                    raise ValueError("theme must be system, light, or dark.")
+                self.runner.save_setting("appearance_theme", theme)
         else:
             raise ValueError("Unsupported config action.")
         return await self.config_state()
@@ -1106,14 +1132,46 @@ class Symphony:
         raw_diagram = self.runner.diagram(active_repo) if active_repo else None
         tasks = self.runner.status()
         paused = self.runner.setting("paused")
-        work_by_repo = {
-            task["repo"]: "stopped" for task in tasks
-            if task["phase"] in STOPPED_PHASES or (paused and task["phase"] == "queued")
+        stopped_repos = {
+            task["repo"] for task in tasks
+            if task["repo"] and (task["phase"] in STOPPED_PHASES or (paused and task["phase"] == "queued"))
         }
-        work_by_repo.update((task["repo"], "working") for task in tasks if task["phase"] in ACTIVE_PHASES)
-        for working_repo in set(self.coordinator.turns) | self.compacting_repos | self.busy_repos:
-            if working_repo:
-                work_by_repo[working_repo] = "working"
+        worker_repos = {task["repo"] for task in tasks if task["repo"] and task["phase"] in ACTIVE_PHASES}
+        coord_repos = {
+            r for r in (set(self.coordinator.turns) | self.compacting_repos | self.busy_repos) if r
+        }
+        backlog_by_repo = {}
+        for proj in self.issue_snapshot or ():
+            proj_repo = proj.get("repo") or ""
+            if not proj_repo:
+                continue
+            ids = backlog_by_repo.setdefault(proj_repo, set())
+            for issue in proj.get("issues") or ():
+                if (issue.get("state") or {}).get("type") == "backlog":
+                    ids.add(issue.get("identifier") or "")
+        task_issues = {task.get("issue") for task in tasks if isinstance(task, dict) and task.get("issue")}
+        raw_waiting = self.runner.waiting_plan_repos(backlog_by_repo, task_issues) if backlog_by_repo else set()
+        waiting_repos = raw_waiting if isinstance(raw_waiting, set) else set()
+        all_status_repos = stopped_repos | worker_repos | coord_repos | waiting_repos
+        work_by_repo = {}
+        repo_work_detail = {}
+        for r in sorted(all_status_repos):
+            w_worker = r in worker_repos
+            w_coord = r in coord_repos
+            w_stopped = r in stopped_repos
+            w_waiting = r in waiting_repos
+            repo_work_detail[r] = {
+                "worker": w_worker,
+                "coordinator": w_coord,
+                "stopped": w_stopped,
+                "waiting": w_waiting,
+            }
+            if w_worker or w_coord:
+                work_by_repo[r] = "working"
+            elif w_stopped:
+                work_by_repo[r] = "stopped"
+            elif w_waiting:
+                work_by_repo[r] = "waiting"
         repo_queue = self.repo_queues.get(active_repo, ())
         state = {
             "messages": messages,
@@ -1137,6 +1195,8 @@ class Symphony:
             "showTools": self.show_tools(),
             "tasks": tasks,
             "workByRepo": work_by_repo,
+            "repoWorkDetail": repo_work_detail,
+            "appearance": self.appearance_state(),
             "signedIn": bool(self.coordinator.account),
             "login": login,
             "paused": paused,

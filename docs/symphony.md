@@ -21,14 +21,19 @@ switches and reloads.
 
 Open Symphony on the tailnet and sign in to Antigravity in **Config** (or via
 `/login`) if prompted. Choose **All repositories** or a project chip in the
-page header. Project chips show a spinner during worker or coordinator activity,
-**Zzz** when idle, or a red alert for paused projects or stopped work. Non-paused
-projects that are working, stopped, or have unread activity float to the left
-immediately after **All repositories** while preserving saved manual order within
-both promoted and idle groups (without overwriting the saved order). The tooltip
-also shows the project's Linear status. When you drag a chip, its neighbors move
-aside as you cross their midpoints. The order saves in browser storage on drop.
-**Shift+Left/Right** also reorders the focused chip. **Paused** projects stay in a
+page header. Project chips distinguish worker working (spinning ring), coordinator working
+(pulsing core dot), simultaneous coordinator + worker activity (combined ring
+and dot), waiting-for-attention (blinking amber indicator when a proposed plan
+awaits acceptance), **Zzz** when idle, or a red alert for paused projects or
+stopped work (errored chips blink both icon and chip until clicked to
+acknowledge). Status transitions (error, working, waiting, unread, or going to
+sleep) trigger one-shot auto-ordering of that chip into active or idle order,
+after which manual drag-to-reorder sticks across polls and reloads without
+snapping back. The tooltip also shows the project's Linear status. When you drag
+a chip, its neighbors move aside as you cross their midpoints. The order saves
+in browser storage on drop. **Shift+Left/Right** also reorders the focused chip,
+and **Alt+ArrowLeft/ArrowRight** (rebindable) switches to the previous/next
+visible project in the current chip bar order. **Paused** projects stay in a
 dimmed, horizontally collapsible **Paused** section at the end. **All
 repositories** uses the global cross-repository session (`repo=""`), combines
 issues across enrolled projects with per-card project pills, and hides per-repo
@@ -119,11 +124,11 @@ Click an issue card to open its details in a modal (Issue tab and on-demand
 Execution tab). On the Issue tab, click the workflow status control in
 Properties to change an issue's Linear state directly (`POST /api/issue-status`,
 accepting `stateId` or `state` name), blocked while a worker is actively running
-that issue. Press `Ctrl+K` (`Cmd+K` on macOS) or click **Commands** in the
-header to open the Spotlight command bar for switching projects, starting
-Backlog/Unsure issues (`Todo`), running core actions, and opening the
-**Keyboard shortcuts** dialog (view, rebind with conflict checks in
-`localStorage`, or reset defaults). Details preload in the background (at most two at once) and
+that issue. Press `Ctrl+K` (`Cmd+K` on macOS) or click the top-right search button to open
+the Spotlight bar for switching projects, starting Backlog/Unsure issues
+(`Todo`), running core actions, and opening the **Keyboard shortcuts** dialog
+(view, rebind with conflict checks in `localStorage`, or reset defaults;
+coordinator slash commands are typed directly rather than bound as shortcuts). Details preload in the background (at most two at once) and
 share a versioned private cache keyed by `updatedAt`. Linear uploads stream
 through Symphony using server-side credentials. The Execution tab refreshes live
 while open and shows tracked stage totals, worker attempts, bounded redacted
@@ -233,7 +238,7 @@ The **Config** button opens a dialog for controlling Symphony execution, managin
 read-only formatted Markdown copy of `agents/AGENTS.md` without starting a
 coordinator turn:
 
-- **Symphony Control:** **Pause Symphony** holds new coordinator turns and new
+- **Symphony Control:** **Pause Symphony** (styled yellow) holds new coordinator turns and new
   worker dispatches across all repositories while active work finishes, showing
   `draining` until active work completes and `paused` afterward. **Hard Stop
   Symphony** opens a confirmation modal listing every active coordinator turn,
@@ -244,6 +249,9 @@ coordinator turn:
   reports the stop outcome (including any failures) in Config. **Resume
   Symphony** explicitly releases the pause. Manual pauses and hard stops persist
   in SQLite `settings` across restarts.
+- **Appearance:** Persists **Chat timestamps** (showing message timestamps in
+  the chat pane) and **Theme** (`system`, `light`, or `dark`) in SQLite
+  `settings` via `POST /api/config` (`action: "set_appearance"`).
 - **OpenCode Go:** Stored in OpenCode's native PVC credential store under
   `worker-data/opencode/opencode.db` (mode `0600`, with read-only recognition of
   pre-migration `auth.json`), managed via `opencode auth --standalone` over

@@ -38,11 +38,59 @@ function isPromotedProject(project, attention) {
   const repo = project?.repo || "";
   if (!repo) return false;
   const work = attention.workByRepo?.[repo];
-  if (work === "working" || work === "stopped") return true;
+  if (work === "working" || work === "stopped" || work === "waiting") return true;
   const unread = attention.unreadRepos;
   if (typeof unread?.has === "function") return unread.has(repo);
   if (Array.isArray(unread)) return unread.includes(repo);
   return Boolean(unread && unread[repo]);
+}
+
+function projectChipStatusBucket(project, attention) {
+  if (!attention || isPausedProject(project)) return "idle";
+  const repo = project?.repo || "";
+  if (!repo) return "idle";
+  const work = attention.workByRepo?.[repo];
+  if (work === "stopped") return "stopped";
+  if (work === "working") return "working";
+  if (work === "waiting") return "waiting";
+  const unread = attention.unreadRepos;
+  const hasUnread = typeof unread?.has === "function"
+    ? unread.has(repo)
+    : Array.isArray(unread) ? unread.includes(repo) : Boolean(unread && unread[repo]);
+  return hasUnread ? "unread" : "idle";
+}
+
+function applyProjectStatusTriggers(projects, savedOrder, prevStatuses, nextStatuses) {
+  const active = projects.filter((project) => !isPausedProject(project));
+  const paused = projects.filter((project) => isPausedProject(project));
+  const orderedActive = orderProjects(active, savedOrder).active.map((project) => project.id);
+  const orderedPaused = orderProjects(paused, savedOrder).paused.map((project) => project.id);
+  const current = [...orderedActive];
+  let changed = false;
+  for (const project of active) {
+    const id = project.id;
+    const prev = prevStatuses?.get ? prevStatuses.get(id) : prevStatuses?.[id];
+    const next = nextStatuses?.get ? nextStatuses.get(id) : nextStatuses?.[id];
+    if (!prev || !next || prev === next) continue;
+    const index = current.indexOf(id);
+    if (index < 0) continue;
+    current.splice(index, 1);
+    if (next !== "idle") {
+      // Newly active/attention/error chip moves to the front.
+      current.unshift(id);
+    } else {
+      // Newly sleeping chip moves right after currently non-idle active chips.
+      let insertAt = 0;
+      while (insertAt < current.length) {
+        const otherStatus = nextStatuses?.get ? nextStatuses.get(current[insertAt]) : nextStatuses?.[current[insertAt]];
+        if (otherStatus && otherStatus !== "idle") insertAt += 1;
+        else break;
+      }
+      current.splice(insertAt, 0, id);
+    }
+    changed = true;
+  }
+  return {order: [...current, ...orderedPaused], changed};
 }
 
 function orderProjects(projects, savedOrder = [], attention = null) {
@@ -257,7 +305,8 @@ const DEFAULT_SHORTCUTS = {
   "toggle-backlog": "Alt+[",
   "toggle-queue": "Alt+]",
   "focus-composer": "Alt+L",
-  "new-session": "Alt+N",
+  "prev-project": "Alt+ArrowLeft",
+  "next-project": "Alt+ArrowRight",
   "edit-queued": "Alt+E",
 };
 

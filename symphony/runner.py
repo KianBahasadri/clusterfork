@@ -436,6 +436,8 @@ class Runner:
                 self.db.execute("ALTER TABLE chat ADD COLUMN repo TEXT NOT NULL DEFAULT ''")
             if "meta" not in chat_cols:
                 self.db.execute("ALTER TABLE chat ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
+            if "created_at" not in chat_cols:
+                self.db.execute("ALTER TABLE chat ADD COLUMN created_at REAL")
             # Cleanly migrate legacy phases and stale Codex settings from previous PVC databases.
             self.db.execute("UPDATE tasks SET phase='queued' WHERE phase IN ('approving', 'approved')")
             self.db.execute("UPDATE tasks SET phase='parked' WHERE phase IN ('review', 'blocked')")
@@ -725,13 +727,44 @@ class Runner:
             self._chmod_opencode_db()
 
     def chat(self, role, text, attachments=(), *, repo="", meta=None):
+        now = time.time()
         with self.db:
             cursor = self.db.execute(
-                "INSERT INTO chat(role,text,attachments,repo,meta) VALUES (?,?,?,?,?)",
+                "INSERT INTO chat(role,text,attachments,repo,meta,created_at) VALUES (?,?,?,?,?,?)",
                 (role, text, json.dumps(list(attachments), ensure_ascii=False), repo,
-                 json.dumps(meta or {}, ensure_ascii=False)),
+                 json.dumps(meta or {}, ensure_ascii=False), now),
             )
         return cursor.lastrowid
+
+    def waiting_plan_repos(self, backlog_by_repo, task_issues):
+        """Return repos with an unapproved Backlog plan proposal in their active chat turn."""
+        if not backlog_by_repo:
+            return set()
+        waiting = set()
+        for repo, backlog_ids in backlog_by_repo.items():
+            if not repo or not backlog_ids:
+                continue
+            rows = self.rows(
+                "SELECT id, role, text, meta FROM chat WHERE repo=? ORDER BY id DESC LIMIT 40",
+                (repo,),
+            )
+            for row in rows:
+                if row.get("role") == "user" or is_session_boundary_row(row):
+                    break
+                raw_meta = row.get("meta")
+                if not raw_meta or "plan_proposal" not in raw_meta:
+                    continue
+                try:
+                    meta = json.loads(raw_meta)
+                except ValueError:
+                    continue
+                if not isinstance(meta, dict) or meta.get("kind") != "plan_proposal":
+                    continue
+                issue_id = meta.get("issue") or ""
+                if issue_id and issue_id in backlog_ids and issue_id not in task_issues:
+                    waiting.add(repo)
+                    break
+        return waiting
 
     def thread(self, repo):
         row = self.db.execute(

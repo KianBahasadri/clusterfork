@@ -29,6 +29,9 @@ const configControlResume = byId("config-control-resume");
 const configControlHardStop = byId("config-control-hard-stop");
 const configControlOutcome = byId("config-control-outcome");
 const configControlFeedback = byId("config-control-feedback");
+const configAppearanceTimestamps = byId("config-appearance-timestamps");
+const configAppearanceTheme = byId("config-appearance-theme");
+const configAppearanceFeedback = byId("config-appearance-feedback");
 const hardStopDialog = byId("hard-stop-dialog");
 const hardStopWorkList = byId("hard-stop-work-list");
 const hardStopCancel = byId("hard-stop-cancel");
@@ -86,6 +89,7 @@ const PROJECT_ORDER_KEY = "symphony.projectOrder";
 const SHORTCUTS_KEY = "symphony.shortcuts";
 const COMPOSER_DRAFTS_KEY = "symphony.composerDrafts";
 const SELECTED_PROJECT_KEY = "symphony.selectedProject";
+const APPEARANCE_KEY = "symphony.appearance";
 const spotlightTrigger = byId("spotlight-open");
 const spotlightTriggerKeys = byId("spotlight-trigger-keys");
 const spotlightDialog = byId("spotlight-dialog");
@@ -103,13 +107,14 @@ const isApplePlatform = /mac|iphone|ipad|ipod/i.test(
   globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || ""
 );
 const SHORTCUT_DEFINITIONS = [
-  {id: "spotlight", label: "Open command bar"},
+  {id: "spotlight", label: "Open search"},
   {id: "shortcuts", label: "Keyboard shortcuts"},
   {id: "config", label: "Open Config"},
   {id: "toggle-backlog", label: "Toggle Backlog panel"},
   {id: "toggle-queue", label: "Toggle Queue panel"},
   {id: "focus-composer", label: "Focus message composer"},
-  {id: "new-session", label: "New coordinator session"},
+  {id: "prev-project", label: "Previous project"},
+  {id: "next-project", label: "Next project"},
   {id: "edit-queued", label: "Edit queued message"},
 ];
 let shortcuts = loadShortcuts();
@@ -135,6 +140,11 @@ let draftHydrated = false;
 let lastMessage = 0;
 let tasks = [];
 let workByRepo = {};
+let repoWorkDetail = {};
+const acknowledgedChipAttention = new Map();
+const lastProjectStatuses = new Map();
+let projectStatusesInitialized = false;
+let appearanceState = loadCachedAppearance();
 let projectsKey = "";
 let renderedChipOrderKey = "";
 let issueDay = new Date().toDateString();
@@ -290,6 +300,45 @@ function saveSelectedProject(project) {
     // Ignore storage unavailability.
   }
 }
+
+function loadCachedAppearance() {
+  try {
+    const raw = globalThis.localStorage?.getItem(APPEARANCE_KEY);
+    if (!raw) return {showTimestamps: false, theme: "system"};
+    const parsed = JSON.parse(raw);
+    const theme = ["system", "light", "dark"].includes(parsed?.theme) ? parsed.theme : "system";
+    return {showTimestamps: Boolean(parsed?.showTimestamps), theme};
+  } catch {
+    return {showTimestamps: false, theme: "system"};
+  }
+}
+
+function applyAppearance(next, persistLocal = true) {
+  if (!next || typeof next !== "object") return;
+  const theme = ["system", "light", "dark"].includes(next.theme) ? next.theme : appearanceState.theme;
+  const showTimestamps = typeof next.showTimestamps === "boolean"
+    ? next.showTimestamps : appearanceState.showTimestamps;
+  appearanceState = {showTimestamps, theme};
+  if (persistLocal) {
+    try {
+      globalThis.localStorage?.setItem(APPEARANCE_KEY, JSON.stringify(appearanceState));
+    } catch {
+      // Ignore storage unavailability.
+    }
+  }
+  const root = document.documentElement;
+  if (root?.dataset) {
+    if (theme === "light" || theme === "dark") root.dataset.theme = theme;
+    else delete root.dataset.theme;
+  }
+  if (chatLog?.dataset) {
+    chatLog.dataset.showTimestamps = showTimestamps ? "true" : "false";
+  }
+  if (configAppearanceTimestamps) configAppearanceTimestamps.checked = showTimestamps;
+  if (configAppearanceTheme) configAppearanceTheme.value = theme;
+}
+
+applyAppearance(appearanceState, false);
 
 function activeDraftKey() {
   if (typeof selectedRepo === "string") return selectedRepo;
@@ -466,6 +515,9 @@ function openHardStopConfirmation() {
 function renderConfigProviders() {
   const data = configData;
   renderControlSection(data?.control || null);
+  if (data?.appearance) applyAppearance(data.appearance);
+  if (configAppearanceTimestamps) configAppearanceTimestamps.disabled = configPending;
+  if (configAppearanceTheme) configAppearanceTheme.disabled = configPending;
   const openCode = data?.opencodeGo;
   if (!openCode) {
     configOpenCodeStatus.textContent = "Loading OpenCode Go status…";
@@ -1079,23 +1131,69 @@ function renderPanes() {
   if (focused) byId(focused)?.focus({preventScroll: true});
 }
 
+function chipAttentionState(project, tab) {
+  const repo = tab?.dataset?.repo || project?.repo || "";
+  const work = workByRepo[repo];
+  const detail = repoWorkDetail[repo] || {};
+  const paused = tab?.dataset?.paused === "true"
+    || (typeof isPausedProject === "function" && isPausedProject(project));
+  if (work === "working" || detail.worker || detail.coordinator) {
+    const kind = detail.worker && detail.coordinator ? "both"
+      : detail.coordinator && !detail.worker ? "coordinator" : "worker";
+    return {status: "working", workKind: kind, errored: false};
+  }
+  if (work === "stopped" || detail.stopped) {
+    return {status: "stopped", workKind: "", errored: true};
+  }
+  if (paused) {
+    return {status: "stopped", workKind: "", errored: false};
+  }
+  if (work === "waiting" || detail.waiting) {
+    return {status: "waiting", workKind: "", errored: false};
+  }
+  return {status: "idle", workKind: "", errored: false};
+}
+
+function acknowledgeProjectAttention(projectId) {
+  const project = projectCache.get(projectId);
+  if (!project) return;
+  const tab = projectTabs().find((chip) => chip.dataset.project === projectId);
+  const info = chipAttentionState(project, tab);
+  if (info.status === "waiting" || info.errored) {
+    acknowledgedChipAttention.set(projectId, info.status + ":" + (info.errored ? "err" : "ok"));
+  }
+}
+
 function renderProjectIndicators() {
   let pausedHasUnread = false;
   for (const tab of projectTabs()) {
     const repo = tab.dataset.repo || "";
     const project = projectCache.get(tab.dataset.project);
     if (project) {
-      const work = workByRepo[repo];
-      const status = work === "working" ? "working"
-        : work === "stopped" || tab.dataset.paused === "true" ? "stopped" : "idle";
+      const info = chipAttentionState(project, tab);
+      const {status, workKind, errored} = info;
+      const attnKey = status + ":" + (errored ? "err" : "ok");
+      if (status !== "waiting" && !errored) {
+        acknowledgedChipAttention.delete(project.id);
+      }
+      const acknowledged = acknowledgedChipAttention.get(project.id) === attnKey;
+      const blinkIcon = (status === "waiting" || errored) && !acknowledged;
+      const blinkChip = errored && !acknowledged;
       const indicator = tab.querySelector(".project-status");
-      if (indicator.dataset.status !== status) {
+      if (indicator.dataset.status !== status || (indicator.dataset.workKind || "") !== workKind) {
         indicator.dataset.status = status;
+        if (workKind) indicator.dataset.workKind = workKind;
+        else delete indicator.dataset.workKind;
         indicator.textContent = status === "idle" ? "Zzz" : "";
         if (status === "stopped") indicator.append(icon("octagon-alert"));
-        const description = {working: "Working", idle: "Idle", stopped: "Work stopped"}[status];
+        const description = status === "working"
+          ? (workKind === "both" ? "Coordinator & worker working"
+            : workKind === "coordinator" ? "Coordinator working" : "Worker working")
+          : ({waiting: "Waiting for attention", idle: "Idle", stopped: "Work stopped"}[status]);
         tab.title = [...new Set([project.name, project.status?.name, description].filter(Boolean))].join(" · ");
       }
+      indicator.dataset.blink = blinkIcon ? "true" : "false";
+      tab.dataset.errorBlink = blinkChip ? "true" : "false";
     }
     const unread = Boolean(repo && repo !== selectedRepo && unreadRepos.has(repo));
     tab.toggleAttribute("data-unread", unread);
@@ -1468,7 +1566,7 @@ function buildProjectTab(project, index, paused) {
 
 function orderedProjects() {
   return typeof orderProjects === "function"
-    ? orderProjects(currentProjects, loadProjectOrder(), {workByRepo, unreadRepos})
+    ? orderProjects(currentProjects, loadProjectOrder())
     : {active: currentProjects, paused: []};
 }
 
@@ -1481,6 +1579,23 @@ function projectChipOrderKey(ordered) {
 
 function syncProjectChipOrder() {
   if (projectDrag || !currentProjects.length) return;
+  if (typeof projectChipStatusBucket === "function" && typeof applyProjectStatusTriggers === "function") {
+    const attention = {workByRepo, unreadRepos};
+    const nextStatuses = new Map();
+    for (const project of currentProjects) {
+      nextStatuses.set(project.id, projectChipStatusBucket(project, attention));
+    }
+    if (projectStatusesInitialized) {
+      const triggered = applyProjectStatusTriggers(
+        currentProjects, loadProjectOrder(), lastProjectStatuses, nextStatuses,
+      );
+      if (triggered.changed) saveProjectOrder(triggered.order);
+    } else {
+      projectStatusesInitialized = true;
+    }
+    lastProjectStatuses.clear();
+    for (const [id, status] of nextStatuses.entries()) lastProjectStatuses.set(id, status);
+  }
   const ordered = orderedProjects();
   if (projectChipOrderKey(ordered) === renderedChipOrderKey) return;
   renderProjectChips();
@@ -1558,6 +1673,7 @@ function updateProjects(projects, redraw) {
 function selectProject(project) {
   capturePaneScroll();
   selected = project;
+  if (project) acknowledgeProjectAttention(project);
   if (currentProjects.length) saveSelectedProject(project);
   const hasRepo = projectRepos.has(project);
   const nextRepo = hasRepo ? projectRepos.get(project) : selectedRepo;
@@ -1719,6 +1835,17 @@ function renderActivityItem(item) {
   return null;
 }
 
+function formatMessageTimestamp(epochSeconds) {
+  if (typeof epochSeconds !== "number" || !Number.isFinite(epochSeconds) || epochSeconds <= 0) return "";
+  const date = new Date(epochSeconds * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  try {
+    return date.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  } catch {
+    return date.toISOString().slice(11, 16);
+  }
+}
+
 function createMessage(item) {
   const role = item.role;
   const label = {user: "You", assistant: "Coordinator", system: "Symphony", worker: "Worker"};
@@ -1726,6 +1853,12 @@ function createMessage(item) {
   entry.dataset.role = role;
   if (Number.isFinite(Number(item.id))) entry.dataset.messageId = String(item.id);
   const heading = element("h2", label[role] || "Symphony");
+  const stamp = formatMessageTimestamp(item.createdAt);
+  if (stamp) {
+    const timeEl = element("time", stamp, "message-timestamp");
+    timeEl.setAttribute("datetime", new Date(item.createdAt * 1000).toISOString());
+    heading.append(timeEl);
+  }
   const compaction = item.meta?.kind === "compaction"
     && (typeof item.meta.compactionHtml === "string" || typeof item.meta.compactionText === "string")
     && (item.meta.compactionHtml || item.meta.compactionText);
@@ -2692,6 +2825,8 @@ async function poll() {
     issueDay = today;
     tasks = state.tasks;
     workByRepo = state.workByRepo || {};
+    repoWorkDetail = state.repoWorkDetail || {};
+    if (state.appearance) applyAppearance(state.appearance);
     if (state.projects) {
       if (!issueRevision) selected = selectableProject(state.projects, selected || state.view);
       updateProjects(state.projects, redrawIssues);
@@ -3258,7 +3393,7 @@ function buildSpotlightCatalog() {
     },
     {
       id: "cmd-new", category: "Command", label: "New coordinator session",
-      search: "new session reset /new", shortcutId: "new-session",
+      search: "new session reset /new",
       run: () => submit("/new"),
     },
     {
@@ -3475,6 +3610,15 @@ function openShortcutDialog() {
   shortcutClose?.focus?.({preventScroll: true});
 }
 
+function stepSelectedProject(direction) {
+  const tabs = visibleProjectTabs();
+  if (!tabs.length) return;
+  const currentIndex = tabs.findIndex((tab) => tab.dataset.project === selected);
+  const base = currentIndex >= 0 ? currentIndex : 0;
+  const nextIndex = (base + direction + tabs.length) % tabs.length;
+  selectProject(tabs[nextIndex].dataset.project || "");
+}
+
 function runShortcutAction(id) {
   if (id === "spotlight") {
     if (spotlightDialog?.open) closeSpotlight(true);
@@ -3489,12 +3633,44 @@ function runShortcutAction(id) {
     setPaneCollapsed("queue", !queueCollapsed);
   } else if (id === "focus-composer") {
     messageField.focus({preventScroll: true});
-  } else if (id === "new-session") {
-    submit("/new");
+  } else if (id === "prev-project") {
+    stepSelectedProject(-1);
+  } else if (id === "next-project") {
+    stepSelectedProject(1);
   } else if (id === "edit-queued") {
     if (queuedMessages.length) startEditingQueued(queuedMessages[queuedMessages.length - 1]);
   }
 }
+
+async function saveAppearanceChange(patch) {
+  applyAppearance({...appearanceState, ...patch});
+  if (configAppearanceFeedback) {
+    configAppearanceFeedback.textContent = "Saving…";
+    configAppearanceFeedback.dataset.error = "";
+  }
+  try {
+    const result = await api("/api/config", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      body: JSON.stringify({action: "set_appearance", ...patch}),
+    });
+    configData = result;
+    if (result?.appearance) applyAppearance(result.appearance);
+    if (configAppearanceFeedback) configAppearanceFeedback.textContent = "Appearance saved.";
+  } catch (error) {
+    if (configAppearanceFeedback) {
+      configAppearanceFeedback.textContent = error.message || "Could not save appearance.";
+      configAppearanceFeedback.dataset.error = "true";
+    }
+  }
+}
+
+configAppearanceTimestamps?.addEventListener("change", () => {
+  saveAppearanceChange({showTimestamps: Boolean(configAppearanceTimestamps.checked)});
+});
+configAppearanceTheme?.addEventListener("change", () => {
+  saveAppearanceChange({theme: configAppearanceTheme.value});
+});
 
 byId("copy-context-btn")?.addEventListener("click", () => {
   summarizeAndCopyContext(byId("copy-context-btn"), null);

@@ -1306,6 +1306,38 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after_new["text"], "Started a new coordinator session.")
         self.assertEqual(json.loads(after_new["meta"]), {"kind": "new_session", "reason": "manual"})
 
+    async def test_appearance_config_chat_timestamps_and_chip_work_details(self):
+        app = self.app()
+        app.repos = {REPO: [{"id": "p1", "name": "Fixture"}]}
+        app.issue_snapshot = [{
+            "id": "p1", "repo": REPO, "name": "Fixture",
+            "issues": [{"identifier": ISSUE, "state": {"name": "Backlog", "type": "backlog"}}],
+        }]
+        self.runner.chat("user", "Plan it", repo=REPO)
+        self.runner.chat(
+            "system", "Proposed plan", repo=REPO,
+            meta={"kind": "plan_proposal", "issue": ISSUE, "planHash": "h1"},
+        )
+        cfg = await app.update_config({"action": "set_appearance", "showTimestamps": True, "theme": "dark"})
+        self.assertEqual(cfg["appearance"], {"showTimestamps": True, "theme": "dark"})
+        state = await app.state(0, project="p1")
+        self.assertEqual(state["appearance"], {"showTimestamps": True, "theme": "dark"})
+        self.assertEqual(state["workByRepo"].get(REPO), "waiting")
+        self.assertTrue(state["repoWorkDetail"][REPO]["waiting"])
+        self.assertIsInstance(state["messages"][0]["createdAt"], float)
+
+        # Coordinator + worker simultaneously working populates both flags in repoWorkDetail.
+        app.coordinator.turns[REPO] = "turn-1"
+        with self.runner.db:
+            self.runner.db.execute(
+                "INSERT INTO tasks(issue,project,repo,title,plan,phase,updated) VALUES ('ADHOC-99','',?, 'W','P','working',1)",
+                (REPO,),
+            )
+        state2 = await app.state(0, project="p1")
+        self.assertEqual(state2["workByRepo"][REPO], "working")
+        self.assertTrue(state2["repoWorkDetail"][REPO]["worker"])
+        self.assertTrue(state2["repoWorkDetail"][REPO]["coordinator"])
+
     async def test_antigravity_quota_response_cannot_cross_account_switches(self):
         self.seed_agy_token()
         agy = self.app().coordinator

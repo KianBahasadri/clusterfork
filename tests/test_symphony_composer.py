@@ -2708,6 +2708,206 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(res["calls"][0]["url"], "/api/chat/queued")
         self.assertEqual(res["calls"][0]["body"]["text"], "fixed text")
 
+    def test_batch4_chips_triggers_blink_work_kinds_nav_appearance_and_controls(self):
+        web = Path(__file__).resolve().parents[1] / "symphony/web"
+        html = (web / "index.html").read_text()
+        css = (web / "style.css").read_text()
+        # KIAN-1206: "Commands" removed from search trigger/placeholder; visible borders on top-right controls
+        self.assertNotIn(">Commands<", html)
+        self.assertNotIn("Search commands", html)
+        self.assertIn("border: 1px solid var(--line-strong);", css)
+        # KIAN-1196: Pause button styled yellow via button-caution
+        self.assertIn('id="config-control-pause" class="button-caution"', html)
+        self.assertIn(".button-caution", css)
+        # KIAN-1216: Appearance section in Config dialog
+        self.assertIn("config-appearance-timestamps", html)
+        self.assertIn("config-appearance-theme", html)
+        self.assertIn(':root[data-theme="dark"]', css)
+        self.assertIn('#chat-log[data-show-timestamps="true"] .message-timestamp', css)
+
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+class Node {
+  constructor(tag = "div", id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.childNodes = this.children;
+    this.listeners = {};
+    this.classList = {
+      _set: new Set(),
+      add(...c) { c.forEach((x) => this._set.add(x)); this.className = [...this._set].join(" "); },
+      remove(...c) { c.forEach((x) => this._set.delete(x)); this.className = [...this._set].join(" "); },
+      toggle(c, force) { if (force ?? !this._set.has(c)) this._set.add(c); else this._set.delete(c); },
+    };
+    this.style = {setProperty() {}};
+    this.dataset = {};
+    this.hidden = false;
+    this.value = "";
+    this.checked = false;
+    this.textContent = "";
+    this.className = "";
+    this.title = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.disabled = false;
+    this.attributes = {};
+  }
+  addEventListener(t, h) { (this.listeners[t] ||= []).push(h); }
+  append(...n) { for (const x of n) this.children.push(x); }
+  prepend(...n) { this.children.unshift(...n); }
+  replaceChildren(...n) { this.children = [...n]; this.childNodes = this.children; }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  removeAttribute(k) { delete this.attributes[k]; }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  toggleAttribute(k, f) { if (f) this.attributes[k] = ""; else delete this.attributes[k]; }
+  closest(sel) { return sel === "aside" ? new Node("aside") : null; }
+  focus() {}
+  setSelectionRange() {}
+  contains() { return false; }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if (sel.startsWith(".") && String(c.className || "").split(/\s+/).includes(sel.slice(1))) out.push(c);
+        else if (sel === 'button[role="tab"]' && c.tagName === "BUTTON" && c.attributes.role === "tab") out.push(c);
+        else if (c.tagName === sel.toUpperCase()) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+const store = new Map();
+const localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+const nodes = new Map();
+const get = (id, tag = "div") => { if (!nodes.has(id)) nodes.set(id, new Node(tag, id)); return nodes.get(id); };
+const docEl = new Node("html");
+const doc = {
+  documentElement: docEl, hidden: false, activeElement: null, title: "Symphony",
+  getElementById: (id) => get(id),
+  createElement: (tag) => new Node(tag),
+  createElementNS: (_ns, tag) => new Node(tag),
+  querySelector: (s) => (s === "main" ? get("main", "main") : null),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+const configPosts = [];
+const serverAppearance = {showTimestamps: false, theme: "system"};
+const ctx = vm.createContext({
+  document: doc, localStorage, console,
+  URL: {createObjectURL: () => "", revokeObjectURL() {}},
+  fetch: async (url, opts) => {
+    const body = opts?.body ? JSON.parse(opts.body) : null;
+    if (url === "/api/config") {
+      configPosts.push(body);
+      if (typeof body.showTimestamps === "boolean") serverAppearance.showTimestamps = body.showTimestamps;
+      if (typeof body.theme === "string") serverAppearance.theme = body.theme;
+      return {ok: true, json: async () => ({appearance: {...serverAppearance}})};
+    }
+    return {ok: true, json: async () => ({})};
+  },
+  setInterval: () => 0, setTimeout: () => 0, clearTimeout() {},
+  preloadIssueDetails() {},
+});
+ctx.globalThis = ctx;
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+
+(async () => {
+  // KIAN-1207: no slash command shortcuts; prev/next project navigation exists
+  const shortcutIds = vm.runInContext("SHORTCUT_DEFINITIONS.map((d) => d.id)", ctx);
+  const projects = [
+    {id: "p1", repo: "o/r1", name: "One", icon: "", status: {name: "In Progress", type: "started"}, issues: []},
+    {id: "p2", repo: "o/r2", name: "Two", icon: "", status: {name: "In Progress", type: "started"}, issues: []},
+    {id: "p3", repo: "o/r3", name: "Three", icon: "", status: {name: "In Progress", type: "started"}, issues: []},
+  ];
+  ctx.updateProjects(projects, true);
+
+  // KIAN-1217: trigger moves p2 to front on error, then manual drag puts p2 right of sleeping p1 and sticks!
+  vm.runInContext('workByRepo = {"o/r2": "stopped"}; repoWorkDetail = {"o/r2": {worker: false, coordinator: false, stopped: true, waiting: false}}; syncProjectChipOrder(); renderProjectIndicators();', ctx);
+  const orderAfterTrigger = doc.getElementById("repos").querySelectorAll('button[role="tab"]').map((t) => t.dataset.project);
+  // Manual reorder: move errored p2 to right of sleeping p1
+  vm.runInContext('saveProjectOrder(["p1", "p2", "p3"]); renderProjectChips(); syncProjectTabSelection(); renderProjectIndicators(); syncProjectChipOrder();', ctx);
+  const orderAfterManual = doc.getElementById("repos").querySelectorAll('button[role="tab"]').map((t) => t.dataset.project);
+
+  // KIAN-1211: waiting blinks icon only, error blinks icon + chip, clicking chip acknowledges and stops blinking while keeping status
+  vm.runInContext('workByRepo = {"o/r1": "waiting", "o/r2": "stopped", "o/r3": "working"}; repoWorkDetail = {"o/r1": {waiting: true}, "o/r2": {stopped: true}, "o/r3": {worker: true, coordinator: true}}; renderProjectIndicators();', ctx);
+  const tab1 = doc.getElementById("repos").querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "p1");
+  const tab2 = doc.getElementById("repos").querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "p2");
+  const tab3 = doc.getElementById("repos").querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "p3");
+  const beforeAck = {
+    p1Status: tab1.querySelector(".project-status").dataset.status,
+    p1Blink: tab1.querySelector(".project-status").dataset.blink,
+    p2Blink: tab2.querySelector(".project-status").dataset.blink,
+    p2ChipBlink: tab2.dataset.errorBlink,
+    p3WorkKind: tab3.querySelector(".project-status").dataset.workKind,
+  };
+  ctx.selectProject("p2");
+  const afterAckP2 = {
+    p2Status: tab2.querySelector(".project-status").dataset.status,
+    p2Blink: tab2.querySelector(".project-status").dataset.blink,
+    p2ChipBlink: tab2.dataset.errorBlink,
+  };
+
+  // KIAN-1207: next/prev project follows current visible chip bar order
+  const visibleOrder = doc.getElementById("repos").querySelectorAll('button[role="tab"]').map((t) => t.dataset.project);
+  const startIdx = visibleOrder.indexOf("p2");
+  const expectedNext = visibleOrder[(startIdx + 1) % visibleOrder.length];
+  ctx.runShortcutAction("next-project");
+  const afterNext = vm.runInContext("selected", ctx);
+  ctx.runShortcutAction("prev-project");
+  const afterPrev = vm.runInContext("selected", ctx);
+
+  // KIAN-1216: Appearance timestamps + theme
+  doc.getElementById("config-appearance-timestamps").checked = true;
+  doc.getElementById("config-appearance-timestamps").listeners.change[0]();
+  doc.getElementById("config-appearance-theme").value = "light";
+  doc.getElementById("config-appearance-theme").listeners.change[0]();
+  await new Promise((r) => setTimeout(r, 15));
+  ctx.insertMessage({id: 10, role: "user", text: "Hello", createdAt: 1700000000});
+  const msgHasTime = Boolean(doc.getElementById("messages").querySelector(".message-timestamp"));
+
+  console.log(JSON.stringify({
+    shortcutIds, orderAfterTrigger, orderAfterManual, beforeAck, afterAckP2,
+    expectedNext, afterNext, afterPrev, themeAttr: docEl.dataset.theme,
+    showTsAttr: doc.getElementById("chat-log").dataset.showTimestamps,
+    msgHasTime, configPosts,
+  }));
+})();
+"""
+        run = subprocess.run(
+            ["node", "-e", probe, str(web / "panes.js"), str(web / "app.js")],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertNotIn("new-session", res["shortcutIds"])
+        self.assertIn("prev-project", res["shortcutIds"])
+        self.assertIn("next-project", res["shortcutIds"])
+        self.assertEqual(res["orderAfterTrigger"], ["", "p2", "p1", "p3"])
+        self.assertEqual(res["orderAfterManual"], ["", "p1", "p2", "p3"])
+        self.assertEqual(res["beforeAck"], {
+            "p1Status": "waiting", "p1Blink": "true",
+            "p2Blink": "true", "p2ChipBlink": "true",
+            "p3WorkKind": "both",
+        })
+        self.assertEqual(res["afterAckP2"], {"p2Status": "stopped", "p2Blink": "false", "p2ChipBlink": "false"})
+        self.assertEqual(res["afterNext"], res["expectedNext"])
+        self.assertEqual(res["afterPrev"], "p2")
+        self.assertEqual(res["themeAttr"], "light")
+        self.assertEqual(res["showTsAttr"], "true")
+        self.assertTrue(res["msgHasTime"])
+        self.assertEqual(res["configPosts"][0], {"action": "set_appearance", "showTimestamps": True})
+        self.assertEqual(res["configPosts"][1], {"action": "set_appearance", "theme": "light"})
+
 
 if __name__ == "__main__":
     unittest.main()

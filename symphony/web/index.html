@@ -115,11 +115,11 @@
       <div id="repos" role="tablist" aria-label="Projects"></div>
       <div class="page-header-actions">
         <button id="spotlight-open" class="spotlight-trigger" type="button" aria-haspopup="dialog"
-          aria-controls="spotlight-dialog" aria-expanded="false">
+          aria-controls="spotlight-dialog" aria-expanded="false"
+          aria-label="Search projects, issues, and actions" title="Search projects, issues, and actions">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
             <use href="#lucide-search"></use>
           </svg>
-          <span class="spotlight-trigger-label">Commands</span>
           <span id="spotlight-trigger-keys" class="shortcut-keys" aria-hidden="true"></span>
         </button>
         <button id="config-open" class="config-button" type="button" aria-haspopup="dialog"
@@ -249,12 +249,30 @@
         <p id="config-control-status" role="status"></p>
         <div id="config-control-active" class="config-details muted" hidden></div>
         <div class="config-controls">
-          <button id="config-control-pause" type="button">Pause Symphony</button>
+          <button id="config-control-pause" class="button-caution" type="button">Pause Symphony</button>
           <button id="config-control-resume" type="button" hidden>Resume Symphony</button>
           <button id="config-control-hard-stop" class="button-danger" type="button">Hard Stop Symphony</button>
         </div>
         <div id="config-control-outcome" class="config-outcome" hidden></div>
         <p id="config-control-feedback" class="config-feedback muted" role="status"></p>
+      </section>
+      <section class="config-section config-appearance" aria-labelledby="config-appearance-heading">
+        <h2 id="config-appearance-heading">Appearance</h2>
+        <div class="config-appearance-grid">
+          <label class="config-toggle-row" for="config-appearance-timestamps">
+            <input id="config-appearance-timestamps" type="checkbox">
+            <span>Show timestamps in chat messages</span>
+          </label>
+          <label class="config-controls" for="config-appearance-theme">
+            <span>Theme</span>
+            <select id="config-appearance-theme" aria-label="Theme">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+        <p id="config-appearance-feedback" class="config-feedback muted" role="status"></p>
       </section>
       <section class="config-section config-provider" aria-labelledby="config-opencode-heading">
         <h2 id="config-opencode-heading">OpenCode Go</h2>
@@ -342,15 +360,15 @@
       <svg class="icon spotlight-search-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
         <use href="#lucide-search"></use>
       </svg>
-      <label class="sr-only" for="spotlight-input">Search commands, projects, and issues</label>
+      <label class="sr-only" for="spotlight-input">Search projects, issues, and actions</label>
       <input id="spotlight-input" class="spotlight-input" type="search" role="combobox"
         aria-autocomplete="list" aria-controls="spotlight-results" aria-expanded="false"
-        placeholder="Search commands, switch project, or start issue…" autocomplete="off" spellcheck="false">
+        placeholder="Switch project, start issue, or search actions…" autocomplete="off" spellcheck="false">
       <kbd class="spotlight-esc">Esc</kbd>
     </div>
     <p id="spotlight-error" class="spotlight-error" role="alert" hidden></p>
-    <div id="spotlight-results" class="spotlight-results" role="listbox" aria-label="Commands"></div>
-    <p id="spotlight-empty" class="spotlight-empty" hidden>No matching commands</p>
+    <div id="spotlight-results" class="spotlight-results" role="listbox" aria-label="Search results"></div>
+    <p id="spotlight-empty" class="spotlight-empty" hidden>No matching results</p>
     <p id="spotlight-status" class="sr-only" role="status" aria-live="polite"></p>
   </dialog>
   <dialog id="shortcut-dialog" class="shortcut-dialog" aria-labelledby="shortcut-dialog-title">
