@@ -52,6 +52,7 @@ STATIC = {
 BODY_LIMIT = 14 * 1024 * 1024
 DRAIN_BODY_LIMIT = 1024
 CONFIG_BODY_LIMIT = 32 * 1024
+REPO_ENV_BODY_LIMIT = 128 * 1024
 APPROVE_BODY_LIMIT = 1024
 PREVIEW_BODY_LIMIT = 24576
 TOOL_BODY_LIMIT = 256 * 1024
@@ -1174,6 +1175,15 @@ class Symphony:
             raise ValueError("Unsupported config action.")
         return await self.config_state()
 
+    async def repo_env(self, repo, entries=None):
+        if not isinstance(repo, str) or not repo:
+            raise ValueError("Select an enrolled repository to edit its .env.")
+        async with asyncio.timeout(50):
+            if repo not in await self.refresh_projects():
+                raise ValueError("Select an enrolled repository to edit its .env.")
+            values = await self.runner.repo_env(repo, entries)
+        return {"repo": repo, "entries": [{"name": name, "value": value} for name, value in values.items()]}
+
     def show_thinking(self):
         return self.runner.setting("show_thinking") == "1"
 
@@ -1670,6 +1680,8 @@ class Symphony:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, *_):
         pass
 
@@ -1793,6 +1805,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response({"content": content, "html": markdown(content)})
             elif url.path == "/api/config":
                 self.json_response(self.run_async(app.config_state()))
+            elif url.path == "/api/repo-env":
+                try:
+                    repo = params.get("repo", [])
+                    if len(repo) != 1:
+                        raise ValueError("Select an enrolled repository to edit its .env.")
+                    self.json_response(self.run_async(app.repo_env(repo[0])))
+                except (OSError, RuntimeError, ValueError) as error:
+                    self.json_response({"error": str(error) or "Could not read .env."}, 400)
             elif url.path == "/api/linear-asset":
                 self.linear_asset(params.get("url", [""])[0])
             elif url.path == "/api/chat-image":
@@ -1844,6 +1864,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in {
             "/api/chat", "/api/chat/queued", "/api/chat/summarize",
             "/api/drain", "/api/config", "/api/approve", "/api/issue-status", "/api/preview",
+            "/api/repo-env",
         }:
             self.json_response({"error": "Page not found."}, 404)
             return
@@ -1853,10 +1874,13 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response({"error": "Same-origin requests only."}, 403)
             return
         try:
+            if self.headers.get("Transfer-Encoding") is not None:
+                raise ValueError("Transfer-Encoding is not supported.")
             length = int(self.headers["Content-Length"])
             limit = (APPROVE_BODY_LIMIT if self.path in {"/api/approve", "/api/issue-status", "/api/chat/summarize"}
                      else PREVIEW_BODY_LIMIT if self.path == "/api/preview"
                      else CONFIG_BODY_LIMIT if self.path == "/api/config"
+                     else REPO_ENV_BODY_LIMIT if self.path == "/api/repo-env"
                      else DRAIN_BODY_LIMIT if self.path == "/api/drain" else BODY_LIMIT)
             if not 0 < length <= limit:
                 raise ValueError("Request is too large." if self.path not in {"/api/chat", "/api/chat/queued"}
@@ -1876,6 +1900,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/config":
                 self.json_response(self.run_async(self.server.app.update_config(body)))
+                return
+            if self.path == "/api/repo-env":
+                if (not isinstance(body, dict) or body.keys() != {"repo", "entries"}
+                        or not isinstance(body["entries"], list)):
+                    raise ValueError("Expected a repository and a list of .env entries.")
+                self.json_response(self.run_async(self.server.app.repo_env(body["repo"], body["entries"])))
                 return
             if self.path == "/api/approve":
                 self.json_response(self.run_async(self.server.app.approve_plan(body)))

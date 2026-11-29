@@ -212,6 +212,7 @@
             <span id="status-weekly" hidden></span>
           </div>
           <div class="composer-meta-actions">
+            <button id="repo-env-open" class="copy-context-btn" type="button" aria-haspopup="dialog" aria-controls="repo-env-dialog" hidden>.env</button>
             <button id="copy-context-btn" class="copy-context-btn" type="button"
               title="Summarize current chat context and copy to clipboard">Copy summary</button>
             <button id="interrupt" type="button" hidden>Interrupt</button>
@@ -238,6 +239,21 @@
         aria-label="Todo, In Progress, Done, Canceled, and Duplicate issues"></div>
     </aside>
   </main>
+  <dialog id="repo-env-dialog" aria-labelledby="repo-env-title">
+    <h2 id="repo-env-title">Repository .env</h2>
+    <form id="repo-env-form" class="config-editor" novalidate>
+      <div id="repo-env-rows"></div>
+      <div class="repo-env-controls">
+        <button id="repo-env-add" type="button">Add variable</button>
+        <p id="repo-env-feedback" class="config-feedback muted" role="status"></p>
+      </div>
+      <div class="editor-actions">
+        <button id="repo-env-cancel" type="button" autofocus>Cancel</button>
+        <button id="repo-env-save" class="editor-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="config-dialog" aria-labelledby="config-dialog-title">
     <header class="config-dialog-header">
       <h1 id="config-dialog-title">Config</h1>

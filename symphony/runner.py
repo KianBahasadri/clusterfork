@@ -1,7 +1,7 @@
 """One SQLite ledger, sequential per-repo workers (unlimited across repos), and 2-tier Flash -> Antigravity auto-escalation."""
 
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 import json
 import math
@@ -13,7 +13,7 @@ from stat import S_ISREG
 import time
 from uuid import uuid4
 
-from .execution import redact
+from .execution import DOTENV_SHELL_ESCAPES, ENV_NAME, redact, register_secrets, write_private_text
 from .preview import PENDING_VIDEO, TASK_ID_RE, VIDEO_NAME, open_video, prune_videos
 from .services import (
     CLOSED_STATES, ISSUE_ID, ci_jobs, ci_runs, ci_workflows, git, has_preview_label, proposed_plan, stop_process,
@@ -25,6 +25,11 @@ ESCALATION_TIMEOUT_SECONDS = 30 * 60
 CLOSED_IN_LINEAR_DETAIL = "Closed in Linear."
 NOTES_LINES = 120
 NOTES_BYTES = 24000
+REPO_ENV_BYTES = 64 * 1024
+REPO_NAME = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
+DOTENV_ASSIGNMENT = re.compile(rf"[ \t]*(?:export[ \t]+)?({ENV_NAME.pattern})[ \t]*=")
+DOTENV_QUOTED = re.compile(r"""(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)")""", re.DOTALL)
+DOTENV_DOUBLE_ESCAPE = re.compile(r'\\(?:["\\/bfnrt$\x60]|u[0-9A-Fa-f]{4})')
 WORKER_MODEL = "opencode-go/deepseek-v4.1-flash#max"
 ESCALATION_MODEL = "gemini-4-hydrogen-high"
 WORKER_CONFIG = {
@@ -353,6 +358,99 @@ def bounded_snapshot(text, limit):
     return text, truncated
 
 
+@contextmanager
+def open_directory(root, *parts):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_local_text(directory_fd, filename):
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return ""
+    with os.fdopen(fd, "rb") as stream:
+        if not S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"{filename} must be a regular file.")
+        data = stream.read(REPO_ENV_BYTES + 1)
+    if len(data) > REPO_ENV_BYTES:
+        raise ValueError(f"{filename} is larger than {REPO_ENV_BYTES // 1024} KiB.")
+    return data.decode("utf-8-sig")
+
+
+def parse_repo_env(text):
+    entries = {}
+    start = 0
+    while start < len(text):
+        end = text.find("\n", start)
+        end = len(text) if end < 0 else end
+        line = text[start:end].strip()
+        if not line or line.startswith("#"):
+            start = end + 1
+            continue
+        assignment = DOTENV_ASSIGNMENT.match(text, start, end)
+        if not assignment:
+            raise ValueError("Expected a NAME=value assignment in .env.")
+        name = assignment[1]
+        raw = text[assignment.end():end]
+        pos = assignment.end() + len(raw) - len(raw.lstrip(" \t"))
+        if text[pos:pos + 1] in ("'", '"'):
+            quoted = DOTENV_QUOTED.match(text, pos)
+            if not quoted:
+                raise ValueError(f"Close the quoted value for {name} in .env.")
+            end = text.find("\n", quoted.end())
+            end = len(text) if end < 0 else end
+            tail = text[quoted.end():end].strip()
+            if tail and not tail.startswith("#"):
+                raise ValueError(f"Unexpected text after the quoted value for {name} in .env.")
+            if quoted[1] is not None:
+                value = re.sub(r"\\(['\\])", r"\1", quoted[1])
+            else:
+                value = DOTENV_DOUBLE_ESCAPE.sub(
+                    lambda m: m[0][1:] if m[0][1] in "$\x60" else json.loads(f'"{m[0]}"'), quoted[2],
+                )
+        else:
+            value = re.split(r"[ \t]+#", raw, maxsplit=1)[0].strip()
+        if name in entries or "\0" in value:
+            raise ValueError(f".env contains a duplicate or invalid value for {name}.")
+        value.encode("utf-8")
+        entries[name] = value
+        start = end + 1
+    register_secrets(entries.values())
+    return entries
+
+
+def serialize_repo_env(entries):
+    if not isinstance(entries, list):
+        raise ValueError("Expected a list of .env entries.")
+    values = {}
+    lines = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {"name", "value"}:
+            raise ValueError("Each .env entry needs a name and value.")
+        name, value = entry["name"], entry["value"]
+        if not isinstance(name, str) or not ENV_NAME.fullmatch(name):
+            raise ValueError("Enter a valid environment variable name.")
+        if name in values:
+            raise ValueError(f"Use {name} only once.")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"Enter a valid value for {name}.")
+        values[name] = value
+        quoted = json.dumps(value, ensure_ascii=False).translate(DOTENV_SHELL_ESCAPES)
+        lines.append(f"{name}={quoted}\n")
+    text = "".join(lines)
+    if len(text.encode("utf-8")) > REPO_ENV_BYTES:
+        raise ValueError(".env is larger than 64 KiB.")
+    return values, text
+
+
 def is_linear_task(row):
     return bool(row.get("project")) and bool(ISSUE_ID.fullmatch(row.get("issue") or ""))
 
@@ -422,6 +520,10 @@ class Runner:
         self.issue_refresh = asyncio.Event()
         self.projects_changed = False
         self.draining = False
+        for path in (directory / "repos").glob("*/*/.env"):
+            with suppress(OSError, ValueError):
+                with open_directory(directory, *path.parent.relative_to(directory).parts) as fd:
+                    parse_repo_env(read_local_text(fd, ".env"))
 
     def manual_pause(self):
         mode = self.setting(MANUAL_PAUSE_KEY)
@@ -1339,17 +1441,58 @@ class Runner:
         return self.directory / "runs" / issue
 
     async def checkout(self, repo, *, refresh=False):
+        async with asyncio.timeout(130), self.cloning.setdefault(repo, asyncio.Lock()):
+            return await self._checkout(repo, refresh=refresh)
+
+    async def _checkout(self, repo, *, refresh=False):
         path = self.repo_dir(repo)
-        async with self.cloning.setdefault(repo, asyncio.Lock()):
-            if not path.exists():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                await git(path.parent, "clone", "--branch", "main", "--", f"https://github.com/{repo}.git", str(path))
-            elif not (path / ".git").is_dir():
-                raise RuntimeError(f"Invalid checkout for {repo}: {path}")
-            elif refresh:
-                await git(path, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
-                await git(path, "reset", "--hard", "origin/main")
+        if any(part.is_symlink() for part in (path.parent.parent, path.parent, path, path / ".git")):
+            raise ValueError(f"Symlinks are not allowed in the checkout path for {repo}.")
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            await git(path.parent, "clone", "--branch", "main", "--", f"https://github.com/{repo}.git", str(path))
+        elif not (path / ".git").is_dir():
+            raise RuntimeError(f"Invalid checkout for {repo}: {path}")
+        elif refresh:
+            await git(path, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+            env_path = path / ".env"
+            if env_path.is_symlink():
+                raise ValueError("The repository .env must be a regular file.")
+            if env_path.exists() and not await git(path, "ls-files", "--", ".env"):
+                if await git(path, "ls-tree", "origin/main", "--", ".env"):
+                    raise ValueError("origin/main now tracks .env. Move the local file before refreshing.")
+            await git(path, "reset", "--hard", "origin/main")
         return path
+
+    async def repo_env(self, repo, entries=None):
+        if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo) or repo.split("/")[1] in {".", ".."}:
+            raise ValueError("Select an enrolled repository to edit its .env.")
+        values, text = serialize_repo_env(entries) if entries is not None else (None, "")
+        async with asyncio.timeout(45), self.cloning.setdefault(repo, asyncio.Lock()):
+            path = await self._checkout(repo)
+            if await git(path, "ls-files", "--", ".env"):
+                raise ValueError("Remove .env from the Git index before editing it in Symphony.")
+            with open_directory(self.directory, "repos", *repo.split("/")) as repo_fd:
+                existing = read_local_text(repo_fd, ".env")
+                if values is None:
+                    return parse_repo_env(existing)
+                with open_directory(self.directory, "repos", *repo.split("/"), ".git") as git_fd:
+                    with suppress(FileExistsError):
+                        os.mkdir("info", dir_fd=git_fd)
+                    with open_directory(self.directory, "repos", *repo.split("/"), ".git", "info") as info_fd:
+                        exclude = read_local_text(info_fd, "exclude")
+                        lines = exclude.splitlines()
+                        if not lines or lines[-1] != "/.env":
+                            lines = [line for line in lines if line != "/.env"]
+                            write_private_text(Path("exclude"), "\n".join([*lines, "/.env", ""]),
+                                               directory_fd=info_fd)
+                try:
+                    await git(path, "check-ignore", "--quiet", "--no-index", "--", ".env")
+                except RuntimeError:
+                    raise ValueError("Git does not ignore .env. Check the repository’s ignore rules.") from None
+                write_private_text(Path(".env"), text, directory_fd=repo_fd)
+                register_secrets(values.values())
+                return values
 
     def enqueue_adhoc(self, repo, prompt, title="", *, preview=False):
         clean_repo = (repo or "").strip().lower()
@@ -1659,7 +1802,7 @@ class Runner:
         checks = read_small(checks_path, 16000).strip()
         if not checks:
             return 0
-        log.write(f"\n--- verification ---\n{checks}\n".encode())
+        log.write(f"\n--- verification ---\n{redact(checks)}\n".encode())
         log.flush()
         data = {"command": checks[:4000]}
         if attempt_id is not None:
@@ -1667,12 +1810,15 @@ class Runner:
         self.open_execution(issue, "verification", detail="Verification started.", data=data)
         process = await asyncio.create_subprocess_exec(
             "bash", "-e", "-o", "pipefail", "-c", checks, cwd=worktree, env=env,
-            stdout=log, stderr=log, start_new_session=True,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True, limit=4 * 1024 * 1024,
         )
         self.active_procs[issue] = process
         self.change(issue, pid=process.pid)
         try:
             async with asyncio.timeout(CHECK_TIMEOUT_SECONDS):
+                async for line in process.stdout:
+                    log.write(redact(line.decode(errors="replace")).encode())
                 status = await process.wait()
         except TimeoutError:
             detail = f"Verification timed out after {CHECK_TIMEOUT_SECONDS} seconds."
@@ -1937,7 +2083,7 @@ class Runner:
         error_status = None
         try:
             async for line in process.stdout:
-                log.write(line)
+                log.write(redact(line.decode(errors="replace")).encode())
                 if not line.startswith(b"{"):
                     continue
                 try:
@@ -1972,7 +2118,7 @@ class Runner:
                 "quota|rate.limit|subscription|unauthorized|invalid.api.key", error, re.I
             ):
                 self.save_setting("paused", f"OpenCode Go: {error[:1000]}")
-            raise RuntimeError((error[:1000] or f"OpenCode exited {status}.") + " See worker.log.")
+            raise RuntimeError((redact(error)[:1000] or f"OpenCode exited {status}.") + " See worker.log.")
 
     def validate_walkthrough(self, issue):
         try:

@@ -713,6 +713,113 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
 
     # --- Antigravity Coordinator, OAuth, MCP Bridge, Quota, Usage Alerts ---
 
+    async def test_repo_env_round_trip_ignore_refresh_and_worker_worktree(self):
+        from symphony.execution import redact
+
+        app = self.app()
+        app.repos = {REPO: []}
+        app.fetched_projects = time.monotonic()
+        self.assertEqual((await app.repo_env(REPO))["entries"], [])
+        entries = [
+            {"name": "API_TOKEN", "value": 'repo-env-canary # "$(printf 1)"\nline two \\ $KEEP 🐙'},
+            {"name": "SHELL_LITERAL", "value": '\x60printf 1\x60 $(printf 1) $HOME'},
+            {"name": "SHORT", "value": "yep"},
+            {"name": "EMPTY", "value": ""},
+        ]
+        self.assertEqual((await app.repo_env(REPO, entries))["entries"], entries)
+        await app.repo_env(REPO, entries)
+        path = self.repo / ".env"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        shell_value = subprocess.check_output(
+            ["bash", "-c", 'source "$1"; printf "%s" "$SHELL_LITERAL"', "fixture", str(path)],
+            timeout=5, text=True,
+        )
+        self.assertEqual(shell_value, entries[1]["value"])
+        self.assertEqual(redact(path.read_text()), 'API_TOKEN="[redacted]"\nSHELL_LITERAL="[redacted]"\nSHORT="yep"\nEMPTY=""\n')
+        self.assertEqual((self.repo / ".git/info/exclude").read_text().splitlines().count("/.env"), 1)
+        self.git(self.repo, "add", "-A")
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self.git(self.repo, "ls-files", "--", ".env"), "")
+        await self.runner.checkout(REPO, refresh=True)
+        self.assertEqual((await app.repo_env(REPO))["entries"], entries)
+        tree = self.runner.worktree("ADHOC-139")
+        await self.runner._reset_worktree_clean(self.repo, tree, "ADHOC-139", repo=REPO)
+        self.assertFalse((tree / ".env").exists())
+        self.assertEqual(redact(entries[0]["value"]), "[redacted]")
+        self.assertEqual(redact("yep"), "yep")
+        self.assertNotIn("API_TOKEN", self.runner.opencode_auth_env())
+        self.assertNotIn("API_TOKEN", app.coordinator.agy_env(worker=True))
+
+    async def test_repo_env_clones_enrolled_repository_on_first_use(self):
+        app = self.app()
+        repo = "owner/uncloned"
+        app.repos = {repo: []}
+        app.fetched_projects = time.monotonic()
+        with patch.dict(os.environ, {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{self.remote.as_uri()}.insteadOf",
+            "GIT_CONFIG_VALUE_0": f"https://github.com/{repo}.git",
+        }):
+            async with asyncio.timeout(5):
+                saved = await app.repo_env(repo, [{"name": "TOKEN", "value": "local-clone-canary"}])
+        self.assertEqual(saved["repo"], repo)
+        path = self.runner.repo_dir(repo)
+        self.assertTrue((path / "README.md").is_file())
+        self.assertEqual((path / ".env").read_text(), 'TOKEN="local-clone-canary"\n')
+
+    async def test_repo_env_rejects_unenrolled_tracked_and_symlink_paths(self):
+        app = self.app()
+        app.repos = {REPO: []}
+        app.fetched_projects = time.monotonic()
+        for repo in ("", "other/unknown", "../outside"):
+            with self.subTest(repo=repo), self.assertRaisesRegex(ValueError, "enrolled"):
+                await app.repo_env(repo)
+        for entries in ([{"name": "NO-DASH", "value": ""}], [{"name": "A", "value": 3}],
+                        [{"name": "A", "value": ""}, {"name": "A", "value": "x"}]):
+            with self.assertRaises(ValueError):
+                await app.repo_env(REPO, entries)
+        outside = self.root / "outside"
+        outside.write_text("CANARY=safe\n")
+        path = self.repo / ".env"
+        path.symlink_to(outside)
+        with self.assertRaises(OSError):
+            await app.repo_env(REPO)
+        with self.assertRaises(OSError):
+            await app.repo_env(REPO, [])
+        self.assertEqual(outside.read_text(), "CANARY=safe\n")
+        path.unlink()
+        path.write_text("TOKEN=example\n")
+        self.git(self.repo, "add", ".env")
+        with self.assertRaisesRegex(ValueError, "Git index"):
+            await app.repo_env(REPO, [])
+        self.git(self.repo, "reset", "HEAD", "--", ".env")
+        (self.repo / ".gitignore").write_text("!.env\n")
+        with self.assertRaisesRegex(ValueError, "Git does not ignore"):
+            await app.repo_env(REPO, [])
+        self.assertEqual(path.read_text(), "TOKEN=example\n")
+        exclude = self.repo / ".git/info/exclude"
+        exclude.unlink()
+        exclude.symlink_to(outside)
+        with self.assertRaises(OSError):
+            await app.repo_env(REPO, [])
+        self.assertEqual(outside.read_text(), "CANARY=safe\n")
+
+    async def test_repo_env_parser_handles_existing_dotenv_without_evaluation(self):
+        from symphony.runner import parse_repo_env
+
+        data = r"""# local settings
+export TOKEN = bare#value  # comment
+SINGLE='escaped\' quote'
+DOUBLE="two
+lines" # comment
+RAW=$(printf secret)
+EMPTY= # comment
+"""
+        self.assertEqual(parse_repo_env(data), {
+            "TOKEN": "bare#value", "SINGLE": "escaped' quote", "DOUBLE": "two\nlines",
+            "RAW": "$(printf secret)", "EMPTY": "",
+        })
+
     async def test_coordinator_secrets_and_custom_mcp_are_private_and_reload(self):
         from symphony.execution import redact, redact_value
 
@@ -4009,6 +4116,34 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 
 
 class ChatHttpTests(unittest.TestCase):
+    def test_repo_env_http_validates_origin_body_and_scope_parameter(self):
+        app = SimpleNamespace(repo_env=AsyncMock(return_value={"entries": []}))
+
+        def post(raw, origin="https://symphony.tail"):
+            handler = self.get_handler("/api/repo-env")
+            handler.server.app = app
+            handler.headers["Content-Length"] = str(len(raw))
+            handler.headers["Content-Type"] = "application/json"
+            handler.headers["Host"] = "symphony.tail"
+            handler.headers["Origin"] = origin
+            handler.headers["X-Symphony"] = "1"
+            handler.rfile = BytesIO(raw)
+            with patch.object(Handler, "run_async", side_effect=asyncio.run):
+                handler.do_POST()
+            return handler.send_response.call_args.args[0]
+
+        good = b'{"repo":"owner/repo","entries":[]}'
+        self.assertEqual(post(good, origin="https://evil.example"), 403)
+        self.assertEqual(post(b"{" + b"x" * (128 * 1024)), 400)
+        self.assertEqual(post(b'{"repo":"owner/repo","entries":null}'), 400)
+        app.repo_env.assert_not_called()
+        self.assertEqual(post(good), 200)
+        app.repo_env.assert_awaited_once_with("owner/repo", [])
+        handler = self.get_handler("/api/repo-env?repo=a/b&repo=c/d")
+        handler.server.app = app
+        handler.do_GET()
+        handler.send_response.assert_called_once_with(400)
+
     def test_walkthrough_http_serves_bounded_ranges(self):
         media = WEBM_HEADER + b"123456789"
         checks = [(None, 200, media, None), ("bytes=2-5", 206, media[2:6], "bytes 2-5/13"),

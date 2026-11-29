@@ -24,6 +24,11 @@ const commandList = byId("command-list");
 const interrupt = byId("interrupt");
 const configButton = byId("config-open");
 const configDialog = byId("config-dialog");
+const repoEnvButton = byId("repo-env-open");
+const repoEnvDialog = byId("repo-env-dialog");
+const repoEnvRows = new Map();
+let repoEnvSequence = 0;
+let repoEnvRequest = null;
 const configControlStatus = byId("config-control-status");
 const configControlActive = byId("config-control-active");
 const configControlPause = byId("config-control-pause");
@@ -755,6 +760,166 @@ function openConfig() {
 function closeConfig() {
   if (configDialog.open) configDialog.close();
 }
+
+function renderRepoEnvButton() {
+  if (repoEnvButton) repoEnvButton.hidden = !selectedRepo;
+}
+
+function setRepoEnvFeedback(text, error = false) {
+  const feedback = byId("repo-env-feedback");
+  feedback.textContent = text;
+  feedback.dataset.error = error ? "true" : "";
+}
+
+function addRepoEnvRow(name = "", initialValue = "") {
+  const row = element("div", "", "repo-env-entry");
+  const nameField = element("div", "", "repo-env-field");
+  const valueField = element("div", "", "repo-env-field");
+  const nameLabel = element("label", "Variable name");
+  const valueLabel = element("label", "Value");
+  const key = element("input");
+  const masked = element("input");
+  const revealed = element("textarea");
+  const id = ++repoEnvSequence;
+  key.id = "repo-env-name-" + id;
+  key.required = true;
+  key.autocomplete = "off";
+  key.spellcheck = false;
+  nameLabel.htmlFor = key.id;
+  key.value = name;
+  key.addEventListener("input", () => {
+    key.removeAttribute("aria-invalid");
+    key.removeAttribute("aria-describedby");
+    setRepoEnvFeedback("");
+  });
+  masked.id = "repo-env-value-" + id;
+  masked.type = "password";
+  masked.autocomplete = "new-password";
+  revealed.id = "repo-env-revealed-" + id;
+  revealed.rows = 3;
+  revealed.spellcheck = false;
+  const actions = element("div", "", "repo-env-row-actions");
+  const toggle = element("button", "Show value");
+  const remove = element("button", "Remove variable");
+  toggle.type = remove.type = "button";
+  let value = initialValue;
+  const display = (show) => {
+    masked.hidden = show;
+    revealed.hidden = !show;
+    toggle.textContent = show ? "Hide value" : "Show value";
+    valueLabel.htmlFor = show ? revealed.id : masked.id;
+    if (show) {
+      revealed.value = value;
+      masked.value = "";
+    } else {
+      masked.readOnly = /[\r\n]/.test(value);
+      masked.value = masked.readOnly ? "••••••••" : value;
+      revealed.value = "";
+    }
+  };
+  masked.addEventListener("input", () => { value = masked.value; });
+  revealed.addEventListener("input", () => { value = revealed.value; });
+  toggle.addEventListener("click", () => display(revealed.hidden));
+  remove.addEventListener("click", () => {
+    const next = row.nextElementSibling || row.previousElementSibling;
+    repoEnvRows.delete(row);
+    row.remove();
+    (repoEnvRows.get(next)?.key || byId("repo-env-add")).focus();
+  });
+  display(false);
+  nameField.append(nameLabel, key);
+  valueField.append(valueLabel, masked, revealed);
+  actions.append(toggle, remove);
+  row.append(nameField, valueField, actions);
+  repoEnvRows.set(row, {key, value: () => value});
+  byId("repo-env-rows").append(row);
+  return key;
+}
+
+function setRepoEnvBusy(busy, canSave = true) {
+  const rows = byId("repo-env-rows");
+  for (const control of rows.querySelectorAll("input, textarea, button")) control.disabled = busy;
+  byId("repo-env-add").disabled = busy || !canSave;
+  byId("repo-env-save").disabled = busy || !canSave;
+  const form = byId("repo-env-form");
+  form.setAttribute("aria-busy", String(busy));
+}
+
+repoEnvButton?.addEventListener("click", async () => {
+  if (!selectedRepo || repoEnvDialog.open) return;
+  const repo = selectedRepo;
+  const request = new AbortController();
+  repoEnvRequest = request;
+  repoEnvDialog.dataset.repo = repo;
+  byId("repo-env-title").textContent = repo + " .env";
+  setRepoEnvFeedback("Loading .env…");
+  setRepoEnvBusy(true);
+  repoEnvDialog.showModal();
+  try {
+    const data = await api("/api/repo-env?repo=" + encodeURIComponent(repo), {
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(55000)]),
+    });
+    if (request !== repoEnvRequest || !repoEnvDialog.open) return;
+    for (const entry of data.entries) addRepoEnvRow(entry.name, entry.value);
+    setRepoEnvBusy(false);
+    setRepoEnvFeedback("");
+    if (document.activeElement === byId("repo-env-cancel")) {
+      (repoEnvRows.values().next().value?.key || byId("repo-env-add")).focus();
+    }
+  } catch (error) {
+    if (request !== repoEnvRequest || !repoEnvDialog.open) return;
+    setRepoEnvBusy(false, false);
+    setRepoEnvFeedback(error.message, true);
+  }
+});
+
+byId("repo-env-add")?.addEventListener("click", () => addRepoEnvRow().focus());
+byId("repo-env-cancel")?.addEventListener("click", () => repoEnvDialog.close());
+repoEnvDialog?.addEventListener("close", () => {
+  repoEnvRequest?.abort();
+  repoEnvRequest = null;
+  repoEnvRows.clear();
+  byId("repo-env-rows").replaceChildren();
+  delete repoEnvDialog.dataset.repo;
+  repoEnvButton.focus({preventScroll: true});
+  maybeAutoReload();
+});
+
+byId("repo-env-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (byId("repo-env-save").disabled) return;
+  const entries = [];
+  const names = new Set();
+  for (const {key, value} of repoEnvRows.values()) {
+    const name = key.value;
+    const valid = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+    if (!valid || names.has(name)) {
+      setRepoEnvFeedback(valid ? "Use each variable name once" : "Enter a valid variable name", true);
+      key.setAttribute("aria-invalid", "true");
+      key.setAttribute("aria-describedby", "repo-env-feedback");
+      key.focus();
+      return;
+    }
+    names.add(name);
+    entries.push({name, value: value()});
+  }
+  const request = repoEnvRequest;
+  setRepoEnvBusy(true);
+  setRepoEnvFeedback("Saving .env…");
+  try {
+    await api("/api/repo-env", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      body: JSON.stringify({repo: repoEnvDialog.dataset.repo, entries}),
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(55000)]),
+    });
+    if (request === repoEnvRequest && repoEnvDialog.open) repoEnvDialog.close();
+  } catch (error) {
+    if (request !== repoEnvRequest || !repoEnvDialog.open) return;
+    setRepoEnvFeedback(error.message, true);
+    setRepoEnvBusy(false);
+  }
+});
 
 function issueDeadline(value, today) {
   if (!value) return null;
@@ -2023,6 +2188,7 @@ function selectProject(project) {
   renderProjectIndicators();
   syncProjectChipOrder();
   renderRepoButtons(repoButtons, selectedRepo || "");
+  renderRepoEnvButton();
   renderPanes();
   restorePaneScroll(project);
   if (switchedRepo) wakePoll();
@@ -3200,6 +3366,7 @@ async function poll() {
       if (!draftHydrated && !messageField.value) restoreRepoDraft(selectedRepo);
       draftHydrated = true;
     }
+    renderRepoEnvButton();
     for (const item of state.messages) {
       if (item.repo !== undefined && item.repo !== activeRepo) continue;
       queueMessage(item);

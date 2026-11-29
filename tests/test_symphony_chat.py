@@ -9,7 +9,7 @@ import shutil
 import threading
 import time
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from symphony.issue_details import markdown
 
@@ -42,6 +42,7 @@ class ChatBrowserTests(unittest.TestCase):
             cls.browser = cls.playwright.chromium.launch(
                 headless=True,
                 args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+                timeout=10000,
             )
         except Exception as error:  # pragma: no cover - environment-dependent skip.
             if cls.playwright is not None:
@@ -91,6 +92,68 @@ class ChatBrowserTests(unittest.TestCase):
           issueCache.set("", projects.flatMap(([, rows]) => rows));
           renderPanes();
         }""", {"projects": projects, "taskRows": list(tasks)})
+
+    def test_repo_env_editor_masks_saves_and_restores_after_reload(self):
+        page = self.page
+        page.set_default_timeout(5000)
+        entries = [{"name": "BEFORE", "value": "first line\nsecond line"}]
+        writes = []
+        project = {"id": "project-a", "name": "Project A", "repo": "owner/project", "issues": []}
+
+        def respond(route):
+            url = urlsplit(route.request.url)
+            if url.path == "/api/repo-env":
+                if route.request.method == "POST":
+                    writes.append(route.request.post_data_json)
+                    entries[:] = writes[-1]["entries"]
+                else:
+                    self.assertEqual(parse_qs(url.query), {"repo": ["owner/project"]})
+                return route.fulfill(json={"repo": "owner/project", "entries": entries})
+            if url.path == "/api/state":
+                query = parse_qs(url.query)
+                repo = "owner/project" if query.get("project") == ["project-a"] else ""
+                return route.fulfill(json={
+                    "repo": repo, "projects": [project], "issueRevision": "fixture",
+                    "messages": [], "stream": "", "tasks": [], "signedIn": True,
+                })
+            if url.path in {"/", "/app.js", "/issue.js", "/panes.js", "/style.css"}:
+                return route.fulfill(path=ROOT / (url.path.lstrip("/") or "index.html"))
+            route.fulfill(status=404)
+
+        page.route("http://symphony.test/**", respond)
+        page.goto("http://symphony.test/", timeout=10000)
+        button = page.get_by_role("button", name=".env", exact=True)
+        self.assertTrue(button.is_hidden())
+        page.get_by_role("tab", name="Project A").click()
+        button.click()
+        dialog = page.get_by_role("dialog", name="owner/project .env")
+        key = dialog.get_by_label("Variable name")
+        self.assertEqual(key.input_value(), "BEFORE")
+        self.assertEqual(dialog.get_by_label("Value").get_attribute("type"), "password")
+        dialog.get_by_role("button", name="Show value").click()
+        self.assertEqual(dialog.get_by_label("Value").input_value(), "first line\nsecond line")
+        dialog.get_by_role("button", name="Remove variable").click()
+        dialog.get_by_role("button", name="Add variable").click()
+        key.fill("bad-name")
+        dialog.get_by_role("button", name="Save", exact=True).click()
+        self.assertEqual(key.get_attribute("aria-invalid"), "true")
+        self.assertFalse(writes)
+        key.fill("TOKEN")
+        dialog.get_by_label("Value").fill("updated-token-fixture")
+        dialog.get_by_role("button", name="Save", exact=True).click()
+        dialog.wait_for(state="hidden")
+        self.assertEqual(writes, [{"repo": "owner/project", "entries": entries}])
+        self.assertEqual(page.evaluate("document.activeElement.id"), "repo-env-open")
+        page.reload(timeout=10000)
+        button.click()
+        self.assertEqual(key.input_value(), "TOKEN")
+        self.assertEqual(dialog.get_by_label("Value").get_attribute("type"), "password")
+        dialog.get_by_role("button", name="Show value").click()
+        self.assertEqual(dialog.get_by_label("Value").input_value(), "updated-token-fixture")
+        page.keyboard.press("Escape")
+        dialog.wait_for(state="hidden")
+        page.get_by_role("tab", name="All repositories").click()
+        button.wait_for(state="hidden")
 
     def test_preview_button_opens_issue_at_walkthrough_and_preserves_video_on_refresh(self):
         self.page.set_default_timeout(5000)

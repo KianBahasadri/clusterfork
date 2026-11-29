@@ -2158,7 +2158,7 @@ class Antigravity:
         try:
             async with asyncio.timeout(timeout):
                 async for raw in process.stdout:
-                    log.write(raw)
+                    log.write(redact(raw.decode(errors="replace")).encode())
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line.startswith("{"):
                         continue
@@ -2193,7 +2193,7 @@ class Antigravity:
             if is_usage_error(msg):
                 self.record_usage_error(msg, repo=repo, model=chosen, account_id=account_id)
                 raise UsageLimitError(msg[:1000], (result_payload or {}).get("conversation_id") or conv_id)
-            raise RuntimeError(msg[:1000] + " See worker.log.")
+            raise RuntimeError(redact(msg)[:1000] + " See worker.log.")
         self.status_wake.set()
         return chosen
 

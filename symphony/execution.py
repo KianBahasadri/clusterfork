@@ -6,7 +6,7 @@ import os
 import re
 from contextlib import suppress
 from functools import lru_cache
-from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 from .services import ISSUE_ID
 
@@ -20,6 +20,7 @@ SECRET_NAMES = {
     "LINEAR_WEBHOOK_SECRET", "LINEAR_WEBHOOK_PATH_TOKEN", "SYMPHONY_INTERNAL_TOKEN",
 }
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+DOTENV_SHELL_ESCAPES = str.maketrans({"$": "\\$", "\x60": "\\\x60"})
 _runtime_secrets = set()
 SECRET_PATTERN = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
@@ -227,17 +228,17 @@ def card_stage(issue, summary):
     }
 
 
-def write_private_text(path, text):
+def write_private_text(path, text, *, directory_fd=None):
     """Replace a file atomically without ever publishing permissive modes."""
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-        temporary = stream.name
-        try:
+    temporary = path.with_name(f".symphony-{uuid4().hex}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
-            stream.close()
-            os.replace(temporary, path)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary)
+        os.replace(temporary, path, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory_fd)
 
 
 def register_secrets(values):
@@ -245,7 +246,8 @@ def register_secrets(values):
     for value in values:
         if len(value) >= 4:
             _runtime_secrets.update(part for part in (value, *value.splitlines()) if len(part) >= 4)
-            _runtime_secrets.add(json.dumps(value, ensure_ascii=False)[1:-1])
+            quoted = json.dumps(value, ensure_ascii=False)[1:-1]
+            _runtime_secrets.update((quoted, quoted.translate(DOTENV_SHELL_ESCAPES)))
             _runtime_secrets.add(json.dumps(value)[1:-1])
 
 
