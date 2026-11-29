@@ -124,6 +124,7 @@ class ChatBrowserTests(unittest.TestCase):
         page.goto("http://symphony.test/", timeout=10000)
         button = page.get_by_role("button", name=".env", exact=True)
         self.assertTrue(button.is_hidden())
+        page.get_by_role("button", name="Show sleeping projects").click()
         page.get_by_role("tab", name="Project A").click()
         button.click()
         dialog = page.get_by_role("dialog", name="owner/project .env")
@@ -2373,7 +2374,8 @@ class ChatBrowserTests(unittest.TestCase):
 
         # Scroll repo A partway up, switch to repo B, verify repo B chat + /new command suggestion.
         self.page.evaluate("() => { chatLog.scrollTop = 120; }")
-        self.page.locator('[data-project="proj-b"]').click()
+        self.page.locator("#sleeping-projects-toggle").click(timeout=3000)
+        self.page.locator('[data-project="proj-b"]').click(timeout=3000)
         self.page.wait_for_function("document.querySelectorAll('#messages .message').length === 1")
         self.assertEqual(self.page.evaluate("""() => ({
           selected, selectedRepo,
@@ -2746,6 +2748,50 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertFalse(self.page.evaluate("() => document.getElementById('image-dialog').open"))
         self.assertTrue(self.page.evaluate("() => document.activeElement.classList.contains('message-image')"))
 
+    def test_project_chip_disclosures_keep_attention_and_selected_sleeper_visible(self):
+        self.page.evaluate("""() => {
+          workByRepo = {"owner/work": "working", "owner/wait": "waiting", "owner/error": "stopped"};
+          unreadRepos.add("owner/unread");
+          updateProjects(["work", "wait", "error", "unread", "sleep", "nap", "paused"].map(id => ({
+            id, name: id, repo: "owner/" + id, issues: [],
+            status: {name: id === "paused" ? "Paused" : "Backlog"},
+          })), true);
+        }""")
+        page = self.page
+        for group, label, ids in (("sleeping", "Sleeping 2", ["sleep", "nap"]),
+                                  ("paused", "Paused 1", ["paused"])):
+            toggle = page.locator(f"#{group}-projects-toggle")
+            caption = toggle.locator(".project-group-label")
+            members = page.locator(f"#{group}-projects-list")
+            self.assertEqual(toggle.get_attribute("aria-expanded"), "false")
+            self.assertEqual(toggle.get_attribute("aria-controls"), f"{group}-projects-list")
+            self.assertEqual(toggle.get_attribute("aria-label"), f"Show {group} projects")
+            self.assertEqual(caption.inner_text(), label)
+            self.assertTrue(members.is_hidden())
+            toggle.click(timeout=3000)
+            self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
+            self.assertEqual(toggle.get_attribute("title"), f"Hide {group} projects")
+            self.assertTrue(caption.is_hidden())
+            self.assertEqual(toggle.locator("svg use").get_attribute("href"), "#lucide-chevron-left")
+            self.assertEqual(members.get_by_role("tab").evaluate_all("tabs => tabs.map(t => t.dataset.project)"), ids)
+            toggle.click(timeout=3000)
+        self.assertEqual(page.locator("#repos > .project-chip").evaluate_all("tabs => tabs.map(t => t.dataset.project)"),
+                         ["", "work", "wait", "error", "unread"])
+
+        page.evaluate('selectProject("sleep")')  # Spotlight and saved selection use this path.
+        sleeping = page.locator('[data-project="sleep"]')
+        self.assertTrue(sleeping.is_visible())
+        self.assertEqual(sleeping.get_attribute("aria-selected"), "true")
+        sleeping.press("Alt+ArrowLeft", timeout=3000)
+        self.assertEqual(page.evaluate("selected"), "unread")
+        self.assertEqual(page.evaluate("document.activeElement.dataset.project"), "unread")
+        self.assertTrue(sleeping.is_hidden())
+        page.evaluate('workByRepo["owner/sleep"] = "working"; syncProjectChipOrder()')
+        self.assertTrue(sleeping.is_visible())
+        self.assertEqual(sleeping.get_attribute("data-chip-group"), "active")
+        self.assertEqual(page.locator("#repos .project-group-toggle").last.get_attribute("id"),
+                         "paused-projects-toggle")
+
     def test_project_chip_drag_moves_neighbors_before_drop_and_cancels_cleanly(self):
         self.page.evaluate("""() => {
           const storage = new Map();
@@ -2755,6 +2801,7 @@ class ChatBrowserTests(unittest.TestCase):
           }});
           updateProjects(["alpha", "beta", "gamma"].map(id => ({id, name: id, repo: "owner/" + id, issues: []})), true);
         }""")
+        self.page.locator("#sleeping-projects-toggle").click(timeout=3000)
         alpha = self.page.locator('[data-project="alpha"]')
         beta = self.page.locator('[data-project="beta"]')
         origin = alpha.bounding_box(timeout=2000)

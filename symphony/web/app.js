@@ -92,7 +92,7 @@ let issueCache = new Map();
 let projectCache = new Map();
 let projectRepos = new Map();
 let currentProjects = [];
-let pausedProjectsOpen = false;
+const projectGroupsOpen = {sleeping: false, paused: false};
 let projectDrag = null;
 let suppressProjectClick = false;
 const PROJECT_ORDER_KEY = "symphony.projectOrder";
@@ -1683,7 +1683,7 @@ function renderProjectIndicators() {
     if (unread && tab.dataset.paused === "true") pausedHasUnread = true;
   }
   const toggle = byId("paused-projects-toggle");
-  if (toggle) toggle.toggleAttribute("data-unread", !pausedProjectsOpen && pausedHasUnread);
+  if (toggle) toggle.toggleAttribute("data-unread", !projectGroupsOpen.paused && pausedHasUnread);
 }
 
 function repoForProject(project = selected) {
@@ -2010,7 +2010,7 @@ function buildAllRepositoriesTab() {
 }
 
 function projectChipGroup(tab) {
-  return projectTabs().filter((chip) => chip.dataset.project && chip.dataset.paused === tab.dataset.paused);
+  return visibleProjectTabs().filter((chip) => chip.dataset.chipGroup === tab.dataset.chipGroup);
 }
 
 function orderWithChipAt(tabs, source, index) {
@@ -2021,9 +2021,8 @@ function orderWithChipAt(tabs, source, index) {
 
 function saveChipOrder(tabs, source, index) {
   const order = orderWithChipAt(tabs, source, index);
-  const other = projectTabs().filter((tab) => tab.dataset.project && tab.dataset.paused !== source.dataset.paused);
-  saveProjectOrder((source.dataset.paused ? [...other, ...order] : [...order, ...other])
-    .map((tab) => tab.dataset.project));
+  saveProjectOrder(projectTabs().filter((tab) => tab.dataset.project)
+    .map((tab) => (tabs.includes(tab) ? order.shift() : tab).dataset.project));
   renderProjectChips();
   syncProjectTabSelection();
   renderProjectIndicators();
@@ -2032,6 +2031,10 @@ function saveChipOrder(tabs, source, index) {
 function startProjectDrag(event, source) {
   endProjectDrag();
   const tabs = projectChipGroup(source);
+  if (tabs.length < 2) {
+    event.preventDefault();
+    return;
+  }
   for (const tab of tabs) tab.getAnimations?.().forEach((animation) => animation.cancel());
   const bounds = repos.getBoundingClientRect();
   const sourceBounds = source.getBoundingClientRect();
@@ -2047,7 +2050,7 @@ function startProjectDrag(event, source) {
     }),
   };
   suppressProjectClick = true;
-  repos.dataset.dragGroup = source.dataset.paused ? "paused" : "active";
+  repos.dataset.dragGroup = source.dataset.chipGroup;
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", source.dataset.project);
@@ -2098,7 +2101,7 @@ function endProjectDrag(commit = false) {
   }
 }
 
-function buildProjectTab(project, index, paused) {
+function buildProjectTab(project, index, group) {
   const tab = element("button", "", "project-chip");
   const label = projectLabel(project);
   const indicator = element("span", "", "project-status");
@@ -2112,7 +2115,8 @@ function buildProjectTab(project, index, paused) {
   tab.setAttribute("aria-keyshortcuts", "Shift+ArrowLeft Shift+ArrowRight");
   tab.dataset.project = project.id;
   tab.dataset.repo = project.repo || "";
-  if (paused) tab.dataset.paused = "true";
+  tab.dataset.chipGroup = group;
+  if (group === "paused") tab.dataset.paused = "true";
   tab.draggable = true;
   tab.addEventListener("click", () => {
     if (suppressProjectClick) return;
@@ -2124,14 +2128,23 @@ function buildProjectTab(project, index, paused) {
 }
 
 function orderedProjects() {
-  return typeof orderProjects === "function"
+  const ordered = typeof orderProjects === "function"
     ? orderProjects(currentProjects, loadProjectOrder())
     : {active: currentProjects, paused: []};
+  const active = [];
+  const sleeping = [];
+  for (const project of ordered.active) {
+    const group = chipAttentionState(project).status === "idle" && !unreadRepos.has(project.repo)
+      ? sleeping : active;
+    group.push(project);
+  }
+  return {active, sleeping, paused: ordered.paused};
 }
 
 function projectChipOrderKey(ordered) {
   return JSON.stringify([
     ordered.active.map((project) => project.id),
+    ordered.sleeping.map((project) => project.id),
     ordered.paused.map((project) => project.id),
   ]);
 }
@@ -2162,47 +2175,61 @@ function syncProjectChipOrder() {
   renderProjectIndicators();
 }
 
+function syncProjectGroup(group, toggle = byId(`${group}-projects-toggle`), list = byId(`${group}-projects-list`)) {
+  const label = toggle?.querySelector(".project-group-label");
+  if (!label || !list) return;
+  const open = projectGroupsOpen[group];
+  const title = `${open ? "Hide" : "Show"} ${group} projects`;
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.setAttribute("aria-label", title);
+  toggle.title = title;
+  label.hidden = open;
+  for (const tab of list.children) {
+    tab.hidden = !open && !(group === "sleeping" && tab.dataset.project === selected);
+  }
+  list.hidden = Array.from(list.children).every((tab) => tab.hidden);
+}
+
 function renderProjectChips() {
   endProjectDrag();
   const focusedProject = repos.contains(document.activeElement)
     ? document.activeElement?.dataset?.project : null;
-  const focusedPausedToggle = document.activeElement?.id === "paused-projects-toggle";
+  const focusedToggle = document.activeElement?.matches?.(".project-group-toggle")
+    ? document.activeElement.id : "";
   const ordered = orderedProjects();
   renderedChipOrderKey = projectChipOrderKey(ordered);
-  const {active, paused} = ordered;
-  if (paused.some((project) => project.id === selected)) pausedProjectsOpen = true;
+  const {active, sleeping, paused} = ordered;
   const nodes = [buildAllRepositoriesTab()];
   let index = 0;
-  for (const project of active) nodes.push(buildProjectTab(project, index++, false));
-  if (paused.length) {
-    const section = element("div", "", "paused-projects-section");
-    section.style.order = active.length + 1;
-    const toggle = element("button", "", "paused-projects-toggle");
-    toggle.id = "paused-projects-toggle";
+  for (const project of active) nodes.push(buildProjectTab(project, index++, "active"));
+  for (const [group, projects] of [["sleeping", sleeping], ["paused", paused]]) {
+    if (!projects.length) continue;
+    const section = element("div", "", "project-group-section");
+    section.style.order = nodes.length;
+    const toggle = element("button", "", "project-group-toggle");
+    toggle.id = `${group}-projects-toggle`;
     toggle.type = "button";
-    toggle.setAttribute("aria-expanded", String(pausedProjectsOpen));
-    toggle.setAttribute("aria-controls", "paused-projects-list");
-    toggle.title = pausedProjectsOpen ? "Hide paused projects" : "Show paused projects";
-    toggle.append(element("span", "Paused " + paused.length), icon("chevron-left"));
-    const list = element("div", "", "paused-projects-list");
-    list.id = "paused-projects-list";
-    list.hidden = !pausedProjectsOpen;
-    for (const project of paused) list.append(buildProjectTab(project, index++, true));
+    const list = element("div", "", "project-group-list");
+    list.id = `${group}-projects-list`;
+    toggle.setAttribute("aria-controls", list.id);
+    const label = group === "paused" ? "Paused" : "Sleeping";
+    toggle.append(element("span", `${label} ${projects.length}`, "project-group-label"), icon("chevron-left"));
+    for (const project of projects) list.append(buildProjectTab(project, index++, group));
+    syncProjectGroup(group, toggle, list);
     toggle.addEventListener("click", () => {
-      pausedProjectsOpen = !pausedProjectsOpen;
-      toggle.setAttribute("aria-expanded", String(pausedProjectsOpen));
-      toggle.title = pausedProjectsOpen ? "Hide paused projects" : "Show paused projects";
-      list.hidden = !pausedProjectsOpen;
+      projectGroupsOpen[group] = !projectGroupsOpen[group];
+      syncProjectGroup(group, toggle, list);
       renderProjectIndicators();
     });
     section.append(toggle, list);
     nodes.push(section);
   }
   repos.replaceChildren(...nodes);
-  if (focusedPausedToggle) {
-    byId("paused-projects-toggle")?.focus({preventScroll: true});
+  if (focusedToggle) {
+    (byId(focusedToggle) || repos.querySelector('[aria-selected="true"]') || nodes[0]).focus({preventScroll: true});
   } else if (focusedProject != null) {
-    projectTabs().find((tab) => tab.dataset.project === focusedProject)?.focus({preventScroll: true});
+    const tab = projectTabs().find((chip) => chip.dataset.project === focusedProject);
+    (tab?.hidden ? byId(`${tab.dataset.chipGroup}-projects-toggle`) : tab)?.focus({preventScroll: true});
   }
 }
 
@@ -2252,14 +2279,10 @@ function selectProject(project) {
     if (!draftHydrated && !messageField.value) restoreRepoDraft(nextRepo);
     draftHydrated = true;
   }
-  if (currentProjects.some((item) => item.id === project && typeof isPausedProject === "function" && isPausedProject(item))
-      && !pausedProjectsOpen) {
-    pausedProjectsOpen = true;
-    const toggle = byId("paused-projects-toggle");
-    const list = byId("paused-projects-list");
-    if (toggle) toggle.setAttribute("aria-expanded", "true");
-    if (list) list.hidden = false;
-  }
+  const tab = projectTabs().find((chip) => chip.dataset.project === project);
+  if (tab?.dataset.chipGroup === "paused") projectGroupsOpen.paused = true;
+  syncProjectGroup("paused");
+  syncProjectGroup("sleeping");
   syncProjectTabSelection();
   renderProjectIndicators();
   syncProjectChipOrder();
@@ -3605,7 +3628,8 @@ repos.addEventListener("drop", (event) => {
 });
 
 repos.addEventListener("keydown", (event) => {
-  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  if (event.altKey || event.ctrlKey || event.metaKey
+      || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
   const tabs = visibleProjectTabs();
   if (!tabs.length) return;
   const current = tabs.indexOf(event.target);
@@ -4305,7 +4329,9 @@ function stepSelectedProject(direction) {
   const currentIndex = tabs.findIndex((tab) => tab.dataset.project === selected);
   const base = currentIndex >= 0 ? currentIndex : 0;
   const nextIndex = (base + direction + tabs.length) % tabs.length;
+  const inProjectBar = repos.contains(document.activeElement);
   selectProject(tabs[nextIndex].dataset.project || "");
+  if (inProjectBar) repos.querySelector('[aria-selected="true"]')?.focus({preventScroll: true});
 }
 
 function runShortcutAction(id) {

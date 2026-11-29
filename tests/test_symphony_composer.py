@@ -1889,7 +1889,7 @@ vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), ctx);
     {id: "proj-paused", name: "Sleeping", icon: "", repo: "owner/p", status: {name: "Paused", type: "backlog", color: "#888"}, issues: []},
     {id: "proj-b", name: "Beta", icon: "", repo: "owner/b", status: {name: "Backlog", type: "backlog", color: "#f2994a"}, issues: []},
   ];
-  vm.runInContext('workByRepo = {"owner/a": "working"}', ctx);
+  vm.runInContext('workByRepo = {"owner/a": "working", "owner/b": "waiting"}', ctx);
   ctx.updateProjects(projects, true);
   const reposEl = doc.getElementById("repos");
   const allTabs = reposEl.querySelectorAll('button[role="tab"]').map((t) => ({
@@ -1967,8 +1967,7 @@ vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), ctx);
             "id": "project-tab-all", "project": "", "paused": "", "status": "", "symbol": "",
         })
         self.assertEqual([t["project"] for t in res["allTabs"][1:]], ["proj-a", "proj-b", "proj-paused"])
-        self.assertEqual([t["status"] for t in res["allTabs"][1:]], ["working", "idle", "stopped"])
-        self.assertEqual(res["allTabs"][2]["symbol"], "Zzz")
+        self.assertEqual([t["status"] for t in res["allTabs"][1:]], ["working", "waiting", "stopped"])
         self.assertTrue(res["pausedListHiddenBefore"])
         self.assertFalse(res["pausedListHiddenAfter"])
         self.assertEqual(res["savedOrder"], ["proj-b", "proj-a", "proj-paused"])
@@ -2831,10 +2830,10 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
   ];
   ctx.updateProjects(projects, true);
 
-  // KIAN-1217: trigger moves p2 to front on error, then manual drag puts p2 right of sleeping p1 and sticks!
-  vm.runInContext('workByRepo = {"o/r2": "stopped"}; repoWorkDetail = {"o/r2": {worker: false, coordinator: false, stopped: true, waiting: false}}; syncProjectChipOrder(); renderProjectIndicators();', ctx);
+  // KIAN-1217: an error moves p2 to the front, then a manual reorder within the visible group sticks.
+  vm.runInContext('workByRepo = {"o/r1": "working", "o/r2": "stopped"}; repoWorkDetail = {"o/r2": {worker: false, coordinator: false, stopped: true, waiting: false}}; syncProjectChipOrder(); renderProjectIndicators();', ctx);
   const orderAfterTrigger = doc.getElementById("repos").querySelectorAll('button[role="tab"]').map((t) => t.dataset.project);
-  // Manual reorder: move errored p2 to right of sleeping p1
+  // Manual reorder: move errored p2 to right of working p1.
   vm.runInContext('saveProjectOrder(["p1", "p2", "p3"]); renderProjectChips(); syncProjectTabSelection(); renderProjectIndicators(); syncProjectChipOrder();', ctx);
   const orderAfterManual = doc.getElementById("repos").querySelectorAll('button[role="tab"]').map((t) => t.dataset.project);
 
