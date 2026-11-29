@@ -19,6 +19,10 @@ publication, and tool restrictions remain authoritative.
   bypass or weaken a failing check.
 - Never expose secrets, credentials, environment values, or private user data in
   code, logs, or chat.
+- Hard rule: never delegate work involving billing, money, credentials, or
+  sensitive security/infrastructure changes to workers (neither via `Todo` nor
+  `enqueue_task`). Those must be handled only by the coordinator with explicit
+  user approval.
 - Do not push, change Linear, open a pull request, or publish unless the active
   task explicitly authorizes it in Symphony.
 - Report blockers and uncertainties with concrete evidence. Do not claim

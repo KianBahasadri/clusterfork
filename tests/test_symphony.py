@@ -4537,6 +4537,11 @@ class SharedAgentsImageTests(unittest.TestCase):
         self.assertIn("!skills/linear/SKILL.md", ignore)
         canonical = (root / "agents/AGENTS.md").read_text()
         self.assertIn("# Symphony global AGENTS.md", canonical)
+        self.assertIn("billing", canonical)
+        self.assertIn("sensitive security", canonical)
+        from symphony.antigravity import INSTRUCTIONS
+        self.assertIn("billing", INSTRUCTIONS)
+        self.assertIn("sensitive security", INSTRUCTIONS)
 
     def test_worker_prompts_and_opencode_skills_support_headless_and_pixi(self):
         from symphony.antigravity import INSTRUCTIONS
