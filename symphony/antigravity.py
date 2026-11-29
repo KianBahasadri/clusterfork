@@ -20,10 +20,13 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .execution import redact
 from .services import stop_process
 from .runner import BusyError
 
 
+LINEAR_MCP_URL = "https://mcp.linear.app/mcp"
+LINEAR_SKILL_SOURCE = Path(__file__).resolve().parents[1] / "skills" / "linear"
 DEFAULT_CHAT_MODEL = "gemini-4-neon-high"
 ESCALATION_MODEL = "gemini-4-hydrogen-high"
 LOGIN_MODEL = "gemini-4-hydrogen-low"
@@ -64,9 +67,10 @@ How Symphony executes work:
 - For ad-hoc work in chat (e.g. "go fix X", "implement option B"), call enqueue_task(repo, prompt, title) with a crisp, self-contained task prompt naming the relevant files/symbols you verified, then end your turn so the Flash worker handles bulk coding.
 - Only edit repository files directly if the user explicitly asks you to implement something yourself instead of queueing a worker.
 - When discussing architectural tradeoffs, plans, or direction A vs B, give candid, sharp engineering feedback and catch pitfalls before recommending a path.
-- Only write a Linear ## Proposed Plan via set_plan when the user asks you to draft or refine a plan.
-- For cross-repository Backlog tracking, use create_issue (requires repo, title, description, priority 1-4, and a valid team estimate; optional state defaults to Backlog). Use set_issue_state(issue_id, state) to move an issue to another workflow state.
-- Only create or move issues into Todo when the user asks, because Todo dispatches a Flash worker automatically.
+- Always use symphony.set_plan for Linear ## Proposed Plan proposals when the user asks you to draft or refine a plan.
+- Always use symphony.set_issue_state for workflow state transitions and symphony.create_issue for creating enrolled Backlog issues. create_issue enforces the priority/estimate checks and refreshes immediately; only create in Todo when the user asks, because Todo dispatches a Flash worker automatically.
+- Use the official `linear` MCP server for everything else in Linear: reading and searching issues, projects, milestones, labels, comments, relations, and editing issue fields.
+- For mutations the Linear MCP server does not expose (such as updating or deleting a project external link via entityExternalLinkUpdate), fall back to https://api.linear.app/graphql with $LINEAR_API_KEY. Never print or log the token.
 - Use worker_status and retry_task to inspect or re-queue tasks, render_diagram to show Mermaid diagrams in the UI panel, and list_repo_buttons / set_repo_button / delete_repo_button when asked to manage quick prompt buttons.
 """
 
@@ -105,8 +109,6 @@ TOOL_SPECS = {
         ("repo", "prompt", "title"),
     ),
     "list_repos": ("List enrolled Linear projects with GitHub repository links.", ()),
-    "list_issues": ("List open Linear issues for a repository.", ("repo",)),
-    "get_issue": ("Read live Linear issue details.", ("issue_id",)),
     "set_plan": ("Save or update the optional Proposed Plan section of a Linear issue.", ("issue_id", "plan")),
     "worker_status": ("List active, queued, and parked tasks and recent outcomes.", ()),
     "retry_task": ("Re-queue a parked or failed task (Linear issue ID or ADHOC-N).", ("task_id",)),
@@ -364,6 +366,7 @@ def _clip_activity_text(value, limit=ACTIVITY_FIELD_LIMIT):
         except (TypeError, ValueError):
             text = str(value)
     text = ANSI_RE.sub("", text).strip()
+    text = redact(text)
     if len(text) > limit:
         return text[:limit].rstrip() + "\n… (truncated)"
     return text
@@ -375,7 +378,7 @@ def _tool_summary(name, params):
                     "url", "Url", "issue_id", "repo", "title", "TaskId", "Action"):
             value = params.get(key)
             if isinstance(value, str) and value.strip():
-                line = value.strip().splitlines()[0]
+                line = redact(value.strip().splitlines()[0])
                 return line[:120] + ("…" if len(line) > 120 else "")
     return ""
 
@@ -459,8 +462,15 @@ class Antigravity:
     def account_home(self, account_id):
         return self.home_dir / ".symphony-accounts" / account_id
 
+    def worker_account_home(self, account_id):
+        return self.home_dir / ".symphony-worker-accounts" / (account_id or "default")
+
     def _account_token_path(self, account_id):
         return self.account_home(account_id) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+    def _worker_token_path(self, account_id):
+        return (self.worker_account_home(account_id) / ".gemini" / "antigravity-cli"
+                / "antigravity-oauth-token")
 
     def account_names(self):
         raw = self.runner.setting(ACCOUNT_NAMES_KEY)
@@ -530,7 +540,7 @@ class Antigravity:
         if account_id:
             self.account_in_flight[account_id] = self.account_in_flight.get(account_id, 0) + 1
 
-    def _end_account_use(self, account_id):
+    def _end_account_use(self, account_id, token_path=None):
         if not account_id:
             return
         remaining = self.account_in_flight.get(account_id, 0) - 1
@@ -538,7 +548,7 @@ class Antigravity:
             self.account_in_flight[account_id] = remaining
         else:
             self.account_in_flight.pop(account_id, None)
-            self._sync_account_token(account_id)
+            self._sync_account_token(account_id, token_path)
 
     @staticmethod
     def _ensure_symlink(link, target):
@@ -554,6 +564,13 @@ class Antigravity:
                 link.unlink()
         link.symlink_to(target)
 
+    def install_skills(self):
+        if LINEAR_SKILL_SOURCE.is_dir():
+            self._ensure_symlink(
+                self.home_dir / ".gemini" / "antigravity-cli" / "skills" / "linear",
+                LINEAR_SKILL_SOURCE,
+            )
+
     def _prepare_account_home(self, account_id):
         self.install_mcp_config()
         shared_brain = self.home_dir / ".gemini" / "antigravity-cli" / "brain"
@@ -562,16 +579,47 @@ class Antigravity:
         (acct_home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
         (acct_home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
         self._ensure_symlink(acct_home / ".gemini" / "antigravity-cli" / "brain", shared_brain)
+        self._ensure_symlink(
+            acct_home / ".gemini" / "antigravity-cli" / "skills",
+            self.home_dir / ".gemini" / "antigravity-cli" / "skills",
+        )
         self._ensure_symlink(acct_home / ".gemini" / "config" / "mcp_config.json", self.mcp_config_path)
         token_path = self._account_token_path(account_id)
         if account_id in self.accounts and (not token_path.exists() or not self.account_busy(account_id)):
             self._write_private_json(token_path, self.accounts[account_id]["token"])
         return acct_home
 
-    def _sync_account_token(self, account_id):
+    def _prepare_worker_home(self, account_id):
+        shared_brain = self.home_dir / ".gemini" / "antigravity-cli" / "brain"
+        shared_brain.mkdir(parents=True, exist_ok=True)
+        worker_home = self.worker_account_home(account_id)
+        (worker_home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        self._ensure_symlink(worker_home / ".gemini" / "antigravity-cli" / "brain", shared_brain)
+        mcp_config = worker_home / ".gemini" / "config" / "mcp_config.json"
+        with suppress(OSError):
+            mcp_config.unlink(missing_ok=True)
+        skills = worker_home / ".gemini" / "antigravity-cli" / "skills"
+        if skills.is_symlink() or skills.is_file():
+            with suppress(OSError):
+                skills.unlink(missing_ok=True)
+        elif skills.is_dir():
+            with suppress(OSError):
+                shutil.rmtree(skills)
+        data = (self.accounts.get(account_id) or {}).get("token") if account_id else None
+        if data is None:
+            data = self._read_token_data(self.token_path)
+        token_path = self._worker_token_path(account_id)
+        if data:
+            self._write_private_json(token_path, data)
+        else:
+            with suppress(OSError):
+                token_path.unlink(missing_ok=True)
+        return worker_home
+
+    def _sync_account_token(self, account_id, token_path=None):
         if account_id not in self.accounts:
             return
-        data = self._read_token_data(self._account_token_path(account_id))
+        data = self._read_token_data(token_path or self._account_token_path(account_id))
         if not data or not _has_stored_token(data):
             return
         entry = self.accounts[account_id]
@@ -788,6 +836,8 @@ class Antigravity:
         env = {key: value for key, value in os.environ.items() if key not in strip}
         if home_override is not None:
             home = Path(home_override)
+        elif worker:
+            home = self._prepare_worker_home(account_id)
         elif account_id and account_id in self.accounts:
             home = self._prepare_account_home(account_id)
         else:
@@ -823,11 +873,17 @@ class Antigravity:
             "command": sys.executable,
             "args": ["-m", "symphony.mcp_bridge"],
         }
+        linear_key = os.environ.get("LINEAR_API_KEY", "").strip()
+        if linear_key:
+            servers["linear"] = {
+                "serverUrl": LINEAR_MCP_URL,
+                "headers": {"Authorization": f"Bearer {linear_key}"},
+            }
+        else:
+            servers.pop("linear", None)
         existing["mcpServers"] = servers
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
+        self._write_private_json(path, existing)
+        self.install_skills()
 
     def _read_token_data(self, path=None):
         path = path or self.token_path
@@ -875,6 +931,7 @@ class Antigravity:
     async def connect(self):
         self.home_dir.mkdir(parents=True, exist_ok=True)
         self.install_mcp_config()
+        self.install_skills()
         self._load_accounts()
         self.read_account()
         self.ready = True
@@ -1244,6 +1301,7 @@ class Antigravity:
         self.accounts.pop(removed, None)
         if removed:
             shutil.rmtree(self.account_home(removed), ignore_errors=True)
+            shutil.rmtree(self.worker_account_home(removed), ignore_errors=True)
             names = self.account_names()
             if removed in names:
                 names.pop(removed, None)
@@ -1279,7 +1337,7 @@ class Antigravity:
         finally:
             if "process" in locals():
                 await stop_process(process)
-            self._end_account_use(account_id)
+            self._end_account_use(account_id, self._worker_token_path(account_id))
         if process.returncode:
             return
         parsed = {}
@@ -1873,7 +1931,7 @@ class Antigravity:
                 conv_id = error.conversation_id
                 failure = error
             finally:
-                self._end_account_use(chosen_account)
+                self._end_account_use(chosen_account, self._worker_token_path(chosen_account))
                 self.status_wake.set()
             next_account = self._pick_available_account(
                 chosen_account, chosen, reserve=ESCALATION_QUOTA_MIN_LEFT, tried=tried,

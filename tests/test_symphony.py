@@ -29,7 +29,8 @@ from symphony.__main__ import (
 )
 from symphony.antigravity import (
     Antigravity, CREATE_ISSUE_SCHEMA, ENQUEUE_TASK_SCHEMA, ESCALATION_MODEL, INSTRUCTIONS,
-    TOOLS, TOOLS_HASH, fetch_code_assist_quota,
+    LINEAR_MCP_URL, LINEAR_SKILL_SOURCE, TOOLS, TOOLS_HASH, _clip_activity_text, _tool_summary,
+    fetch_code_assist_quota,
 )
 from symphony.execution import execution_payload
 from symphony.mcp_bridge import handle_message as mcp_handle_message
@@ -730,45 +731,185 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coord_env["LINEAR_API_KEY"], "lin-tok")
         self.assertEqual(coord_env["SYMPHONY_INTERNAL_TOKEN"], app.internal_token)
         self.assertIn(str(Path(__file__).resolve().parents[1]), coord_env["PYTHONPATH"].split(os.pathsep))
+        self.assertEqual(worker_env["HOME"], str(agy.worker_account_home("")))
+        self.assertFalse((agy.worker_account_home("") / ".gemini" / "config" / "mcp_config.json").exists())
         for secret in ("OPENAI_API_KEY", "OPENCODE_GO_API_KEY", "LINEAR_WEBHOOK_SECRET", "DISPLAY"):
             self.assertNotIn(secret, coord_env)
             self.assertNotIn(secret, worker_env)
         for secret in ("GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "SYMPHONY_INTERNAL_TOKEN"):
             self.assertNotIn(secret, worker_env)
 
-        # install_mcp_config writes 0600 JSON and preserves unrelated servers.
+        # install_mcp_config writes a private linear entry and preserves unrelated servers.
         agy.mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
         agy.mcp_config_path.write_text(json.dumps({"mcpServers": {"other": {"command": "other"}}}))
-        agy.install_mcp_config()
+        with patch.dict(os.environ, {"LINEAR_API_KEY": "lin-tok"}, clear=False):
+            agy.install_mcp_config()
+            listed = await agy.mcp_servers()
         self.assertEqual(agy.mcp_config_path.stat().st_mode & 0o777, 0o600)
         saved_cfg = json.loads(agy.mcp_config_path.read_text())
         self.assertEqual(saved_cfg["mcpServers"]["other"], {"command": "other"})
         self.assertEqual(saved_cfg["mcpServers"]["symphony"]["args"], ["-m", "symphony.mcp_bridge"])
+        self.assertEqual(saved_cfg["mcpServers"]["linear"], {
+            "serverUrl": LINEAR_MCP_URL,
+            "headers": {"Authorization": "Bearer lin-tok"},
+        })
+        self.assertIn("linear", [server["name"] for server in listed])
+        self.assertNotIn("lin-tok", json.dumps(listed))
 
-        # Tool schemas enforce strict validation.
+        # Missing or whitespace-only keys remove stale linear entries without touching others.
+        with patch.dict(os.environ, {"LINEAR_API_KEY": "   "}, clear=False):
+            agy.install_mcp_config()
+        saved_cfg = json.loads(agy.mcp_config_path.read_text())
+        self.assertNotIn("linear", saved_cfg["mcpServers"])
+        self.assertEqual(saved_cfg["mcpServers"]["other"], {"command": "other"})
+        self.assertEqual(agy.mcp_config_path.stat().st_mode & 0o777, 0o600)
+        with patch.dict(os.environ, {"LINEAR_API_KEY": ""}, clear=False):
+            agy.install_mcp_config()
+        self.assertNotIn("linear", json.loads(agy.mcp_config_path.read_text())["mcpServers"])
+
+        # Single-account worker homes isolate mcp_config, coordinator skills, and the bearer key.
+        self.seed_agy_token()
+        await agy.connect()
+        first = agy.active_account
+        with patch.dict(os.environ, {"LINEAR_API_KEY": "lin-tok", "GITHUB_TOKEN": "gh-tok"}, clear=False):
+            coordinator_home = agy._prepare_account_home(first)
+            default_env = agy.agy_env(worker=True)
+            worker_env = agy.agy_env(worker=True, account_id=first)
+        default_home = Path(default_env["HOME"])
+        worker_home = Path(worker_env["HOME"])
+        self.assertEqual(default_home, agy.worker_account_home(""))
+        self.assertEqual(worker_home, agy.worker_account_home(first))
+        for home in (default_home, worker_home):
+            self.assertFalse((home / ".gemini" / "config" / "mcp_config.json").exists())
+            self.assertFalse((home / ".gemini" / "antigravity-cli" / "skills").exists())
+            token = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            self.assertTrue(token.is_file())
+            self.assertEqual(token.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(
+                (home / ".gemini" / "antigravity-cli" / "brain").resolve(),
+                (agy.home_dir / ".gemini" / "antigravity-cli" / "brain").resolve(),
+            )
+        for env in (default_env, worker_env):
+            self.assertNotIn("LINEAR_API_KEY", env)
+            self.assertNotIn("GITHUB_TOKEN", env)
+            self.assertNotIn("SYMPHONY_INTERNAL_TOKEN", env)
+        self.assertEqual(
+            (coordinator_home / ".gemini" / "config" / "mcp_config.json").resolve(),
+            agy.mcp_config_path.resolve(),
+        )
+        self.assertEqual(
+            (coordinator_home / ".gemini" / "antigravity-cli" / "skills").resolve(),
+            (agy.home_dir / ".gemini" / "antigravity-cli" / "skills").resolve(),
+        )
+        if LINEAR_SKILL_SOURCE.is_dir():
+            self.assertEqual(
+                (coordinator_home / ".gemini" / "antigravity-cli" / "skills" / "linear").resolve(),
+                LINEAR_SKILL_SOURCE.resolve(),
+            )
+
+        # Stale worker config and skill links are removed before a worker run.
+        stray_config = worker_home / ".gemini" / "config" / "mcp_config.json"
+        stray_config.parent.mkdir(parents=True, exist_ok=True)
+        stray_config.write_text("{}")
+        stray_skills = worker_home / ".gemini" / "antigravity-cli" / "skills"
+        stray_skills.mkdir()
+        agy._prepare_worker_home(first)
+        self.assertFalse(stray_config.exists())
+        self.assertFalse(stray_skills.exists())
+
+        # Multi-account workers get distinct isolated homes; coordinator homes stay linked.
+        second = await self.add_agy_account(agy, "second@example.test")
+        with patch.dict(os.environ, {"LINEAR_API_KEY": "lin-tok", "GITHUB_TOKEN": "gh-tok"}, clear=False):
+            second_worker = Path(agy.agy_env(worker=True, account_id=second)["HOME"])
+            second_coordinator = agy._prepare_account_home(second)
+        self.assertEqual(second_worker, agy.worker_account_home(second))
+        self.assertNotEqual(second_worker, worker_home)
+        self.assertFalse((second_worker / ".gemini" / "config" / "mcp_config.json").exists())
+        self.assertFalse((second_worker / ".gemini" / "antigravity-cli" / "skills").exists())
+        second_token = second_worker / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        self.assertEqual(second_token.stat().st_mode & 0o777, 0o600)
+        self.assertNotEqual(
+            second_token.read_text(),
+            (worker_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").read_text(),
+        )
+        self.assertEqual(
+            (second_coordinator / ".gemini" / "config" / "mcp_config.json").resolve(),
+            agy.mcp_config_path.resolve(),
+        )
+        self.assertEqual(
+            (second_coordinator / ".gemini" / "antigravity-cli" / "skills").resolve(),
+            (agy.home_dir / ".gemini" / "antigravity-cli" / "skills").resolve(),
+        )
+
+        # A token refreshed in the worker home syncs back to the active account.
+        refreshed = {
+            "token": {"access_token": "refreshed-access", "refresh_token": "refreshed-refresh"},
+            "email": "second@example.test",
+        }
+        second_token.write_text(json.dumps(refreshed))
+        second_token.chmod(0o600)
+        agy._sync_account_token(second, second_token)
+        self.assertEqual(agy.accounts[second]["token"], refreshed)
+        self.assertEqual(json.loads(agy.token_path.read_text()), refreshed)
+
+        # Removing an account also removes its isolated worker home.
+        agy.select_account(second)
+        await agy.logout()
+        self.assertFalse(second_worker.exists())
+
+        # Tool schemas enforce strict validation and no longer expose pure-read duplicates.
         self.assertEqual(ESCALATION_MODEL, "gemini-4-hydrogen-high")
         self.assertEqual(RUNNER_ESCALATION_MODEL, "gemini-4-hydrogen-high")
         tools = {tool["name"]: tool for tool in TOOLS}
         self.assertEqual(tools["create_issue"]["inputSchema"], CREATE_ISSUE_SCHEMA)
         self.assertEqual(tools["enqueue_task"]["inputSchema"], ENQUEUE_TASK_SCHEMA)
-        self.assertIn("set_issue_state", tools)
+        for name in ("set_plan", "set_issue_state", "create_issue", "list_repos", "worker_status",
+                     "retry_task", "enqueue_task", "list_repo_buttons", "set_repo_button",
+                     "delete_repo_button", "render_diagram"):
+            self.assertIn(name, tools)
         self.assertIn("state", CREATE_ISSUE_SCHEMA["properties"])
         self.assertIn("set_issue_state", INSTRUCTIONS)
+        self.assertIn("set_plan", INSTRUCTIONS)
+        self.assertIn("create_issue", INSTRUCTIONS)
+        self.assertIn("official `linear` MCP server", INSTRUCTIONS)
+        self.assertIn("https://api.linear.app/graphql", INSTRUCTIONS)
+        self.assertIn("LINEAR_API_KEY", INSTRUCTIONS)
+        self.assertIn("entityExternalLinkUpdate", INSTRUCTIONS)
+        self.assertNotIn("list_issues", tools)
+        self.assertNotIn("get_issue", tools)
         self.assertNotIn("approve_issue", tools)
         self.assertNotIn("spawn_worker", tools)
         self.assertNotIn("ship_worker", tools)
         self.assertIn("enqueue_task", INSTRUCTIONS)
         for name, args in [
             ("set_plan", {"issue_id": ISSUE, "plan": 1}),
-            ("list_issues", {"repo": REPO, "extra": "x"}),
             ("enqueue_task", {"repo": REPO}),
-            ("get_issue", {"issue_id": "kian-101"}),
+            ("set_issue_state", {"issue_id": "kian-101", "state": "Todo"}),
         ]:
             with self.subTest(name=name, args=args), \
                  self.assertRaisesRegex(ValueError, "Invalid|uppercase|required"):
                 await app.tool(name, args)
-        with self.assertRaisesRegex(ValueError, "Unknown tool"):
-            await app.tool("missing_tool", {})
+        for name, args in [
+            ("list_issues", {"repo": REPO}),
+            ("get_issue", {"issue_id": ISSUE}),
+            ("missing_tool", {}),
+        ]:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Unknown tool"):
+                await app.tool(name, args)
+
+        # Activity text and tool summaries never persist or stream the Linear token.
+        secret = "lin-secret-token-value"
+        with patch.dict(os.environ, {"LINEAR_API_KEY": secret}, clear=False):
+            clipped = _clip_activity_text(
+                f"curl -H 'Authorization: Bearer {secret}' https://api.linear.app/graphql"
+            )
+            summary = _tool_summary(
+                "run_command",
+                {"CommandLine": f"curl -H 'Authorization: Bearer {secret}' https://api.linear.app/graphql"},
+            )
+        for text in (clipped, summary):
+            self.assertNotIn(secret, text)
+            self.assertIn("[redacted]", text)
 
     async def test_antigravity_context_usage_defaults_tracks_steps_and_persists(self):
         self.seed_agy_token()

@@ -127,16 +127,24 @@ expanded sections, focus, selection, and scroll position.
 The coordinator runs `agy --print --output-format stream-json --dangerously-skip-permissions`
 per turn (resuming the repository's saved conversation ID via `--conversation`),
 defaulting to `gemini-4-neon-high` and switchable via `/model <id>`. Symphony
-registers a stdlib stdio MCP bridge (`symphony/mcp_bridge.py`) in
-`$HOME/.gemini/config/mcp_config.json` (mode `0600`) that forwards Antigravity
-tool calls to loopback `POST http://127.0.0.1:8080/internal/tool` authenticated
-by a per-process bearer token (`SYMPHONY_INTERNAL_TOKEN`). Exposed MCP tools are
-`enqueue_task`, `list_repos`, `list_issues`, `get_issue`, `set_plan`,
-`worker_status`, `retry_task`, `create_issue`, `set_issue_state`,
-`list_repo_buttons`, `set_repo_button`, `delete_repo_button`, and
-`render_diagram`. `set_issue_state` moves an enrolled issue to a named workflow
-state (exact or case-insensitive match) and is refused while a worker is
-actively running that issue.
+registers a stdlib stdio `symphony` MCP bridge (`symphony/mcp_bridge.py`) and the
+official `linear` MCP server (`https://mcp.linear.app/mcp`) in
+`$HOME/.gemini/config/mcp_config.json` (mode `0600`); the `linear` entry carries a
+literal bearer header from `$LINEAR_API_KEY` and is removed when the key is
+unset. The bridge forwards Antigravity tool calls to loopback
+`POST http://127.0.0.1:8080/internal/tool` authenticated by a per-process bearer
+token (`SYMPHONY_INTERNAL_TOKEN`). Exposed `symphony` MCP tools are
+`enqueue_task`, `list_repos`, `set_plan`, `worker_status`, `retry_task`,
+`create_issue`, `set_issue_state`, `list_repo_buttons`, `set_repo_button`,
+`delete_repo_button`, and `render_diagram`. The coordinator uses `linear` for
+reading/searching issues, projects, milestones, labels, comments, relations, and
+editing issue fields; it falls back to `https://api.linear.app/graphql` with
+`$LINEAR_API_KEY` (never printed or logged) for mutations Linear MCP does not
+expose, such as updating or deleting a project external link via
+`entityExternalLinkUpdate`. Symphony also links the bundled `skills/linear`
+skill into the coordinator's Antigravity skills directory. `set_issue_state`
+moves an enrolled issue to a named workflow state (exact or case-insensitive
+match) and is refused while a worker is actively running that issue.
 
 Type `/` to see commands: `/run `, `/stats`, `/model `, `/new`, `/compact`,
 `/status`, `/mcp`, `/thinking`, `/show-thinking`, `/show-tools`, `/interrupt`,
@@ -173,8 +181,13 @@ time, posts a one-shot chat notice, highlights `document.title`, optionally
 fires one background browser `Notification`, and clears the alert automatically
 once quota recovers or the account changes.
 Each saved account runs in its own isolated Antigravity home directory sharing
-the conversation `brain/` store and MCP config, so concurrent coordinators and
-escalations can run simultaneously across accounts without blocking each other.
+the conversation `brain/` store, MCP config, and bundled coordinator skills, so
+concurrent coordinators and escalations can run simultaneously across accounts
+without blocking each other. Tier-2 Hydrogen escalation workers instead use
+separate `.symphony-worker-accounts/<account_id|default>` homes containing only
+the account's private OAuth token (`0600`) and a shared `brain/` symlink; they
+never receive `mcp_config.json`, coordinator skills, or `LINEAR_API_KEY`, so live
+Linear MCP access cannot leak into worker runs.
 New coordinator sessions (including `/new`) alternate round-robin across saved
 accounts and pin their assigned account to the session. Symphony rotates to the
 next available saved account when a model group's five-hour or weekly allowance

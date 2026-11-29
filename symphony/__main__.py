@@ -419,12 +419,6 @@ class Symphony:
     def request_issue_refresh(self, projects=False):
         self.runner.request_issue_refresh(projects=projects)
 
-    async def issues(self, repo):
-        projects = (await self.refresh_projects()).get(repo)
-        if not projects:
-            raise ValueError(f"{repo} has no mapped Linear project.")
-        return [issue_summary(row) for row in await self.linear.issues(project["id"] for project in projects)]
-
     async def execution(self, identifier):
         if not ISSUE_ID.fullmatch(identifier):
             raise ValueError("Use a Linear issue ID such as KIAN-1077.")
@@ -631,11 +625,6 @@ class Symphony:
             raise ValueError("Use an uppercase Linear issue identifier.")
         if name == "list_repos":
             return project_list(await self.refresh_projects())
-        if name == "list_issues":
-            return await self.issues(args["repo"])
-        if name == "get_issue":
-            issue, repo = await self.live_issue(issue_id)
-            return {**issue, "repo": repo}
         if name == "set_issue_state":
             return await self.set_issue_state(issue_id, args["state"])
         if name == "set_plan":

@@ -60,6 +60,7 @@ COPY symphony /app/symphony
 RUN cp "$(npm root -g)/mermaid/dist/mermaid.min.js" /app/symphony/web/mermaid.min.js \
     && chmod 0644 /app/symphony/web/mermaid.min.js
 COPY agents/AGENTS.md /app/agents/AGENTS.md
+COPY skills/linear/SKILL.md /app/skills/linear/SKILL.md
 
 ARG SYMPHONY_COMMIT=""
 ENV PATH="/opt/symphony/bin:$PATH" \
