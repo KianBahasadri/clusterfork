@@ -3,13 +3,34 @@ FROM node:24-bookworm-slim
 
 ARG TARGETARCH
 ARG TERRAFORM_VERSION=1.15.9
+ARG PIXI_VERSION=0.85.0
 LABEL org.opencontainers.image.source="https://github.com/KianBahasadri/clusterfork"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-         file gawk git gh jq libatomic1 lua5.4 patch python3 python3-venv \
+    && apt-get install -y --no-install-recommends ca-certificates conky-all curl \
+         file fontconfig fonts-noto-color-emoji gawk git gh jq libatomic1 \
+         lua5.3 lua5.4 patch python3 python3-venv \
          ripgrep shellcheck sqlite3 tini tmux unzip zip \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && conky --version \
+    && fc-cache --version \
+    && lua5.3 -e "package.cpath='/usr/lib/conky/lib?.so;'..package.cpath; assert(require('cairo'))"
+
+RUN set -eux; \
+    cd /tmp; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) arch="x86_64" ;; \
+      arm64) arch="aarch64" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    archive="pixi-${arch}-unknown-linux-musl.tar.gz"; \
+    base="https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VERSION}"; \
+    curl -fsSLO "$base/$archive"; \
+    curl -fsSL "$base/${archive}.sha256" | sha256sum --check -; \
+    tar -xzf "$archive" -C /usr/local/bin pixi; \
+    chmod 0755 /usr/local/bin/pixi; \
+    rm "$archive"; \
+    pixi --version
 
 RUN set -eux; \
     cd /tmp; \
@@ -60,6 +81,7 @@ COPY symphony /app/symphony
 RUN cp "$(npm root -g)/mermaid/dist/mermaid.min.js" /app/symphony/web/mermaid.min.js \
     && chmod 0644 /app/symphony/web/mermaid.min.js
 COPY agents/AGENTS.md /app/agents/AGENTS.md
+COPY skills/guaranine/SKILL.md /app/skills/guaranine/SKILL.md
 COPY skills/linear/SKILL.md /app/skills/linear/SKILL.md
 
 ARG SYMPHONY_COMMIT=""
@@ -67,6 +89,8 @@ ENV PATH="/opt/symphony/bin:$PATH" \
     PYTHONPATH="/app" \
     HOME="/data/symphony/home" \
     PLAYWRIGHT_BROWSERS_PATH="/opt/playwright-browsers" \
+    PIXI_CACHE_DIR="/data/symphony/worker-cache/pixi" \
+    RATTLER_CACHE_DIR="/data/symphony/worker-cache/rattler" \
     SYMPHONY_COMMIT="${SYMPHONY_COMMIT}" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1

@@ -150,8 +150,13 @@ reading/searching issues, projects, milestones, labels, comments, relations, and
 editing issue fields; it falls back to `https://api.linear.app/graphql` with
 `$LINEAR_API_KEY` (never printed or logged) for mutations Linear MCP does not
 expose, such as updating or deleting a project external link via
-`entityExternalLinkUpdate`. Symphony also links the bundled `skills/linear`
-skill into the coordinator's Antigravity skills directory. `set_issue_state`
+`entityExternalLinkUpdate`. Symphony also links the bundled `skills/linear` and `skills/guaranine`
+skills into the coordinator's Antigravity skills directory (and `skills/guaranine`
+only into Tier-1 OpenCode and Tier-2 Antigravity worker homes, keeping `linear`
+isolated to the coordinator). When a project genuinely requires a Debian-only
+system package unavailable via `uv`/`pnpm`/`pixi`, the coordinator may
+autonomously create a `Clusterfork` `Todo` issue to add it to
+`symphony/Dockerfile` with a build-time smoke test. `set_issue_state`
 moves an enrolled issue to a named workflow state (exact or case-insensitive
 match) and is refused while a worker is actively running that issue.
 
@@ -194,8 +199,9 @@ the conversation `brain/` store, MCP config, and bundled coordinator skills, so
 concurrent coordinators and escalations can run simultaneously across accounts
 without blocking each other. Tier-2 Hydrogen escalation workers instead use
 separate `.symphony-worker-accounts/<account_id|default>` homes containing only
-the account's private OAuth token (`0600`) and a shared `brain/` symlink; they
-never receive `mcp_config.json`, coordinator skills, or `LINEAR_API_KEY`, so live
+the account's private OAuth token (`0600`), a shared `brain/` symlink, and safe
+worker reference skills (`guaranine`); they
+never receive `mcp_config.json`, `skills/linear`, or `LINEAR_API_KEY`, so live
 Linear MCP access cannot leak into worker runs.
 New coordinator sessions (including `/new`) alternate round-robin across saved
 accounts and pin their assigned account to the session. Symphony rotates to the
@@ -304,10 +310,17 @@ or oversized shared file prevents startup or appears as a viewer error.
    its stopped task and repository alert badge without `/retry`.
 
 The container image installs `agy` (SHA512-verified from the official release
-manifest), pinned `@opencode/cli`, `pnpm`, `mermaid`, standard CLI utilities
-(`jq`, `rg`, `sqlite3`, `tmux`, `gawk`, `patch`, `file`, `zip`, `gh`), and
-pinned Python Playwright with managed Chromium under `/opt/playwright-browsers`
-(launch with `--no-sandbox --disable-dev-shm-usage --disable-gpu`).
+manifest), pinned `@opencode/cli`, `pnpm`, `mermaid`, pinned SHA256-verified
+`pixi` (caching into `worker-cache/` via `PIXI_CACHE_DIR` / `RATTLER_CACHE_DIR`
+for ephemeral user-space worker dependencies), `conky-all` + `fontconfig` +
+`fonts-noto-color-emoji` + `lua5.3` (with a build-time Conky Lua Cairo check),
+standard CLI utilities (`jq`, `rg`, `sqlite3`, `tmux`, `gawk`, `patch`, `file`,
+`zip`, `gh`), and pinned Python Playwright with managed Chromium under
+`/opt/playwright-browsers` (launch with `--no-sandbox --disable-dev-shm-usage
+--disable-gpu`). Worker prompts instruct headless container adaptation (skipping
+host-only GUI/systemd steps and encouraging ephemeral `uv`/`pnpm`/`pixi` tools
+while keeping `blocked.txt` fail-closed for missing root/Debian-only tooling or
+credentials).
 
 Symphony records attempts, startup, worker, verification, explicitly attributed
 coordinator turns, publication, CI waiting, failures, completion, and restart

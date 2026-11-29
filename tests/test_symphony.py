@@ -781,7 +781,11 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker_home, agy.worker_account_home(first))
         for home in (default_home, worker_home):
             self.assertFalse((home / ".gemini" / "config" / "mcp_config.json").exists())
-            self.assertFalse((home / ".gemini" / "antigravity-cli" / "skills").exists())
+            self.assertFalse((home / ".gemini" / "antigravity-cli" / "skills" / "linear").exists())
+            self.assertEqual(
+                (home / ".gemini" / "antigravity-cli" / "skills" / "guaranine").resolve(),
+                (Path(__file__).resolve().parents[1] / "skills" / "guaranine").resolve(),
+            )
             token = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
             self.assertTrue(token.is_file())
             self.assertEqual(token.stat().st_mode & 0o777, 0o600)
@@ -793,6 +797,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("LINEAR_API_KEY", env)
             self.assertNotIn("GITHUB_TOKEN", env)
             self.assertNotIn("SYMPHONY_INTERNAL_TOKEN", env)
+            self.assertIn("PIXI_CACHE_DIR", env)
+            self.assertIn("RATTLER_CACHE_DIR", env)
         self.assertEqual(
             (coordinator_home / ".gemini" / "config" / "mcp_config.json").resolve(),
             agy.mcp_config_path.resolve(),
@@ -806,16 +812,22 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
                 (coordinator_home / ".gemini" / "antigravity-cli" / "skills" / "linear").resolve(),
                 LINEAR_SKILL_SOURCE.resolve(),
             )
+        self.assertEqual(
+            (coordinator_home / ".gemini" / "antigravity-cli" / "skills" / "guaranine").resolve(),
+            (Path(__file__).resolve().parents[1] / "skills" / "guaranine").resolve(),
+        )
 
-        # Stale worker config and skill links are removed before a worker run.
+        # Stale worker config and disallowed skill links are removed before a worker run.
         stray_config = worker_home / ".gemini" / "config" / "mcp_config.json"
         stray_config.parent.mkdir(parents=True, exist_ok=True)
         stray_config.write_text("{}")
-        stray_skills = worker_home / ".gemini" / "antigravity-cli" / "skills"
-        stray_skills.mkdir()
+        stray_linear = worker_home / ".gemini" / "antigravity-cli" / "skills" / "linear"
+        stray_linear.parent.mkdir(parents=True, exist_ok=True)
+        stray_linear.mkdir()
         agy._prepare_worker_home(first)
         self.assertFalse(stray_config.exists())
-        self.assertFalse(stray_skills.exists())
+        self.assertFalse(stray_linear.exists())
+        self.assertTrue((worker_home / ".gemini" / "antigravity-cli" / "skills" / "guaranine").is_symlink())
 
         # Multi-account workers get distinct isolated homes; coordinator homes stay linked.
         second = await self.add_agy_account(agy, "second@example.test")
@@ -825,7 +837,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second_worker, agy.worker_account_home(second))
         self.assertNotEqual(second_worker, worker_home)
         self.assertFalse((second_worker / ".gemini" / "config" / "mcp_config.json").exists())
-        self.assertFalse((second_worker / ".gemini" / "antigravity-cli" / "skills").exists())
+        self.assertFalse((second_worker / ".gemini" / "antigravity-cli" / "skills" / "linear").exists())
+        self.assertTrue((second_worker / ".gemini" / "antigravity-cli" / "skills" / "guaranine").is_symlink())
         second_token = second_worker / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
         self.assertEqual(second_token.stat().st_mode & 0o777, 0o600)
         self.assertNotEqual(
@@ -4032,16 +4045,48 @@ class SharedAgentsImageTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         dockerfile = (root / "symphony/Dockerfile").read_text()
         self.assertIn("COPY agents/AGENTS.md /app/agents/AGENTS.md", dockerfile)
+        self.assertIn("COPY skills/guaranine/SKILL.md /app/skills/guaranine/SKILL.md", dockerfile)
+        self.assertIn("conky-all", dockerfile)
+        self.assertIn("fontconfig", dockerfile)
+        self.assertIn("fonts-noto-color-emoji", dockerfile)
+        self.assertIn("lua5.3", dockerfile)
+        self.assertIn("require('cairo')", dockerfile)
+        self.assertIn("pixi --version", dockerfile)
+        self.assertIn("PIXI_CACHE_DIR=", dockerfile)
+        self.assertIn("RATTLER_CACHE_DIR=", dockerfile)
         self.assertIn("agy --version", dockerfile)
         self.assertNotIn("@openai/codex", dockerfile)
         ignore = (root / ".dockerignore").read_text()
         self.assertIn("!agents/", ignore)
         self.assertIn("!agents/AGENTS.md", ignore)
         self.assertIn("!skills/", ignore)
+        self.assertIn("!skills/guaranine/", ignore)
+        self.assertIn("!skills/guaranine/SKILL.md", ignore)
         self.assertIn("!skills/linear/", ignore)
         self.assertIn("!skills/linear/SKILL.md", ignore)
         canonical = (root / "agents/AGENTS.md").read_text()
         self.assertIn("# Symphony global AGENTS.md", canonical)
+
+    def test_worker_prompts_and_opencode_skills_support_headless_and_pixi(self):
+        from symphony.antigravity import INSTRUCTIONS
+        from symphony.runner import escalation_prompt, worker_prompt
+        row = {"issue": "KIAN-1", "title": "Fix overlay", "plan": "Render PNG"}
+        w = worker_prompt(row, Path("/tmp/a"))
+        e = escalation_prompt(row, Path("/tmp/a"), "receipt")
+        for text in (w, e):
+            self.assertIn("headless Linux container", text)
+            self.assertIn("pixi exec", text)
+            self.assertIn("blocked.txt", text)
+        self.assertIn("symphony/Dockerfile", INSTRUCTIONS)
+        self.assertIn("Clusterfork", INSTRUCTIONS)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            from symphony.runner import install_agent_instructions
+            install_agent_instructions(root)
+            oc_skills = root / "worker-config" / "opencode" / "skills"
+            self.assertTrue((oc_skills / "guaranine").is_symlink())
+            self.assertFalse((oc_skills / "linear").exists())
 
     def test_every_dockerfile_copy_source_is_allowed_by_dockerignore(self):
         root = Path(__file__).resolve().parents[1]

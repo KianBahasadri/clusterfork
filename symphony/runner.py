@@ -190,11 +190,13 @@ def _cli_model(args, default=""):
 def worker_prompt(row, artifacts, instruction=""):
     extra = f"\n\nAdditional direction:\n{instruction}" if instruction else ""
     return f"""Implement {row['issue']} ({row['title']}) in this Git worktree. Read and follow the repository's AGENTS.md.
+You are running inside a headless Linux container (non-root, no X11/Wayland display, no host desktop systemd): adapt desktop-only AGENTS.md steps to headless equivalents when available (e.g. `--generate-only` or explicit virtual monitor flags), skip host-only side effects (live GUI window reloads, desktop notifications, host service restarts), and note any remaining local-desktop verification in {artifacts / 'notes.md'}.
 Keep changes scoped, clean, and leave all code changes in the worktree.
 Symphony owns publication. Do not push, change Linear, or open a pull request.
 If the repository has tests or linters covering what you changed, run narrowly targeted checks for the changed area (targeting under 30 seconds—never repo-wide suites, which CI owns) and write that exact shell command to {artifacts / 'checks.sh'} (joined with && where needed). If no local checks apply, you may omit checks.sh.
-Write {artifacts / 'notes.md'} (at most 120 lines) only if there are non-obvious assumptions, workarounds, or risks; omit it otherwise.
-If blocked by missing dependencies, build environments, tools, credentials, or anything outside the repository code, stop immediately and write the concrete blocker to {artifacts / 'blocked.txt'}—never try to install missing system tooling.
+Write {artifacts / 'notes.md'} (at most 120 lines) only if there are non-obvious assumptions, workarounds, remaining local-desktop verification, or risks; omit it otherwise.
+You may use ephemeral user-space tools (`uv`/`uvx`, `pnpm`/`npx`, `pixi exec --spec <pkg> -- ...`) for temporary test or experiment dependencies without root privileges.
+Only stop and write a concrete blocker to {artifacts / 'blocked.txt'} when a genuinely required verification dependency, root/Debian-only system package, or credential is physically absent and cannot be run in user space—never attempt `apt`/`sudo` or ship unverifiable changes silently.
 Use the configured Context7 and Exa MCP tools for library docs and web search.
 For browser checks, use the preinstalled Playwright package from `/opt/symphony/bin/python` with `--no-sandbox`, `--disable-dev-shm-usage`, and `--disable-gpu`.
 
@@ -206,8 +208,10 @@ Task:
 def escalation_prompt(row, artifacts, receipt):
     return f"""Implement {row['issue']} ({row['title']}) in this clean Git worktree reset to origin/main.
 Read and follow the repository's AGENTS.md. Do not push, change Linear, or open a pull request.
+You are running inside a headless Linux container (non-root, no X11/Wayland display, no host desktop systemd): adapt desktop-only AGENTS.md steps to headless equivalents when available, skip host-only side effects (live GUI reloads, desktop notifications, host service restarts), and record any remaining local-desktop verification in {artifacts / 'notes.md'}.
+You may use ephemeral user-space tools (`uv`/`uvx`, `pnpm`/`npx`, `pixi exec --spec <pkg> -- ...`) for temporary test/experiment dependencies.
 If the repository has targeted checks/tests for the changed area (under 30 seconds), run them and save the command to {artifacts / 'checks.sh'}.
-If genuinely blocked by missing system tooling or credentials outside the repo, write the blocker to {artifacts / 'blocked.txt'} and stop.
+If genuinely blocked by missing root/Debian-only system tooling or credentials outside user space, write the blocker to {artifacts / 'blocked.txt'} and stop.
 
 Task:
 {row['plan']}
@@ -254,6 +258,9 @@ def rules_state(cwd):
     return defaults, repo_rules, hashes
 
 
+GUARANINE_SKILL_SOURCE = Path(__file__).resolve().parents[1] / "skills" / "guaranine"
+
+
 def install_agent_instructions(directory):
     source = SHARED_AGENTS.resolve()
     shared_agents()
@@ -261,17 +268,54 @@ def install_agent_instructions(directory):
     path = directory / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
-        if path.resolve() == source:
-            return
-        path.unlink()
+        if path.resolve() != source:
+            path.unlink()
+            try:
+                path.symlink_to(source)
+            except OSError as error:
+                raise RuntimeError(f"Cannot link global AGENTS.md at {relative}: {error}") from None
     elif path.exists():
         if not path.is_file():
             raise RuntimeError(f"{relative} must be a regular file or symlink.")
         path.unlink()
-    try:
-        path.symlink_to(source)
-    except OSError as error:
-        raise RuntimeError(f"Cannot link global AGENTS.md at {relative}: {error}") from None
+        try:
+            path.symlink_to(source)
+        except OSError as error:
+            raise RuntimeError(f"Cannot link global AGENTS.md at {relative}: {error}") from None
+    else:
+        try:
+            path.symlink_to(source)
+        except OSError as error:
+            raise RuntimeError(f"Cannot link global AGENTS.md at {relative}: {error}") from None
+    skills_dir = directory / "worker-config" / "opencode" / "skills"
+    allowed = {}
+    if GUARANINE_SKILL_SOURCE.is_dir():
+        allowed["guaranine"] = GUARANINE_SKILL_SOURCE.resolve()
+    if skills_dir.is_dir():
+        for entry in list(skills_dir.iterdir()):
+            if entry.name not in allowed:
+                with suppress(OSError):
+                    if entry.is_dir() and not entry.is_symlink():
+                        import shutil
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
+    if allowed:
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        for name, target in allowed.items():
+            link = skills_dir / name
+            if link.is_symlink():
+                if link.resolve() == target:
+                    continue
+                link.unlink()
+            elif link.exists():
+                if link.is_dir():
+                    import shutil
+                    shutil.rmtree(link)
+                else:
+                    link.unlink()
+            with suppress(OSError):
+                link.symlink_to(target)
 
 
 def bounded_snapshot(text, limit):
@@ -519,6 +563,8 @@ class Runner:
         env["XDG_CONFIG_HOME"] = str(self.directory / "worker-config")
         env["XDG_STATE_HOME"] = str(self.directory / "worker-state")
         env["XDG_CACHE_HOME"] = str(self.directory / "worker-cache")
+        env["PIXI_CACHE_DIR"] = str(self.directory / "worker-cache" / "pixi")
+        env["RATTLER_CACHE_DIR"] = str(self.directory / "worker-cache" / "rattler")
         return env
 
     def _read_opencode_auth_dict(self):

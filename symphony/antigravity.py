@@ -27,6 +27,7 @@ from .runner import BusyError
 
 LINEAR_MCP_URL = "https://mcp.linear.app/mcp"
 LINEAR_SKILL_SOURCE = Path(__file__).resolve().parents[1] / "skills" / "linear"
+GUARANINE_SKILL_SOURCE = Path(__file__).resolve().parents[1] / "skills" / "guaranine"
 DEFAULT_CHAT_MODEL = "gemini-4-neon-high"
 ESCALATION_MODEL = "gemini-4-hydrogen-high"
 LOGIN_MODEL = "gemini-4-hydrogen-low"
@@ -72,6 +73,7 @@ How Symphony executes work:
 - Use the official `linear` MCP server for everything else in Linear: reading and searching issues, projects, milestones, labels, comments, relations, and editing issue fields.
 - For mutations the Linear MCP server does not expose (such as updating or deleting a project external link via entityExternalLinkUpdate), fall back to https://api.linear.app/graphql with $LINEAR_API_KEY. Never print or log the token.
 - Use worker_status and retry_task to inspect or re-queue tasks, render_diagram to show Mermaid diagrams in the UI panel, and list_repo_buttons / set_repo_button / delete_repo_button when asked to manage quick prompt buttons.
+- When a project genuinely requires a Debian-only system package that cannot be run ephemerally in user space via `uv`, `pnpm`, or `pixi`, you may autonomously create a `Clusterfork` `Todo` issue via `symphony.create_issue` to add it to `symphony/Dockerfile` with a build-time smoke test so CI validates it before rollout.
 """
 
 CREATE_ISSUE_SCHEMA = {
@@ -565,11 +567,17 @@ class Antigravity:
         link.symlink_to(target)
 
     def install_skills(self):
-        if LINEAR_SKILL_SOURCE.is_dir():
-            self._ensure_symlink(
-                self.home_dir / ".gemini" / "antigravity-cli" / "skills" / "linear",
-                LINEAR_SKILL_SOURCE,
-            )
+        skills_root = self.home_dir / ".gemini" / "antigravity-cli" / "skills"
+        for name, source in (("linear", LINEAR_SKILL_SOURCE), ("guaranine", GUARANINE_SKILL_SOURCE)):
+            target = skills_root / name
+            if source.is_dir():
+                self._ensure_symlink(target, source)
+            elif target.is_symlink() or target.exists():
+                with suppress(OSError):
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink()
 
     def _prepare_account_home(self, account_id):
         self.install_mcp_config()
@@ -605,6 +613,8 @@ class Antigravity:
         elif skills.is_dir():
             with suppress(OSError):
                 shutil.rmtree(skills)
+        if GUARANINE_SKILL_SOURCE.is_dir():
+            self._ensure_symlink(skills / "guaranine", GUARANINE_SKILL_SOURCE)
         data = (self.accounts.get(account_id) or {}).get("token") if account_id else None
         if data is None:
             data = self._read_token_data(self.token_path)
@@ -844,6 +854,10 @@ class Antigravity:
             home = self.home_dir
         env["HOME"] = str(home)
         env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={home}/.no-dbus"
+        if worker:
+            worker_cache = self.runner.directory / "worker-cache"
+            env["PIXI_CACHE_DIR"] = str(worker_cache / "pixi")
+            env["RATTLER_CACHE_DIR"] = str(worker_cache / "rattler")
         if not worker:
             if env.get("GITHUB_TOKEN"):
                 env["GH_TOKEN"] = env["GITHUB_TOKEN"]
