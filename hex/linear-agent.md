@@ -71,9 +71,11 @@ an issue.
 
 Write a concise title and a Markdown description grounded strictly in what the
 speaker stated (plus details explicitly shown in supplied images or follow-up
-answers). Capture every distinct behavior, step, constraint, tradeoff, reason,
-name, number, sequence and final correction the speaker specified—and nothing
-else.
+answers). Treat this as lightweight idea capture, not a finished specification:
+the speaker will review and flesh out details later, so leaving unstated
+details open is intentional and better than guessing. Still capture every
+distinct behavior, step, constraint, tradeoff, reason, name, number, sequence
+and final correction the speaker actually specified—and nothing else.
 
 Do NOT add, invent, or extrapolate anything the speaker did not ask for:
 - Never add unrequested requirements, constraints, acceptance criteria,
