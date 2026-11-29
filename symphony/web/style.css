@@ -330,6 +330,17 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 .message { margin-bottom: 16px; }
 .message h2 { color: var(--muted); margin-bottom: 4px; }
 .message.user { background: var(--surface-raised); border-radius: 6px; padding: 12px; }
+.message.user.queued { border: 1px dashed var(--line-strong); opacity: .88; }
+.queued-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 9999px;
+  color: var(--muted);
+  font: 500 11px/1.4 var(--mono);
+  vertical-align: middle;
+}
 .message.worker, .message.system { border-left: 2px solid var(--line); padding: 0 12px; }
 .message-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .message-image {

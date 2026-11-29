@@ -263,6 +263,7 @@ class Symphony:
         )
         self.runner.escalator = self.coordinator
         self.messages = deque()
+        self.queued_seq = 0
         self.busy = False
         self.turn_repo = ""
         self.compacting_repo = ""
@@ -862,6 +863,17 @@ class Symphony:
                 work_by_repo[repo] = "working"
         state = {
             "messages": messages,
+            "queuedMessages": [
+                {
+                    "id": entry["id"],
+                    "role": "user",
+                    "text": entry["message"],
+                    "images": entry["images"],
+                    "repo": entry["repo"],
+                }
+                for entry in self.messages
+                if entry["deferred"] and entry["repo"] == active_repo
+            ],
             "busy": self.busy,
             "canInterrupt": bool(self.coordinator.turn_for(active_repo)),
             "stream": text,
@@ -880,7 +892,7 @@ class Symphony:
             "issueError": self.issue_error,
             "compacting": (
                 "running" if self.compacting_repo == active_repo else
-                "queued" if any(entry[0] == active_repo and entry[1] == "/compact"
+                "queued" if any(entry["repo"] == active_repo and entry["text"] == "/compact"
                                 for entry in self.messages) else ""
             ),
             "updateAvailable": self.updates.available,
@@ -937,17 +949,39 @@ class Symphony:
             self.runner.save_setting("view", project)
         message = text
         attachments = self.save_chat_images(images)
+        deferred = bool(self.busy or self.coordinator.turn_for(repo) or self.messages)
+        if deferred:
+            self.queued_seq += 1
+            queued_id = self.queued_seq
+            self.messages.append({
+                "id": queued_id,
+                "repo": repo,
+                "text": text,
+                "message": message,
+                "images": attachments,
+                "deferred": True,
+            })
+            self.runner.wake.set()
+            return {"queued": {
+                "id": queued_id,
+                "role": "user",
+                "text": message,
+                "images": attachments,
+                "repo": repo,
+            }}
         try:
             message_id = self.runner.chat("user", message, attachments, repo=repo)
         except Exception:
             self.remove_chat_images(attachments)
             raise
-        queued_compact = text == "/compact" and bool(
-            self.busy or self.coordinator.turn_for(repo) or self.messages
-        )
-        self.messages.append((repo, text, message, attachments))
-        if queued_compact:
-            self.runner.chat("system", "Compaction queued after the current turn.", repo=repo)
+        self.messages.append({
+            "id": None,
+            "repo": repo,
+            "text": text,
+            "message": message,
+            "images": attachments,
+            "deferred": False,
+        })
         self.runner.wake.set()
         return {"message": self.saved_message(message_id)}
 
@@ -1089,14 +1123,16 @@ class Symphony:
                     self.busy = True
                     entry = self.messages.popleft()
                     try:
-                        await self.handle(*entry)
+                        if entry["deferred"]:
+                            self.runner.chat("user", entry["message"], entry["images"], repo=entry["repo"])
+                        await self.handle(entry["repo"], entry["text"], entry["message"], entry["images"])
                     except (ValueError, RuntimeError, OSError, TimeoutError) as error:
                         if is_usage_error(error):
-                            posted = self.coordinator.record_usage_error(str(error), repo=entry[0])
+                            posted = self.coordinator.record_usage_error(str(error), repo=entry["repo"])
                             if not posted:
-                                self.runner.chat("system", str(error) or "Antigravity usage limit reached.", repo=entry[0])
+                                self.runner.chat("system", str(error) or "Antigravity usage limit reached.", repo=entry["repo"])
                         else:
-                            self.runner.chat("system", str(error) or "The request timed out.", repo=entry[0])
+                            self.runner.chat("system", str(error) or "The request timed out.", repo=entry["repo"])
                     finally:
                         self.busy = False
                     continue

@@ -33,20 +33,37 @@ function isPausedProject(project) {
   return name === "paused" || type === "paused";
 }
 
-function orderProjects(projects, savedOrder = []) {
+function isPromotedProject(project, attention) {
+  if (!attention || isPausedProject(project)) return false;
+  const repo = project?.repo || "";
+  if (!repo) return false;
+  const work = attention.workByRepo?.[repo];
+  if (work === "working" || work === "stopped") return true;
+  const unread = attention.unreadRepos;
+  if (typeof unread?.has === "function") return unread.has(repo);
+  if (Array.isArray(unread)) return unread.includes(repo);
+  return Boolean(unread && unread[repo]);
+}
+
+function orderProjects(projects, savedOrder = [], attention = null) {
   const rank = new Map();
   if (Array.isArray(savedOrder)) {
     savedOrder.forEach((id, index) => {
       if (typeof id === "string" && id && !rank.has(id)) rank.set(id, index);
     });
   }
-  const sortGroup = (items) => items
-    .map((project, index) => ({project, index, saved: rank.has(project.id) ? rank.get(project.id) : Infinity}))
-    .toSorted((a, b) => a.saved - b.saved || a.index - b.index)
+  const sortGroup = (items, promote) => items
+    .map((project, index) => ({
+      project,
+      index,
+      promoted: promote && isPromotedProject(project, attention) ? 0 : 1,
+      saved: rank.has(project.id) ? rank.get(project.id) : Infinity,
+    }))
+    .toSorted((a, b) => a.promoted - b.promoted || a.saved - b.saved || a.index - b.index)
     .map((entry) => entry.project);
   return {
-    active: sortGroup(projects.filter((project) => !isPausedProject(project))),
-    paused: sortGroup(projects.filter((project) => isPausedProject(project))),
+    active: sortGroup(projects.filter((project) => !isPausedProject(project)), true),
+    paused: sortGroup(projects.filter((project) => isPausedProject(project)), false),
   };
 }
 

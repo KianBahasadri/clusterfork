@@ -1352,7 +1352,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         await app.submit({"project": "project", "text": "/compact"})
         queued_state = await app.state(0, project="project")
         self.assertEqual(queued_state["compacting"], "queued")
-        self.assertEqual(queued_state["messages"][-1]["text"], "Compaction queued after the current turn.")
+        self.assertEqual([item["text"] for item in queued_state["queuedMessages"]], ["/compact"])
 
         app.messages.clear()
         app.busy = False
@@ -1372,6 +1372,59 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await task
         self.assertEqual((await app.state(0, project="project"))["compacting"], "")
+
+    async def test_queued_user_messages_stay_below_previous_turn_response(self):
+        self.seed_agy_token()
+        app = self.app()
+        await app.coordinator.connect()
+        app.repos[REPO] = [{"id": "project", "name": "Fixture"}]
+        started = asyncio.Event()
+        release = asyncio.Event()
+        turn_count = 0
+
+        async def fake_respond(repo, text, cwd, attachments=()):
+            nonlocal turn_count
+            turn_count += 1
+            if turn_count == 1:
+                app.coordinator.turns[repo] = "turn-1"
+                app.coordinator.streams[repo] = "Partial reply 1"
+                started.set()
+                await release.wait()
+                app.coordinator.turns.pop(repo, None)
+                app.coordinator.streams.pop(repo, None)
+                self.runner.chat("assistant", "Reply 1", repo=repo)
+            else:
+                self.runner.chat("assistant", "Reply 2", repo=repo)
+            return "completed"
+
+        pump = asyncio.create_task(app.pump())
+        try:
+            with patch.object(app.coordinator, "respond", side_effect=fake_respond):
+                first = await app.submit({"project": "project", "text": "Message 1"})
+                self.assertIn("message", first)
+                await asyncio.wait_for(started.wait(), timeout=5)
+
+                second = await app.submit({"project": "project", "text": "Message 2"})
+                self.assertIn("queued", second)
+                self.assertNotIn("message", second)
+                mid = await app.state(0, project="project")
+                self.assertEqual([(m["role"], m["text"]) for m in mid["messages"]], [("user", "Message 1")])
+                self.assertEqual([q["text"] for q in mid["queuedMessages"]], ["Message 2"])
+
+                release.set()
+                async with asyncio.timeout(5):
+                    while len(self.runner.rows("SELECT id FROM chat WHERE repo=?", (REPO,))) < 4:
+                        await asyncio.sleep(0.01)
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+
+        final = await app.state(0, project="project")
+        self.assertEqual(final["queuedMessages"], [])
+        self.assertEqual(
+            [(m["role"], m["text"]) for m in final["messages"]],
+            [("user", "Message 1"), ("assistant", "Reply 1"), ("user", "Message 2"), ("assistant", "Reply 2")],
+        )
 
     async def test_compact_captures_checkpoint_text_and_escapes_markdown_in_state(self):
         self.seed_agy_token()
@@ -2988,17 +3041,21 @@ const vm = require("vm");
 const context = vm.createContext({});
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
 const projects = [
-  {id: "a", name: "Alpha", status: {name: "In Progress", type: "started", color: "#0f0"}},
-  {id: "p1", name: "Paused One", status: {name: "Paused", type: "backlog", color: "#888"}},
-  {id: "b", name: "Beta", status: {name: "Backlog", type: "backlog", color: "#fa0"}},
-  {id: "c", name: "Gamma", status: null},
-  {id: "p2", name: "Paused Two", status: {name: "Backlog", type: "paused", color: "#777"}},
+  {id: "a", repo: "o/a", name: "Alpha", status: {name: "In Progress", type: "started", color: "#0f0"}},
+  {id: "p1", repo: "o/p1", name: "Paused One", status: {name: "Paused", type: "backlog", color: "#888"}},
+  {id: "b", repo: "o/b", name: "Beta", status: {name: "Backlog", type: "backlog", color: "#fa0"}},
+  {id: "c", repo: "o/c", name: "Gamma", status: null},
+  {id: "p2", repo: "o/p2", name: "Paused Two", status: {name: "Backlog", type: "paused", color: "#777"}},
 ];
 const orderProjects = vm.runInContext("orderProjects", context);
 const isPaused = vm.runInContext("isPausedProject", context);
+const saved = ["b", "p2", "a"];
 process.stdout.write(JSON.stringify({
   pausedFlags: projects.map(isPaused),
-  ordered: orderProjects(projects, ["b", "p2", "a"]),
+  ordered: orderProjects(projects, saved),
+  promoted: orderProjects(projects, saved, {workByRepo: {"o/c": "working", "o/p1": "working"}, unreadRepos: new Set(["o/a"])}),
+  stopped: orderProjects(projects, saved, {workByRepo: {"o/c": "stopped"}, unreadRepos: new Set()}),
+  restored: orderProjects(projects, saved, {workByRepo: {}, unreadRepos: new Set()}),
 }));
 """
         order_run = subprocess.run(["node", "-e", order_script, str(panes)],
@@ -3007,6 +3064,10 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(order_res["pausedFlags"], [False, True, False, False, True])
         self.assertEqual([p["id"] for p in order_res["ordered"]["active"]], ["b", "a", "c"])
         self.assertEqual([p["id"] for p in order_res["ordered"]["paused"]], ["p2", "p1"])
+        self.assertEqual([p["id"] for p in order_res["promoted"]["active"]], ["a", "c", "b"])
+        self.assertEqual([p["id"] for p in order_res["promoted"]["paused"]], ["p2", "p1"])
+        self.assertEqual([p["id"] for p in order_res["stopped"]["active"]], ["c", "b", "a"])
+        self.assertEqual([p["id"] for p in order_res["restored"]["active"]], ["b", "a", "c"])
 
         root = Path(__file__).resolve().parents[1] / "symphony/web"
         html = (root / "index.html").read_text()

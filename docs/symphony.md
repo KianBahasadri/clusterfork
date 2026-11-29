@@ -18,7 +18,10 @@ chat transcript.
 Open Symphony on the tailnet and sign in to Antigravity in **Config** (or via
 `/login`) if prompted. Choose **All repositories** or a project chip in the
 page header. Project chips show a spinner during worker or coordinator activity,
-**Zzz** when idle, or a red alert for paused projects or stopped work. The tooltip
+**Zzz** when idle, or a red alert for paused projects or stopped work. Non-paused
+projects that are working, stopped, or have unread activity float to the left
+immediately after **All repositories** while preserving saved manual order within
+both promoted and idle groups (without overwriting the saved order). The tooltip
 also shows the project's Linear status. When you drag a chip, its neighbors move
 aside as you cross their midpoints. The order saves in browser storage on drop.
 **Shift+Left/Right** also reorders the focused chip. **Paused** projects stay in a
@@ -137,7 +140,9 @@ coordinator to inspect with `read_file`. Clicking an attached image in chat
 opens a viewport-fitted popup preview modal within the page rather than a new
 tab. Slash commands do not accept images.
 Submitting shows an accessible Sending status immediately and displays the
-canonical server-saved message without waiting for the next poll. Coordinator
+canonical server-saved message without waiting for the next poll; messages sent
+while a turn is already running appear as queued below the active stream and are
+inserted into the transcript after the prior turn finishes. Coordinator
 compaction notices expand in place to reveal the captured compaction summary.
 Assistant Markdown renders incrementally in place with raw HTML escaped and
 unsafe URL schemes blocked; user and worker messages remain plain text. Use

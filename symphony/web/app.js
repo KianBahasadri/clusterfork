@@ -12,6 +12,7 @@ const statusScroll = new Map();
 let backlogCollapsed = false;
 let queueCollapsed = false;
 const messages = byId("messages");
+const queuedMessagesEl = byId("queued-messages");
 const chatLog = byId("chat-log");
 const composer = byId("composer");
 const messageField = byId("message");
@@ -81,6 +82,7 @@ let lastMessage = 0;
 let tasks = [];
 let workByRepo = {};
 let projectsKey = "";
+let renderedChipOrderKey = "";
 let issueDay = new Date().toDateString();
 let stream = "";
 let renderedStream = "";
@@ -88,6 +90,8 @@ let pendingStream = null;
 let pendingMessages = [];
 let pendingMessageIds = new Set();
 let shownMessageIds = new Set();
+let queuedMessages = [];
+let renderedQueuedKey = "";
 let chatFrame = null;
 const chatScroll = new Map();
 let pendingChatScrollRepo = null;
@@ -885,9 +889,12 @@ function resetChatView(repo) {
   pendingStream = null;
   stream = "";
   renderedStream = "";
+  queuedMessages = [];
+  renderedQueuedKey = "";
   compacting = "";
   clearDiagramPanel(false);
   messages.replaceChildren();
+  queuedMessagesEl?.replaceChildren?.();
   updateStream("", "");
   byId("welcome").hidden = false;
   following = !chatScroll.has(repo);
@@ -1037,14 +1044,35 @@ function buildProjectTab(project, index, paused) {
   return tab;
 }
 
+function orderedProjects() {
+  return typeof orderProjects === "function"
+    ? orderProjects(currentProjects, loadProjectOrder(), {workByRepo, unreadRepos})
+    : {active: currentProjects, paused: []};
+}
+
+function projectChipOrderKey(ordered) {
+  return JSON.stringify([
+    ordered.active.map((project) => project.id),
+    ordered.paused.map((project) => project.id),
+  ]);
+}
+
+function syncProjectChipOrder() {
+  if (projectDrag || !currentProjects.length) return;
+  const ordered = orderedProjects();
+  if (projectChipOrderKey(ordered) === renderedChipOrderKey) return;
+  renderProjectChips();
+  syncProjectTabSelection();
+  renderProjectIndicators();
+}
+
 function renderProjectChips() {
   endProjectDrag();
   const focusedProject = repos.contains(document.activeElement)
     ? document.activeElement?.dataset?.project : null;
   const focusedPausedToggle = document.activeElement?.id === "paused-projects-toggle";
-  const ordered = typeof orderProjects === "function"
-    ? orderProjects(currentProjects, loadProjectOrder())
-    : {active: currentProjects, paused: []};
+  const ordered = orderedProjects();
+  renderedChipOrderKey = projectChipOrderKey(ordered);
   const {active, paused} = ordered;
   if (paused.some((project) => project.id === selected)) pausedProjectsOpen = true;
   const nodes = [buildAllRepositoriesTab()];
@@ -1130,6 +1158,7 @@ function selectProject(project) {
   }
   syncProjectTabSelection();
   renderProjectIndicators();
+  syncProjectChipOrder();
   renderRepoButtons(repoButtons, selectedRepo || "");
   renderPanes();
   restorePaneScroll(project);
@@ -1354,7 +1383,7 @@ function flushChat() {
     pendingStream = null;
     updateStream(next.text, next.html);
   }
-  byId("welcome").hidden = shownMessageIds.size > 0;
+  byId("welcome").hidden = shownMessageIds.size > 0 || queuedMessages.length > 0;
   if (pendingChatScrollRepo !== null && pendingChatScrollRepo === selectedRepo) {
     const target = pendingChatScrollRepo;
     pendingChatScrollRepo = null;
@@ -1363,6 +1392,26 @@ function flushChat() {
   } else {
     keepBottom();
   }
+}
+
+function renderQueuedMessages(items) {
+  const next = Array.isArray(items) ? items : [];
+  queuedMessages = next;
+  const key = JSON.stringify(next);
+  if (key === renderedQueuedKey) return;
+  renderedQueuedKey = key;
+  if (queuedMessagesEl) {
+    const nodes = next.map((item) => {
+      const entry = createMessage({...item, role: "user"});
+      entry.classList.add("queued");
+      const heading = entry.querySelector?.("h2");
+      if (heading) heading.append(element("span", "Queued", "queued-badge"));
+      return entry;
+    });
+    queuedMessagesEl.replaceChildren(...nodes);
+  }
+  byId("welcome").hidden = shownMessageIds.size > 0 || queuedMessages.length > 0;
+  keepBottom();
 }
 
 function scheduleChatFrame() {
@@ -1814,6 +1863,7 @@ async function poll() {
       stream = state.stream;
       queueStream(stream, state.streamHtml);
     }
+    renderQueuedMessages(state.queuedMessages || []);
     const nextCoordinator = state.coordinator || {};
     const tasksChanged = JSON.stringify(tasks) !== JSON.stringify(state.tasks);
     const choicesChanged = JSON.stringify([coordinator.models, coordinator.efforts])
@@ -1832,6 +1882,7 @@ async function poll() {
       renderPanes();
     }
     updateRepoActivity(state.repoActivity, selectedRepo ?? activeRepo);
+    syncProjectChipOrder();
     renderRepoButtons(state.buttons || [], selectedRepo ?? activeRepo);
     renderDiagramPanel(state.diagram || null, selectedRepo ?? activeRepo);
     const notice = byId("project-error");
@@ -1885,9 +1936,13 @@ async function submit(text, images = [], project = selected) {
     });
     if (result.message && (result.message.repo === undefined || selectedRepo === null || result.message.repo === selectedRepo)) {
       queueMessage(result.message);
+    } else if (result.queued && (result.queued.repo === undefined || selectedRepo === null || result.queued.repo === selectedRepo)) {
+      if (!queuedMessages.some((item) => item.id === result.queued.id)) {
+        renderQueuedMessages([...queuedMessages, result.queued]);
+      }
     }
     wakePoll();
-    return {ok: true, message: result.message || null};
+    return {ok: true, message: result.message || null, queued: result.queued || null};
   } catch (error) {
     errorField.textContent = error.message;
     return {ok: false, message: null};
