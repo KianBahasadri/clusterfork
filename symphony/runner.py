@@ -1189,8 +1189,6 @@ class Runner:
                 if tree != base_tree:
                     wip_rev = await git(
                         worktree,
-                        "-c", "user.name=Symphony",
-                        "-c", "user.email=symphony@users.noreply.github.com",
                         "commit-tree", tree, "-p", row["base"],
                         "-m", f"WIP {issue} {row['title']}",
                     )
@@ -1420,20 +1418,27 @@ class Runner:
             remote_main = await git(cwd, "rev-parse", "origin/main")
             if remote_main != base:
                 # Auto-rebase cleanly onto updated origin/main.
-                await git(
-                    cwd,
-                    "-c", "user.name=Symphony",
-                    "-c", "user.email=symphony@users.noreply.github.com",
-                    "commit", "-m", f"WIP {issue}",
-                )
+                await git(cwd, "reset", "--soft", base)
+                await git(cwd, "add", "-A")
+                await git(cwd, "commit", "-m", f"WIP {issue}")
                 try:
                     await git(cwd, "rebase", remote_main)
-                except RuntimeError:
+                except RuntimeError as rebase_error:
+                    unmerged = []
+                    with suppress(RuntimeError):
+                        unmerged = [
+                            path for path in (await git(cwd, "diff", "--name-only", "--diff-filter=U")).splitlines()
+                            if path.strip()
+                        ]
                     with suppress(RuntimeError):
                         await git(cwd, "rebase", "--abort")
                     with suppress(RuntimeError):
-                        await git(cwd, "reset", "--mixed", "HEAD~1")
-                    raise RuntimeError("Auto-rebase onto origin/main hit a merge conflict.") from None
+                        await git(cwd, "reset", "--mixed", base)
+                    if unmerged:
+                        files = ", ".join(unmerged[:5])
+                        raise RuntimeError(f"Auto-rebase onto origin/main hit a merge conflict ({files}).") from None
+                    detail = str(rebase_error).strip() or "git rebase failed."
+                    raise RuntimeError(f"Auto-rebase onto origin/main failed: {detail}") from None
                 base = remote_main
                 self.change(issue, base=base)
                 with (artifacts / "worker.log").open("ab") as log:
@@ -1442,10 +1447,13 @@ class Runner:
                     raise RuntimeError(f"Checks exited {status} after auto-rebasing onto origin/main.")
                 await git(cwd, "add", "-A")
                 tree = await git(cwd, "write-tree")
+                if tree == await git(cwd, "rev-parse", f"{base}^{{tree}}"):
+                    self.close_execution(publication, detail="No repository changes to publish after rebasing onto origin/main.")
+                    self.change(issue, phase="finishing")
+                    return await self.finish(issue)
 
             revision = await git(
-                cwd, "-c", "user.name=Symphony", "-c", "user.email=symphony@users.noreply.github.com",
-                "commit-tree", tree, "-p", base, "-m", f"{issue} {row['title']}",
+                cwd, "commit-tree", tree, "-p", base, "-m", f"{issue} {row['title']}",
             )
             workflows = await ci_workflows(cwd, base, revision)
             self.change(issue, revision=revision, tree=tree, workflows=json.dumps(workflows))
@@ -1456,6 +1464,7 @@ class Runner:
                     await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
                     await git(cwd, "merge-base", "--is-ancestor", revision, "origin/main")
                 except (RuntimeError, TimeoutError):
+                    self.change(issue, revision=None)
                     raise RuntimeError("Git push failed. " + (str(push_error) or "Timed out.")) from None
             self.close_execution(publication, detail=f"Pushed {revision} to main.")
             await self.after_push(issue)

@@ -568,9 +568,20 @@ def github_env():
     return {**env, "GH_TOKEN": os.environ["GITHUB_TOKEN"], "GIT_TERMINAL_PROMPT": "0"}
 
 
+GIT_IDENTITY = (
+    "-c", "user.name=Symphony",
+    "-c", "user.email=symphony@users.noreply.github.com",
+)
+
+
 async def git(path, *args):
-    return await command("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-                         *args, cwd=path, env=github_env())
+    return await command(
+        "git",
+        "-c", "credential.helper=",
+        "-c", "credential.helper=!gh auth git-credential",
+        *GIT_IDENTITY,
+        *args, cwd=path, env=github_env(),
+    )
 
 
 FILTER_TOKENS = re.compile(r"\\.|(?:^|(?<=/))\*\*/|\*\*|\[[a-zA-Z0-9-]+\]|.", re.DOTALL)

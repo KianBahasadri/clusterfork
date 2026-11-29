@@ -38,7 +38,8 @@ from symphony.runner import (
     install_agent_instructions, shared_agents, worker_prompt,
 )
 from symphony.services import (
-    CreatedIssueError, Linear, ci_workflows, estimate_scale, matches_filter, proposed_plan, with_plan,
+    CreatedIssueError, Linear, ci_workflows, estimate_scale, git as symphony_git,
+    matches_filter, proposed_plan, with_plan,
 )
 
 
@@ -352,8 +353,6 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.repo.parent.mkdir(parents=True)
         self.git(self.root, "init", "--bare", "--initial-branch=main", str(self.remote))
         self.git(self.repo.parent, "clone", str(self.remote), str(self.repo))
-        self.git(self.repo, "config", "user.name", "Fixture")
-        self.git(self.repo, "config", "user.email", "fixture@example.test")
         (self.repo / "README.md").write_text("Fixture repository\n")
         workflows = self.repo / ".github/workflows"
         workflows.mkdir(parents=True)
@@ -364,7 +363,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         (workflows / "ignore-text.yml").write_text("on:\n  push:\n    paths-ignore: ['**/*.txt']\n")
         (workflows / "nightly.yml").write_text("on: schedule\n")
         self.git(self.repo, "add", ".")
-        self.git(self.repo, "commit", "-m", "Initial fixture")
+        self.git(self.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                 "commit", "-m", "Initial fixture")
         self.git(self.repo, "push", "origin", "main")
 
         fake_bin = self.root / "bin"
@@ -379,6 +379,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         context = patch.dict(os.environ, {
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "HOME": str(self.home),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
             "GITHUB_TOKEN": "fixture",
             "LINEAR_WEBHOOK_SECRET": "fixture-webhook-secret",
             "FIXTURE_ROOT": str(self.root),
@@ -413,13 +415,12 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.git(self.root, "init", "--bare", "--initial-branch=main", str(remote))
         self.git(path.parent, "clone", str(remote), str(path))
-        self.git(path, "config", "user.name", "Fixture")
-        self.git(path, "config", "user.email", "fixture@example.test")
         (path / "README.md").write_text("Second fixture repository\n")
         if rules is not None:
             (path / "AGENTS.md").write_text(rules)
         self.git(path, "add", ".")
-        self.git(path, "commit", "-m", "Initial fixture")
+        self.git(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                 "commit", "-m", "Initial fixture")
         self.git(path, "push", "origin", "main")
         return path
 
@@ -2090,8 +2091,39 @@ else:
             await self.phase("parked", issue="ADHOC-2")
         task = self.runner.task("ADHOC-2")
         self.assertIn("merge conflict", task["detail"])
+        self.assertIn("verified.txt", task["detail"])
         self.assertEqual(task["branch"], "symphony/parked-ADHOC-2")
         self.assertEqual(self.git(self.remote, "show", "symphony/parked-ADHOC-2:verified.txt"), "Worker conflict")
+
+        # 3. Non-conflict git rebase failure preserves the real git error instead of blaming a merge conflict.
+        self.runner.enqueue_adhoc(REPO, "Rebase error test")
+
+        async def advance_and_fail_rebase(issue):
+            other = self.root / "error-clone"
+            self.git(self.root, "clone", str(self.remote), str(other))
+            (other / "NOTES.md").write_text("Another upstream commit\n")
+            self.git(other, "add", "NOTES.md")
+            self.git(other, "-c", "user.name=Other", "-c", "user.email=other@example.test",
+                     "commit", "-m", "Upstream notes")
+            self.git(other, "push", "origin", "main")
+
+            async def failing_git(path, *args):
+                if args and args[0] == "rebase" and args[1:] != ("--abort",):
+                    raise RuntimeError("fatal: unable to create lockfile")
+                return await symphony_git(path, *args)
+
+            with patch("symphony.runner.git", side_effect=failing_git):
+                return await original_publish(issue)
+
+        with patch.dict(os.environ, {"FIXTURE_CONTENT": "Worker non-conflict\n", "FIXTURE_SKIP_CHECKS": "1"}), \
+             patch.object(self.runner, "publish", side_effect=advance_and_fail_rebase):
+            await self.runner.dispatch_queued()
+            await self.phase("parked", issue="ADHOC-3")
+        task = self.runner.task("ADHOC-3")
+        self.assertIn("unable to create lockfile", task["detail"])
+        self.assertNotIn("merge conflict", task["detail"])
+        self.assertEqual(task["branch"], "symphony/parked-ADHOC-3")
+        self.assertEqual(self.git(self.remote, "show", "symphony/parked-ADHOC-3:verified.txt"), "Worker non-conflict")
 
     async def test_flash_failures_cold_reset_and_auto_escalate_to_hydrogen(self):
         self.seed_agy_token()
