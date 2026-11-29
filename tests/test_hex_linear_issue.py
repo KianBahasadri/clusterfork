@@ -627,6 +627,12 @@ class LinearInstructionsTests(unittest.TestCase):
         self.assertIn(f"model: {issue.MODEL}\n", instructions)
         self.assertTrue(issue.MODEL.endswith("#max"))
 
+    def test_instructions_forbid_inventing_unrequested_scope_or_copying_project_constraints(self):
+        instructions = (ROOT / "hex/linear-agent.md").read_text()
+        self.assertIn("Do NOT add, invent, or extrapolate anything the speaker did not ask for:", instructions)
+        self.assertIn("Never pull project-wide rules, constraints, background, or historical context", instructions)
+        self.assertNotIn("how the work fits into the system", instructions)
+
 
 if __name__ == "__main__":
     unittest.main()

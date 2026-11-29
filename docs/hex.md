@@ -236,10 +236,12 @@ including older and cross-project prerequisites. An open analysis or plan is a
 blocker when the new work depends on its outcome.
 
 The assistant performs project and issue creation, edits, assignments and
-dependency changes directly through MCP. Its instructions require preserving
-the dictated context, supplying priority and estimate, using Backlog for new
-issues unless requested otherwise, checking duplicates, verifying saved changes
-and correcting recoverable errors. After an uncertain save, it checks the
+dependency changes directly through MCP. Its instructions require sticking
+strictly to what the speaker specified (without inventing requirements,
+checklists, or copying unmentioned project constraints), supplying priority and
+estimate, using Backlog for new issues unless requested otherwise, checking
+duplicates, verifying saved changes and correcting recoverable errors. After an
+uncertain save, it checks the
 result before retrying. These checks run in the agent. The Python helper runs
 the CLI and handles the desktop interaction. Each private OpenCode invocation
 has a twenty-minute limit.
