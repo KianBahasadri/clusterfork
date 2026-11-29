@@ -763,7 +763,10 @@ function renderIssue(issue, today, cardOnly = false) {
   if (!cardOnly) preview.id = "issue-open-" + issue.identifier;
   preview.setAttribute("aria-haspopup", "dialog");
   preview.setAttribute("aria-controls", "issue-dialog");
-  preview.addEventListener("click", () => openIssue(issue.identifier));
+  preview.addEventListener("click", () => {
+    if (cardOnly) planCardPopup?.close();
+    openIssue(issue.identifier);
+  });
   const link = element("span", issue.identifier, "issue-link");
   if (!cardOnly) link.id = "issue-link-" + issue.identifier;
   const deadline = issueDeadline(issue.dueDate, today);
@@ -865,7 +868,6 @@ function renderIssue(issue, today, cardOnly = false) {
         accept.disabled = alreadyApproved || busy;
         accept.dataset.state = alreadyApproved ? "approved" : busy ? "pending" : "active";
         accept.addEventListener("click", () => acceptPlan(issue.identifier, issue.planHash, key));
-        bindPlanCardPopup(accept, issue.identifier);
         const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
         err.setAttribute("role", "status");
         err.hidden = !proposalErrors.has(key);
@@ -974,15 +976,16 @@ function bindPlanCardPopup(button, issueId) {
     const cancelClose = () => clearTimeout(closeTimer);
     const close = () => {
       if (planCardPopup?.node !== popup) return;
-      planCardPopup = null;
       cancelClose();
       button.removeEventListener("pointerleave", maybeClose);
       button.removeEventListener("blur", maybeClose);
       window.removeEventListener("resize", close);
+      chatLog.removeEventListener("scroll", close);
       button.removeAttribute("aria-controls");
       button.setAttribute("aria-expanded", "false");
       if (popup.matches(":popover-open")) popup.hidePopover();
       popup.remove();
+      planCardPopup = null;
     };
     const maybeClose = () => {
       cancelClose();
@@ -996,6 +999,7 @@ function bindPlanCardPopup(button, issueId) {
     popup.addEventListener("focusout", maybeClose);
     popup.addEventListener("pointerenter", cancelClose);
     window.addEventListener("resize", close);
+    chatLog.addEventListener("scroll", close, {passive: true});
     popup.addEventListener("toggle", (event) => {
       if (event.newState === "closed") close();
     });
@@ -1955,6 +1959,7 @@ function updateProjects(projects, redraw) {
 
 function selectProject(project) {
   capturePaneScroll();
+  if (project !== selected) resetComposerSummary();
   selected = project;
   if (project) acknowledgeProjectAttention(project);
   if (currentProjects.length) saveSelectedProject(project);
@@ -2227,19 +2232,43 @@ function copyTextToClipboard(text) {
   return Promise.reject(new Error("Clipboard access is unavailable."));
 }
 
-const summariesToCopy = new WeakMap();
+const summaryCopies = new WeakMap();
+
+function resetComposerSummary() {
+  const button = byId("copy-context-btn");
+  if (!button || !summaryCopies.delete(button)) return;
+  button.disabled = false;
+  button.textContent = button.dataset.defaultLabel;
+  button.title = button.dataset.defaultTitle;
+  button.dataset.state = "";
+}
 
 async function summarizeAndCopyContext(button, range = null) {
   if (!button || button.disabled) return;
-  const originalLabel = button.dataset.defaultLabel || button.textContent || "Copy summary";
-  button.dataset.defaultLabel = originalLabel;
+  button.dataset.defaultLabel ??= button.textContent || "Copy summary";
+  button.dataset.defaultTitle ??= button.title || "";
+  const {defaultLabel, defaultTitle} = button.dataset;
+  const project = selected;
+  const cached = summaryCopies.get(button);
+  const copy = {project, summary: cached?.project === project ? cached.summary : ""};
+  summaryCopies.set(button, copy);
+  const isCurrent = () => summaryCopies.get(button) === copy;
+  const showResult = (label, state, delay) => {
+    button.textContent = label;
+    button.dataset.state = state;
+    setTimeout(() => {
+      if (isCurrent()) {
+        button.textContent = defaultLabel;
+        button.title = defaultTitle;
+        button.dataset.state = "";
+      }
+    }, delay);
+  };
   button.disabled = true;
   button.textContent = "Summarizing…";
   button.dataset.state = "loading";
-  const project = selected;
   try {
-    const cached = summariesToCopy.get(button);
-    let summary = cached?.project === project ? cached.summary : "";
+    let summary = copy.summary;
     let clipboardWrite;
     if (!summary) {
       const payload = {project};
@@ -2269,39 +2298,30 @@ async function summarizeAndCopyContext(button, range = null) {
       }
       summary = await request;
     }
-    if (!await clipboardWrite) {
+    const copied = await clipboardWrite;
+    if (!isCurrent()) return;
+    if (!copied) {
       try {
         await copyTextToClipboard(summary);
       } catch (error) {
-        summariesToCopy.set(button, {project, summary});
+        if (!isCurrent()) return;
+        copy.summary = summary;
         button.textContent = "Copy generated summary";
         button.title = error.message || "Click to copy the generated summary.";
         button.dataset.state = "";
         return;
       }
     }
-    summariesToCopy.delete(button);
-    button.title = "";
-    button.textContent = "Copied!";
-    button.dataset.state = "copied";
-    setTimeout(() => {
-      if (button.dataset.state === "copied") {
-        button.textContent = originalLabel;
-        button.dataset.state = "";
-      }
-    }, 2000);
+    if (!isCurrent()) return;
+    copy.summary = "";
+    button.title = defaultTitle;
+    showResult("Copied!", "copied", 2000);
   } catch (error) {
-    button.textContent = "Summary failed";
+    if (!isCurrent()) return;
     button.title = error?.message || "Could not summarize context.";
-    button.dataset.state = "error";
-    setTimeout(() => {
-      if (button.dataset.state === "error") {
-        button.textContent = originalLabel;
-        button.dataset.state = "";
-      }
-    }, 3000);
+    showResult("Summary failed", "error", 3000);
   } finally {
-    button.disabled = false;
+    if (isCurrent()) button.disabled = false;
   }
 }
 

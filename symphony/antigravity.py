@@ -783,9 +783,12 @@ class Antigravity:
         if entry.get("blocked", {}).get(group, 0) > time.time():
             return False
         keys = PARTNER_QUOTA_WINDOWS if partner_model(model) else QUOTA_WINDOWS
+        limits = entry.get("limits", {})
+        if reserve:
+            limits = current_quota(limits, entry.get("checkedAt"))
         return all(limit.get("left", 100) > reserve
                    or (limit.get("resetsAt") or entry.get("checkedAt", time.time()) + 300) <= time.time()
-                   for key in keys if isinstance(limit := entry.get("limits", {}).get(key), dict))
+                   for key in keys if isinstance(limit := limits.get(key), dict))
 
     def next_alternating_account(self, model=None, *, reserve=0):
         keys = list(self.accounts)
@@ -1023,8 +1026,7 @@ class Antigravity:
                 return True, ""
         if self.usage_error and not partner_model(self.usage_error["model"]):
             return False, self.usage_error.get("detail") or "Antigravity quota exhausted."
-        for window in QUOTA_WINDOWS:
-            entry = self.rate_limits.get(window)
+        for window, entry in self.model_rate_limits(ESCALATION_MODEL, fresh=True).items():
             if isinstance(entry, dict) and isinstance(entry.get("left"), (int, float)):
                 if entry["left"] <= ESCALATION_QUOTA_MIN_LEFT:
                     return False, (

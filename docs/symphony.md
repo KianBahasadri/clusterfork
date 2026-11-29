@@ -95,9 +95,11 @@ Backlog, or followed by a newer user turn), and shows the same label inside
 unstarted Backlog cards' `Proposed plan` dropdown, backed by same-origin
 `POST /api/approve` with live `planHash` verification, which moves the issue
 straight to Linear `Todo` for automatic Flash dispatch. Hover or focus the
-accept button to open the same card shown in Backlog. **Accept plan and pause**
-moves the issue to `Todo` and holds its dispatch across restarts. Use **Resume**
-on that issue's queue card to release it. When the coordinator finds closely
+accept button in chat to open the same card shown in Backlog. The popup closes
+when chat scrolls or the issue details open. **Accept plan and pause** moves the
+issue to `Todo` and holds its dispatch across restarts. Use **Resume** on its
+queue card to release it, or move the issue out of `Todo` to clear the hold.
+When the coordinator finds closely
 related Backlog or Unsure issues in the same repository with the same Preview
 setting, **Batch with …** asks it to fold them into the primary plan and link
 the absorbed issues as Linear duplicates. The revised plan awaits approval.
@@ -312,9 +314,10 @@ or oversized shared file prevents startup or appears as a viewer error.
    + redacted `worker.log` tail + trigger), and runs one fresh headless
    `agy --model gemini-4-hydrogen-high` worker (30-minute timeout, secrets
    stripped). Two guards protect quota:
-   - If Antigravity is signed out, has an active usage error, or either `5h` or
-     `weekly` quota is at `<= 20%` remaining (80% guard), auto-escalation is
-     skipped and the task parks with the quota reason.
+   - If Antigravity is signed out, has an active usage error, or a current 5-hour
+     or weekly quota window has at most 20% remaining, auto-escalation is skipped
+     and the task parks with the quota reason. The reserve check ignores quota
+     snapshots two minutes old and windows past their reset time.
    - If OpenCode Go fails with a provider auth/quota/rate-limit error (401/429),
      Symphony sets `paused` and parks the task without wasting Antigravity
      escalation quota. Use `/continue` after resolving the provider issue.

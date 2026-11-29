@@ -125,7 +125,7 @@ jobs:
             -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/cache -e XDG_CONFIG_HOME=/tmp/config \
             --mount "type=bind,source=$PWD/tests,target=/app/tests,readonly" \
             "$IMAGE:$TARGET_SHA" /opt/symphony/bin/python -m unittest discover \
-              -s /app/tests -p test_symphony_chat.py -k test_preview -k test_plan_ -k test_collapsed_summary -v
+              -s /app/tests -p test_symphony_chat.py -k test_preview -k test_plan_ -k summary -v
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:

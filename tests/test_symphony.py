@@ -1558,6 +1558,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         agy = Antigravity(self.runner, None, home_dir=self.home)
         self.assertEqual(agy.can_auto_escalate()[0], False)
         agy.account = "antigravity"
+        agy.quota_checked_at = time.time()
         agy.rate_limits = {"5h": {"left": 21, "resetsAt": None}, "weekly": {"left": 50, "resetsAt": None}}
         self.assertEqual(agy.can_auto_escalate(), (True, ""))
         agy.rate_limits = {"5h": {"left": 20, "resetsAt": None}, "weekly": {"left": 50, "resetsAt": None}}
@@ -1568,6 +1569,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         allowed, reason = agy.can_auto_escalate()
         self.assertFalse(allowed)
         self.assertIn("weekly", reason)
+        agy.rate_limits["weekly"]["resetsAt"] = time.time() - 1
+        self.assertEqual(agy.can_auto_escalate(), (True, ""))
 
     async def test_antigravity_usage_exhaustion_alerts_once_recovers_and_handles_turn_failures(self):
         self.seed_agy_token()
@@ -1624,13 +1627,15 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         agy = self.app().coordinator
         await agy.connect()
         now = time.time()
-        limits = {"5h": {"left": 3, "resetsAt": now - 1}, "weekly": {"left": 51, "resetsAt": now + 3600}}
+        limits = {"5h": {"left": 3, "resetsAt": now - 1}, "weekly": {"left": 19, "resetsAt": now + 3600}}
         with patch("symphony.antigravity.fetch_code_assist_quota", return_value=(limits, "Pro")):
             await agy.refresh_quota()
         self.assertEqual(agy.status()["rateLimits"], {"weekly": limits["weekly"]})
+        self.assertFalse(agy.can_auto_escalate()[0])
         agy.accounts[agy.active_account]["checkedAt"] = now - 121
         self.assertEqual(agy.status()["rateLimits"], {})
         self.assertEqual(agy.saved_accounts()[0]["rateLimits"], {})
+        self.assertEqual(agy.can_auto_escalate(), (True, ""))
 
     async def test_mcp_bridge_and_internal_tool_endpoint_enforce_bearer_auth(self):
         init = mcp_handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -2744,6 +2749,40 @@ else:
         self.assertEqual(restarted.held_plans(), [])
         self.assertTrue(self.runner.wake.is_set())
 
+    async def test_accept_and_pause_rolls_back_if_linear_rejects_the_state_change(self):
+        app = self.app()
+        plan = "Write a verification file."
+        live = {"state": {"name": "Backlog", "type": "backlog"},
+                "description": f"## Proposed Plan\n\n{plan}"}
+
+        async def move(*_args):
+            self.assertEqual(self.runner.held_plans(), [ISSUE])
+            raise RuntimeError("Linear update failed")
+
+        with patch.object(app, "live_issue", return_value=(live, REPO)), \
+             patch.object(app.linear, "set_state", side_effect=move):
+            plan_hash = hashlib.sha256(plan.encode()).hexdigest()
+            with self.assertRaisesRegex(RuntimeError, "Linear update failed"):
+                await app.approve_plan({"issue": ISSUE, "planHash": plan_hash, "pause": True})
+        self.assertEqual(self.runner.held_plans(), [])
+
+    async def test_plan_hold_clears_after_a_queued_issue_leaves_todo(self):
+        for name, kind, attempts in [("Backlog", "backlog", 0), ("Unsure", "backlog", 0),
+                                     ("In Progress", "started", 1)]:
+            with self.subTest(state=name):
+                snapshot = [{"id": "project", "repo": REPO, "issues": [
+                    {"identifier": ISSUE, "state": {"name": name, "type": kind}},
+                ]}]
+                self.runner.set_plan_hold(ISSUE, True)
+                self.runner.sync_todo_issues(snapshot)
+                self.assertEqual(self.runner.held_plans(), [ISSUE])
+                self.queue_linear_todo()
+                self.runner.change(ISSUE, attempts=attempts)
+                self.runner.sync_todo_issues(snapshot)
+                self.assertEqual(self.runner.held_plans(), [])
+                self.assertEqual(self.runner.status(), [])
+        self.assertEqual(self.queue_linear_todo(), [ISSUE])
+
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     async def test_plan_proposal_stays_hidden_after_task_completes_and_page_reloads(self):
         app = self.app()
@@ -3367,6 +3406,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 
         # 1. Antigravity quota <= 20% left -> skips Hydrogen escalation and parks cleanly.
         app.coordinator.rate_limits = {"5h": {"left": 15, "resetsAt": None}, "weekly": {"left": 80, "resetsAt": None}}
+        app.coordinator.accounts[app.coordinator.active_account]["checkedAt"] = time.time()
         self.runner.enqueue_adhoc(REPO, "Low quota task")
         with patch.dict(os.environ, {"FIXTURE_CHECKS_FAIL": "1"}):
             await self.runner.dispatch_queued()

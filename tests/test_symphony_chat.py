@@ -2347,6 +2347,19 @@ class ChatBrowserTests(unittest.TestCase):
                          self.page.locator("#backlog .issue-card-row").inner_text())
         self.page.keyboard.press("Escape")
         popup.wait_for(state="detached", timeout=2000)
+        self.page.locator("#plan-summary-KIAN-50").click()
+        self.page.locator("#backlog .plan-accept-button").hover()
+        self.assertEqual(popup.count(), 0)
+        pending_btn.hover()
+        popup.wait_for(state="visible", timeout=2000)
+        self.page.locator("#chat-log").dispatch_event("scroll")
+        popup.wait_for(state="detached", timeout=2000)
+        self.page.mouse.move(0, 0)
+        pending_btn.focus()
+        popup.locator(".issue-preview").click()
+        self.assertTrue(self.page.locator("#issue-dialog").is_visible())
+        self.assertEqual(popup.count(), 0)
+        self.page.locator("#issue-close").click()
         # The trailing button shares errors with the inline button and retries after a failure.
         pending_btn.click()
         self.page.wait_for_function(
@@ -2442,6 +2455,40 @@ class ChatBrowserTests(unittest.TestCase):
         self.page.evaluate("window.finishSummary()")
         self.page.wait_for_function("document.querySelector('.session-copy-btn').textContent === 'Copied!'", timeout=2000)
         self.assertEqual(self.page.evaluate("window.summaryWrites"), ["started", "Old session"])
+
+    def test_composer_summary_resets_on_project_switch(self):
+        self.page.evaluate("""() => {
+          window.summaryRequests = [];
+          window.ClipboardItem = undefined;
+          Object.defineProperty(navigator, "clipboard", {value: {
+            writeText: async () => { throw Error("Clipboard denied"); },
+          }});
+          window.fetch = (_path, options) => new Promise(resolve => {
+            summaryRequests.push({
+              project: JSON.parse(options.body).project,
+              finish: () => resolve({ok: true, json: async () => ({summary: "Generated summary"})}),
+            });
+          });
+          selectProject("project-a");
+        }""")
+        button = self.page.locator("#copy-context-btn")
+        button.click()
+        self.page.evaluate("summaryRequests[0].finish()")
+        self.page.wait_for_function("document.getElementById('copy-context-btn').textContent === 'Copy generated summary'",
+                                    timeout=2000)
+
+        self.page.evaluate('selectProject("project-b")')
+        self.assertEqual(button.text_content(), "Copy summary")
+        self.assertNotIn("Clipboard denied", button.get_attribute("title"))
+        button.click()
+        self.assertEqual(self.page.evaluate("summaryRequests.map(request => request.project)"), ["project-a", "project-b"])
+        self.page.evaluate("""async () => {
+          selectProject("project-a");
+          summaryRequests[1].finish();
+          await new Promise(requestAnimationFrame);
+        }""")
+        self.assertEqual(button.text_content(), "Copy summary")
+        self.assertTrue(button.is_enabled())
 
     def test_repo_prompt_buttons_render_per_repo_and_prepend_on_submit(self):
         self.page.evaluate("""() => {

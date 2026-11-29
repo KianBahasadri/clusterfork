@@ -448,7 +448,7 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 .plan-accept-button { background: var(--action-primary); border-color: transparent; font-weight: 500; }
 .plan-accept-button:hover:not(:disabled) { background: var(--action-primary-hover); }
 .plan-accept-button:disabled { opacity: .65; cursor: default; }
-.plan-secondary-button, .queued-remove-button {
+.plan-secondary-button {
   padding: 9px 16px;
   border: 1px solid color-mix(in srgb, var(--line) 25%, transparent);
   border-radius: var(--radius);
@@ -507,13 +507,12 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   font: 500 11px/1.4 var(--mono);
   vertical-align: middle;
 }
-.queued-edit-button {
+.queued-edit-button, .queued-remove-button {
   margin-left: 8px;
   min-height: 22px;
   padding: 1px 8px;
   font-size: .74rem;
 }
-.queued-remove-button { margin-left: 8px; }
 .queued-editor { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .queued-edit-input {
   width: 100%;

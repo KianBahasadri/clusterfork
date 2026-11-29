@@ -801,7 +801,12 @@ class Symphony:
         # Install the hold before moving to Todo so even a fast webhook cannot dispatch it.
         if pause:
             self.runner.set_plan_hold(issue_id, True)
-        await self.linear.set_state(issue_id, "Todo", "unstarted")
+        try:
+            await self.linear.set_state(issue_id, "Todo", "unstarted")
+        except (Exception, asyncio.CancelledError):
+            if pause:
+                self.runner.set_plan_hold(issue_id, False)
+            raise
         self.request_issue_refresh()
         if pause:
             self.runner.chat("system", f"Moved {issue_id} to Todo and paused its dispatch.", repo=repo)

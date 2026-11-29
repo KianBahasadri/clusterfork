@@ -1429,6 +1429,7 @@ class Runner:
         queued_new = []
         now = time.time()
         with self.db:
+            held = set(self.held_plans())
             existing = {
                 row["issue"]: row
                 for row in self.db.execute("SELECT issue, project, repo, phase, preview, attempts FROM tasks")
@@ -1462,7 +1463,8 @@ class Runner:
             for identifier, row in existing.items():
                 if row["phase"] != "queued" or not row["project"] or identifier in live_todos:
                     continue
-                if row["attempts"] and live_started.get(identifier) == (row["project"], row["repo"]):
+                if (identifier not in held and row["attempts"]
+                        and live_started.get(identifier) == (row["project"], row["repo"])):
                     continue
                 self.drop_queued_linear_task(row, closed=identifier in closed_issues)
             self.db.executemany("DELETE FROM settings WHERE key=?",
@@ -1473,13 +1475,17 @@ class Runner:
         return queued_new
 
     def drop_queued_linear_task(self, row, *, closed=False):
+        issue = row["issue"]
         if row["preview"]:
             detail = CLOSED_IN_LINEAR_DETAIL if closed else "Issue left the Symphony queue."
-            self.db.execute("UPDATE tasks SET phase='preview_cleanup', detail=? WHERE issue=? AND phase='queued'",
-                            (detail, row["issue"]))
+            dropped = self.db.execute(
+                "UPDATE tasks SET phase='preview_cleanup', detail=? WHERE issue=? AND phase='queued'", (detail, issue),
+            )
             self.wake.set()
         else:
-            self.db.execute("DELETE FROM tasks WHERE issue=? AND phase='queued'", (row["issue"],))
+            dropped = self.db.execute("DELETE FROM tasks WHERE issue=? AND phase='queued'", (issue,))
+        if dropped.rowcount:
+            self.db.execute("DELETE FROM settings WHERE key=?", (PLAN_HOLD_PREFIX + issue,))
 
     def preview_action(self, issue, revision, action, feedback=None):
         if not isinstance(issue, str) or not TASK_ID_RE.fullmatch(issue):
