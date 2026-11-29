@@ -17,7 +17,7 @@ import yaml
 
 from symphony import updates
 from symphony.__main__ import Handler, IdleHandler, Symphony
-from symphony.runner import Runner
+from symphony.runner import BusyError, Runner
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,6 +102,46 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.runner.draining = False
         self._set_phase("finish_failed")
         self.assertTrue(await self.app.idle())
+
+    async def test_update_drain_finishes_queued_chat_and_rejects_new_submissions(self):
+        self.app.busy_repos.add("")
+        self.assertIn("queued", await self.app.submit({"text": "Existing queued message"}))
+        self.app.busy_repos.clear()
+        self.app.updates.available = True
+        await self.app.set_draining(True)
+        self.assertFalse(await self.app.idle())
+        with self.assertRaisesRegex(BusyError, "holding new work"):
+            await self.app.submit({"text": "New message"})
+
+        finished = asyncio.Event()
+
+        async def handle(*_args):
+            finished.set()
+
+        with patch.object(self.app, "handle", side_effect=handle) as mocked, \
+             patch.object(self.runner, "dispatch_queued") as dispatch:
+            pump = asyncio.create_task(self.app.pump())
+            try:
+                await asyncio.wait_for(finished.wait(), 2)
+                self.assertTrue(await self.app.idle())
+                mocked.assert_awaited_once_with("", "Existing queued message", "Existing queued message", [])
+                dispatch.assert_not_called()
+            finally:
+                pump.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pump
+
+    async def test_cancel_queued_message_removes_it_and_its_attachments(self):
+        image = self.runner.save_chat_image("png", b"image")
+        queue = self.app.queue_for("")
+        queue.append({"id": 7, "repo": "", "text": "obsolete", "message": "obsolete",
+                      "images": [{"name": image, "type": "image/png"}], "deferred": True})
+        self.assertFalse(await self.app.idle())
+        self.assertEqual(await self.app.edit_queued_message({"id": 7, "action": "cancel"}), {"canceled": 7})
+        self.assertTrue(await self.app.idle())
+        self.assertFalse(self.runner.chat_image_path(image).exists())
+        with self.assertRaises(BusyError):
+            await self.app.edit_queued_message({"id": 7, "action": "cancel"})
 
     async def test_state_uses_cached_update_status_without_registry_requests(self):
         self.app.updates.available = True

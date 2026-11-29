@@ -22,12 +22,11 @@ from urllib.request import Request, urlopen
 
 from .execution import redact
 from .services import stop_process
-from .runner import BusyError
+from .runner import BusyError, ESCALATION_TIMEOUT_SECONDS, SKILL_ROOT, WORKER_SKILLS
 
 
 LINEAR_MCP_URL = "https://mcp.linear.app/mcp"
-LINEAR_SKILL_SOURCE = Path(__file__).resolve().parents[1] / "skills" / "linear"
-GUARANINE_SKILL_SOURCE = Path(__file__).resolve().parents[1] / "skills" / "guaranine"
+LINEAR_SKILL_SOURCE = SKILL_ROOT / "linear"
 DEFAULT_CHAT_MODEL = "gemini-4-neon-high"
 ESCALATION_MODEL = "gemini-4-hydrogen-high"
 LOGIN_MODEL = "gemini-4-hydrogen-low"
@@ -570,7 +569,8 @@ class Antigravity:
 
     def install_skills(self):
         skills_root = self.home_dir / ".gemini" / "antigravity-cli" / "skills"
-        for name, source in (("linear", LINEAR_SKILL_SOURCE), ("guaranine", GUARANINE_SKILL_SOURCE)):
+        for name in (*WORKER_SKILLS, "linear"):
+            source = SKILL_ROOT / name
             target = skills_root / name
             if source.is_dir():
                 self._ensure_symlink(target, source)
@@ -615,8 +615,10 @@ class Antigravity:
         elif skills.is_dir():
             with suppress(OSError):
                 shutil.rmtree(skills)
-        if GUARANINE_SKILL_SOURCE.is_dir():
-            self._ensure_symlink(skills / "guaranine", GUARANINE_SKILL_SOURCE)
+        for name in WORKER_SKILLS:
+            source = SKILL_ROOT / name
+            if source.is_dir():
+                self._ensure_symlink(skills / name, source)
         data = (self.accounts.get(account_id) or {}).get("token") if account_id else None
         if data is None:
             data = self._read_token_data(self.token_path)
@@ -1944,7 +1946,7 @@ class Antigravity:
         self.interrupted_repos.add(repo)
         await stop_process(process)
 
-    async def run_escalation_worker(self, issue, repo, prompt, cwd, log, *, timeout=1200, model=None):
+    async def run_escalation_worker(self, issue, repo, prompt, cwd, log, *, timeout=ESCALATION_TIMEOUT_SECONDS, model=None):
         """Run a fresh headless agy worker for Tier-2 auto-escalation (secrets stripped)."""
         chosen = model or os.environ.get("SYMPHONY_ESCALATION_MODEL", ESCALATION_MODEL)
         deadline = time.monotonic() + timeout

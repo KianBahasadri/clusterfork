@@ -178,9 +178,9 @@ tab. Slash commands do not accept images.
 Submitting shows an accessible Sending status immediately and displays the
 canonical server-saved message without waiting for the next poll; messages sent
 while a turn is already running appear as queued below the active stream, can be
-edited in place (`POST /api/chat/queued` via the **Edit** button or shortcut)
-before starting, and are inserted into the transcript after the prior turn
-finishes. **Copy summary** (in the composer bar for the active session, and on
+edited in place with **Edit** or removed with **Cancel** before starting. Queued
+messages enter the transcript when the prior turn finishes. **Copy summary**
+(in the composer bar for the active session, and on
 each collapsed previous-session header for that historical session slice)
 summarizes the transcript with the worker model (`POST /api/chat/summarize`) and
 copies it to the clipboard. Coordinator
@@ -211,7 +211,7 @@ concurrent coordinators and escalations can run simultaneously across accounts
 without blocking each other. Tier-2 Hydrogen escalation workers instead use
 separate `.symphony-worker-accounts/<account_id|default>` homes containing only
 the account's private OAuth token (`0600`), a shared `brain/` symlink, and safe
-worker reference skills (`guaranine`); they
+worker reference skills (`guaranine` and `design-guide`); they
 never receive `mcp_config.json`, `skills/linear`, or `LINEAR_API_KEY`, so live
 Linear MCP access cannot leak into worker runs.
 New coordinator sessions (including `/new`) alternate round-robin across saved
@@ -279,7 +279,9 @@ coordinator turn:
   after 60 seconds. Conversation IDs and chat history survive account changes.
 
 Symphony links `agents/AGENTS.md` into `worker-config/opencode/AGENTS.md` so
-OpenCode workers discover the shared defaults natively. A missing, unreadable,
+OpenCode workers discover the shared defaults natively. The coordinator and
+both worker tiers receive the bundled `design-guide` skill and its references
+and assets for UI work. A missing, unreadable,
 or oversized shared file prevents startup or appears as a viewer error.
 
 ## 2-tier workers, auto-escalation, and shipping
@@ -298,7 +300,7 @@ or oversized shared file prevents startup or appears as a viewer error.
    `check_failed`, `worker_error`, or `blocked`), Symphony cold-resets the
    worktree to `origin/main`, builds a compact failure receipt (`git diff --stat`
    + redacted `worker.log` tail + trigger), and runs one fresh headless
-   `agy --model gemini-4-hydrogen-high` worker (20-minute timeout, secrets
+   `agy --model gemini-4-hydrogen-high` worker (30-minute timeout, secrets
    stripped). Two guards protect quota:
    - If Antigravity is signed out, has an active usage error, or either `5h` or
      `weekly` quota is at `<= 20%` remaining (80% guard), auto-escalation is
@@ -318,7 +320,9 @@ or oversized shared file prevents startup or appears as a viewer error.
    diff to `symphony/parked-<id>`, removes the pushed worktree, marks the task
    `phase='parked'`, posts the concrete error and branch in chat, and
    immediately releases the repository lock so the next queued task starts.
-   Use `/retry <id>` to re-queue a parked task and `/stats` to review recent
+   Use `/retry <id>` to re-queue a parked task. Retried Linear issues can run
+   while still `In Progress` in the same project, using the live title, plan,
+   labels, and blockers. Use `/stats` to review recent
    Flash pass rates, Hydrogen escalation triggers, and parked counts. Closing
    the Linear issue (`Done`, `Canceled`, or `Duplicate`) automatically clears
    its stopped task and repository alert badge without `/retry`.
@@ -430,8 +434,9 @@ Each image bakes its source commit as `SYMPHONY_COMMIT`. Symphony checks GHCR
 and GitHub Actions `main` builds (`test` / `image`) every 60 seconds, showing
 the update banner with compare link and commit summary both while a newer image
 is building (`building`) and once its GHCR `:main` digest publishes (`ready`).
-Clicking **Hold work** / **Update** drains new dispatches until active work
-finishes; draining enables while an update is building or ready and clears
+Clicking **Hold work** / **Update** holds worker dispatch and rejects new chat
+submissions while active work and already-queued chat messages finish. Draining
+enables while an update is building or ready and clears
 automatically if the build fails or no update remains pending (**Cancel**
 restores dispatch immediately; draining resets on restart). Browser tabs automatically
 reload when a newer server `version` is detected once the composer and modals

@@ -10,6 +10,7 @@ publication, and tool restrictions remain authoritative.
 - Work only in the assigned repository, worktree, and approved scope. Leave
   unrelated changes alone.
 - Read the repository's documentation and follow its conventions before editing.
+- Read and apply the `design-guide` skill whenever building or modifying UI components.
 - Prefer the standard library and existing dependencies. Add a dependency only
   when the task cannot be done simply without it.
 - Keep implementations flat, explicit, and easy to review. Do not add fallbacks,

@@ -732,10 +732,10 @@ class Symphony:
 
     async def set_draining(self, draining):
         target = bool(draining and self.updates.pending)
-        was_draining = self.runner.draining
+        if target and self._manual_pause() and self.any_queued():
+            raise BusyError("Resume Symphony or cancel the queued chat messages before holding work for an update.")
         self.runner.draining = target
-        if not target and (not draining or was_draining):
-            self.runner.wake.set()
+        self.runner.wake.set()
         return {"draining": self.runner.draining}
 
     async def approve_plan(self, body):
@@ -857,9 +857,6 @@ class Symphony:
         mode = self.runner.setting("manual_pause")
         return mode if mode in {"paused", "hard_stopped"} else ""
 
-    def is_holding_new_work(self):
-        return bool(self.runner.draining or self._manual_pause())
-
     def _repo_label(self, repo):
         if not repo:
             return "All repositories"
@@ -916,7 +913,7 @@ class Symphony:
         active_work = self.active_work_summary(tasks=tasks)
         if not holding:
             state = "running"
-        elif active_work["activeCount"] > 0:
+        elif active_work["activeCount"] > 0 or (draining and self.any_queued()):
             state = "draining"
         elif manual == "hard_stopped":
             state = "hard_stopped"
@@ -932,6 +929,7 @@ class Symphony:
         }
 
     async def pause_symphony(self):
+        self.runner.draining = False
         self.runner.set_manual_pause("paused")
         self.runner.save_setting(LAST_STOP_OUTCOME_KEY, "")
         return self.control_state()
@@ -1309,6 +1307,8 @@ class Symphony:
             }
         if project and not found:
             raise ValueError("The selected project is unavailable. Refresh the project list.")
+        if self.runner.draining:
+            raise BusyError("Symphony is holding new work for an update. Try again after the update or cancel the hold.")
         repo = found[0] if found else ""
         previous = self.runner.setting("view")
         if project != previous:
@@ -1316,7 +1316,7 @@ class Symphony:
         message = text
         attachments = self.save_chat_images(images)
         queue = self.queue_for(repo)
-        deferred = self.repo_busy(repo) or self.is_holding_new_work()
+        deferred = self.repo_busy(repo) or self._manual_pause()
         if deferred:
             self.queued_seq += 1
             queued_id = self.queued_seq
@@ -1357,18 +1357,26 @@ class Symphony:
             raise ValueError("Expected a queued message update.")
         queued_id = body.get("id")
         text = body.get("text")
+        action = body.get("action", "edit")
         if isinstance(queued_id, bool) or not isinstance(queued_id, int) or queued_id <= 0:
             raise ValueError("Expected a valid queued message ID.")
-        if not isinstance(text, str):
-            raise ValueError("Enter a message.")
-        text = text.strip()
-        if not text:
-            raise ValueError("Queued message cannot be empty.")
-        if len(text) > TEXT_LIMIT:
-            raise ValueError(f"Messages must be at most {TEXT_LIMIT:,} characters.")
+        if action == "edit":
+            if not isinstance(text, str):
+                raise ValueError("Enter a message.")
+            text = text.strip()
+            if not text:
+                raise ValueError("Queued message cannot be empty.")
+            if len(text) > TEXT_LIMIT:
+                raise ValueError(f"Messages must be at most {TEXT_LIMIT:,} characters.")
+        elif action != "cancel":
+            raise ValueError("Unknown queued message action.")
         for queue in self.repo_queues.values():
             for entry in queue:
                 if entry.get("deferred") and entry.get("id") == queued_id:
+                    if action == "cancel":
+                        queue.remove(entry)
+                        self.remove_chat_images(entry["images"])
+                        return {"canceled": queued_id}
                     if entry.get("images") and text.startswith("/"):
                         raise ValueError("Images cannot be sent with slash commands.")
                     entry["text"] = text
@@ -1537,7 +1545,7 @@ class Symphony:
         self.busy_repos.add(repo)
         try:
             while True:
-                if self.is_holding_new_work():
+                if self._manual_pause():
                     break
                 queue = self.repo_queues.get(repo)
                 if not queue:
@@ -1558,7 +1566,7 @@ class Symphony:
         finally:
             self.busy_repos.discard(repo)
             self.repo_workers.pop(repo, None)
-            if self.repo_queues.get(repo) and not self.is_holding_new_work():
+            if self.repo_queues.get(repo) and not self._manual_pause():
                 self.runner.wake.set()
 
     async def pump(self):
@@ -1566,15 +1574,15 @@ class Symphony:
             await self.runner.wake.wait()
             self.runner.wake.clear()
             self.runner.start_preview_cleanup()
-            if not self.is_holding_new_work():
+            if not self._manual_pause():
                 for repo, queue in list(self.repo_queues.items()):
                     if queue and repo not in self.repo_workers:
                         task = asyncio.create_task(self._drain_repo(repo))
                         self.repo_workers[repo] = task
                         self.runner.jobs.add(task)
                         task.add_done_callback(self.runner.jobs.discard)
-                if not self.runner.setting("paused"):
-                    await self.runner.dispatch_queued()
+            if not self.runner.is_holding_dispatch():
+                await self.runner.dispatch_queued()
 
     async def start(self):
         self.runner.recover()

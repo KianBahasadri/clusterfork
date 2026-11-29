@@ -784,6 +784,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         for home in (default_home, worker_home):
             self.assertFalse((home / ".gemini" / "config" / "mcp_config.json").exists())
             self.assertFalse((home / ".gemini" / "antigravity-cli" / "skills" / "linear").exists())
+            self.assertTrue((home / ".gemini/antigravity-cli/skills/design-guide/references").is_dir())
             self.assertEqual(
                 (home / ".gemini" / "antigravity-cli" / "skills" / "guaranine").resolve(),
                 (Path(__file__).resolve().parents[1] / "skills" / "guaranine").resolve(),
@@ -809,6 +810,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             (coordinator_home / ".gemini" / "antigravity-cli" / "skills").resolve(),
             (agy.home_dir / ".gemini" / "antigravity-cli" / "skills").resolve(),
         )
+        self.assertTrue((coordinator_home / ".gemini/antigravity-cli/skills/design-guide/assets").is_dir())
         if LINEAR_SKILL_SOURCE.is_dir():
             self.assertEqual(
                 (coordinator_home / ".gemini" / "antigravity-cli" / "skills" / "linear").resolve(),
@@ -2289,6 +2291,35 @@ else:
         self.assertEqual((task["tier"], task["escalated"], task["trigger"]), ("", 0, ""))
         self.assertEqual((task["title"], task["plan"], task["priority"]),
                          ("Reopened", "New plan", 1))
+
+    async def test_retry_in_progress_reconciles_and_dispatches_with_live_plan(self):
+        self.queue_linear_todo()
+        self.runner.change(ISSUE, phase="parked", attempts=1)
+        app = self.app()
+        await app.handle(REPO, f"/retry {ISSUE}", f"/retry {ISSUE}")
+        live = {
+            "identifier": ISSUE, "title": "Updated title", "project": {"id": "project"},
+            "state": {"name": "In Progress", "type": "started"},
+            "description": "## Context\n\nContext.\n\n## Proposed Plan\n\nUpdated plan.",
+            "labels": {"nodes": [{"name": "Preview"}]},
+        }
+        self.runner.sync_todo_issues([{"id": "project", "repo": REPO, "issues": [live]}])
+        self.assertEqual(self.runner.task(ISSUE)["phase"], "queued")
+        with patch.object(self.linear, "issue", return_value=live), \
+             patch("symphony.runner.open_blockers", return_value=["KIAN-999"]), \
+             patch.object(self.linear, "set_state") as set_state:
+            self.assertEqual(await self.runner.dispatch_queued(), [])
+            self.assertEqual(self.runner.task(ISSUE)["detail"], "Waiting on blockers: KIAN-999")
+            pending = []
+            with patch("symphony.runner.open_blockers", return_value=[]), \
+                 patch.object(self.runner, "job", side_effect=pending.append):
+                self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            for coroutine in pending:
+                coroutine.close()
+            set_state.assert_not_called()
+        task = self.runner.task(ISSUE)
+        self.assertEqual((task["title"], task["plan"], task["attempts"]), ("Updated title", "Updated plan.", 2))
+        self.assertTrue(task["preview"])
 
     async def test_stats_excludes_tasks_cleared_by_linear_reconciliation(self):
         with self.runner.db:
@@ -4366,6 +4397,7 @@ class SharedAgentsImageTests(unittest.TestCase):
         dockerfile = (root / "symphony/Dockerfile").read_text()
         self.assertIn("COPY agents/AGENTS.md /app/agents/AGENTS.md", dockerfile)
         self.assertIn("COPY skills/guaranine/SKILL.md /app/skills/guaranine/SKILL.md", dockerfile)
+        self.assertIn("COPY skills/design-guide /app/skills/design-guide", dockerfile)
         self.assertIn("conky-all", dockerfile)
         self.assertIn("fontconfig", dockerfile)
         self.assertIn("fonts-noto-color-emoji", dockerfile)
@@ -4382,6 +4414,7 @@ class SharedAgentsImageTests(unittest.TestCase):
         self.assertIn("!skills/", ignore)
         self.assertIn("!skills/guaranine/", ignore)
         self.assertIn("!skills/guaranine/SKILL.md", ignore)
+        self.assertIn("!skills/design-guide/**", ignore)
         self.assertIn("!skills/linear/", ignore)
         self.assertIn("!skills/linear/SKILL.md", ignore)
         canonical = (root / "agents/AGENTS.md").read_text()
@@ -4406,6 +4439,8 @@ class SharedAgentsImageTests(unittest.TestCase):
             install_agent_instructions(root)
             oc_skills = root / "worker-config" / "opencode" / "skills"
             self.assertTrue((oc_skills / "guaranine").is_symlink())
+            self.assertTrue((oc_skills / "design-guide").is_symlink())
+            self.assertTrue((oc_skills / "design-guide/SKILL.md").is_file())
             self.assertFalse((oc_skills / "linear").exists())
 
     def test_every_dockerfile_copy_source_is_allowed_by_dockerignore(self):

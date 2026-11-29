@@ -21,7 +21,7 @@ from .services import (
 
 
 FLASH_TIMEOUT_SECONDS = 30 * 60
-ESCALATION_TIMEOUT_SECONDS = 1200
+ESCALATION_TIMEOUT_SECONDS = 30 * 60
 CLOSED_IN_LINEAR_DETAIL = "Closed in Linear."
 NOTES_LINES = 120
 NOTES_BYTES = 24000
@@ -284,7 +284,8 @@ def rules_state(cwd):
     return defaults, repo_rules, hashes
 
 
-GUARANINE_SKILL_SOURCE = Path(__file__).resolve().parents[1] / "skills" / "guaranine"
+SKILL_ROOT = Path(__file__).resolve().parents[1] / "skills"
+WORKER_SKILLS = ("guaranine", "design-guide")
 
 
 def install_agent_instructions(directory):
@@ -314,9 +315,7 @@ def install_agent_instructions(directory):
         except OSError as error:
             raise RuntimeError(f"Cannot link global AGENTS.md at {relative}: {error}") from None
     skills_dir = directory / "worker-config" / "opencode" / "skills"
-    allowed = {}
-    if GUARANINE_SKILL_SOURCE.is_dir():
-        allowed["guaranine"] = GUARANINE_SKILL_SOURCE.resolve()
+    allowed = {name: (SKILL_ROOT / name).resolve() for name in WORKER_SKILLS if (SKILL_ROOT / name).is_dir()}
     if skills_dir.is_dir():
         for entry in list(skills_dir.iterdir()):
             if entry.name not in allowed:
@@ -1391,6 +1390,7 @@ class Runner:
         if not snapshot:
             return []
         live_todos = {}
+        live_started = {}
         closed_issues = set()
         for project in snapshot:
             repo = project.get("repo") or ""
@@ -1401,6 +1401,8 @@ class Runner:
                     closed_issues.add(issue["identifier"])
                 if not repo or not project_id:
                     continue
+                if state.get("type") == "started":
+                    live_started[issue["identifier"]] = (project_id, repo)
                 if state.get("name") == "Todo" and state.get("type") == "unstarted":
                     identifier = issue["identifier"]
                     title = (issue.get("title") or identifier).strip()
@@ -1414,7 +1416,7 @@ class Runner:
         with self.db:
             existing = {
                 row["issue"]: row
-                for row in self.db.execute("SELECT issue, project, phase, preview, attempts FROM tasks")
+                for row in self.db.execute("SELECT issue, project, repo, phase, preview, attempts FROM tasks")
             }
             for identifier, (project_id, repo, title, plan, priority) in live_todos.items():
                 current = existing.get(identifier)
@@ -1442,15 +1444,25 @@ class Runner:
                         "UPDATE tasks SET project=?, repo=?, title=?, priority=? WHERE issue=?",
                         (project_id, repo, title, priority, identifier),
                     )
-            # Remove queued Linear issues that moved out of Todo before starting.
             for identifier, row in existing.items():
-                if (row["phase"] == "queued" and row["project"] and identifier not in live_todos
-                        and not (row["preview"] and row["attempts"])):
-                    self.db.execute("DELETE FROM tasks WHERE issue=?", (identifier,))
+                if row["phase"] != "queued" or not row["project"] or identifier in live_todos:
+                    continue
+                if row["attempts"] and live_started.get(identifier) == (row["project"], row["repo"]):
+                    continue
+                self.drop_queued_linear_task(row, closed=identifier in closed_issues)
         self.clear_closed_tasks(closed_issues)
         if queued_new or (closed_issues and self.rows("SELECT 1 FROM tasks WHERE phase='queued' LIMIT 1")):
             self.wake.set()
         return queued_new
+
+    def drop_queued_linear_task(self, row, *, closed=False):
+        if row["preview"]:
+            detail = CLOSED_IN_LINEAR_DETAIL if closed else "Issue left the Symphony queue."
+            self.db.execute("UPDATE tasks SET phase='preview_cleanup', detail=? WHERE issue=? AND phase='queued'",
+                            (detail, row["issue"]))
+            self.wake.set()
+        else:
+            self.db.execute("DELETE FROM tasks WHERE issue=? AND phase='queued'", (row["issue"],))
 
     def preview_action(self, issue, revision, action, feedback=None):
         if not isinstance(issue, str) or not TASK_ID_RE.fullmatch(issue):
@@ -1533,6 +1545,7 @@ class Runner:
             if repo in claimed_repos or self._repo_busy(repo):
                 continue
             full_plan = row["plan"]
+            title = row["title"]
             preview = row["preview"]
             if is_linear_task(row):
                 try:
@@ -1542,14 +1555,15 @@ class Runner:
                     continue
                 live_state = live.get("state") or {}
                 todo = live_state.get("name") == "Todo" and live_state.get("type") == "unstarted"
-                started = preview and row["attempts"] and live_state.get("type") == "started"
-                if preview and live_state.get("type") in CLOSED_STATES and row["attempts"]:
+                started = row["attempts"] > 0 and live_state.get("type") == "started"
+                closed = live_state.get("type") in CLOSED_STATES
+                same_project = (live.get("project") or {}).get("id") == row["project"]
+                if follow_up and preview and closed:
                     self.change(issue, phase="preview_cleanup", detail=CLOSED_IN_LINEAR_DETAIL, supersede=True)
                     continue
-                if not follow_up and not started and (not todo or (live.get("project") or {}).get("id") != row["project"]):
-                    # No longer Todo -> drop from queue cleanly.
+                if not follow_up and (not same_project or not (todo or started)):
                     with self.db:
-                        self.db.execute("DELETE FROM tasks WHERE issue=? AND phase='queued'", (issue,))
+                        self.drop_queued_linear_task(row, closed=closed)
                     continue
                 blockers = open_blockers(live)
                 if blockers:
@@ -1559,12 +1573,14 @@ class Runner:
                     continue
                 if repo in claimed_repos or self._repo_busy(repo):
                     continue
-                if not follow_up and todo:
+                if not follow_up:
                     desc = (live.get("description") or "").strip()
-                    plan_section = proposed_plan(desc)
-                    full_plan = plan_section or (f"{live.get('title') or row['title']}\n\n{desc}".strip())
-                    preview = preview or any(label.get("name") == "Preview"
-                                             for label in (live.get("labels") or {}).get("nodes", ()))
+                    title = (live.get("title") or title).strip()
+                    full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
+                    preview = bool(row["preview_revision"]) or any(
+                        label.get("name") == "Preview" for label in (live.get("labels") or {}).get("nodes", ())
+                    )
+                if not follow_up and todo:
                     try:
                         await self.linear.set_state(issue, "In Progress", "started")
                         self.request_issue_refresh()
@@ -1592,6 +1608,7 @@ class Runner:
                     escalated=0,
                     trigger="",
                     branch="",
+                    title=title,
                     plan=full_plan,
                     preview=preview,
                     attempts=attempt,

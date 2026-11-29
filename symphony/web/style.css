@@ -486,6 +486,16 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   padding: 1px 8px;
   font-size: .74rem;
 }
+.queued-remove-button {
+  margin-left: 8px;
+  padding: 9px 16px;
+  border: 1px solid color-mix(in srgb, var(--line) 25%, transparent);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--ink);
+  font: 500 14px/1 var(--ui);
+}
+.queued-remove-button:hover { background: var(--surface-raised); }
 .queued-editor { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .queued-edit-input {
   width: 100%;

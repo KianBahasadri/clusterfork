@@ -2382,6 +2382,22 @@ function cancelEditingQueued() {
   renderQueuedMessages(queuedMessages, true);
 }
 
+async function cancelQueuedMessage(item, button) {
+  button.disabled = true;
+  try {
+    await api("/api/chat/queued", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      body: JSON.stringify({id: item.id, action: "cancel"}),
+    });
+    renderQueuedMessages(queuedMessages.filter((entry) => entry.id !== item.id));
+  } catch (error) {
+    setComposerError(error.message || "Could not cancel queued message.");
+    button.disabled = false;
+  }
+  wakePoll();
+}
+
 async function saveEditingQueued(queuedId) {
   if (editingQueuedSaving || editingQueuedId !== queuedId) return;
   const nextText = editingQueuedText.trim();
@@ -2440,7 +2456,11 @@ function renderQueuedMessages(items, force = false) {
           editBtn.type = "button";
           editBtn.dataset.queuedId = String(item.id || "");
           editBtn.addEventListener("click", () => startEditingQueued(item));
-          heading.append(editBtn);
+          const cancelBtn = element("button", "Cancel", "queued-remove-button");
+          cancelBtn.type = "button";
+          cancelBtn.setAttribute("aria-label", "Cancel queued message");
+          cancelBtn.addEventListener("click", () => cancelQueuedMessage(item, cancelBtn));
+          heading.append(editBtn, cancelBtn);
         }
       }
       if (editingQueuedId === item.id) {
