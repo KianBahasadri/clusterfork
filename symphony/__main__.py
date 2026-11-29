@@ -35,7 +35,7 @@ from .runner import (
     is_linear_task, rules_state, shared_agents,
 )
 from .services import (
-    CLOSED_STATES, ISSUE_ID, CreatedIssueError, Linear, estimate_scale, proposed_plan, with_plan,
+    CLOSED_STATES, ISSUE_ID, CreatedIssueError, Linear, estimate_scale, has_preview_label, proposed_plan, with_plan,
 )
 from .updates import CHECK_SECONDS as UPDATE_CHECK_SECONDS, UpdateChecker, commit_tag
 
@@ -286,6 +286,7 @@ class Symphony:
         self.runner.escalator = self.coordinator
         self.repo_queues = {}
         self.repo_workers = {}
+        self.approving_plans = set()
         self.busy_repos = set()
         self.queued_seq = 0
         self.compacting_repos = set()
@@ -669,8 +670,10 @@ class Symphony:
                 raise ValueError(f"Unknown repository {repo}.")
             return self.runner.enqueue_adhoc(repo, str(args["prompt"]), str(args.get("title") or ""),
                                              preview=args.get("preview", False))
-        keys = TOOL_SPECS[name][1]
-        if not isinstance(args, dict) or set(args) != set(keys) or any(not isinstance(args[key], str) for key in keys):
+        keys = set(TOOL_SPECS[name][1])
+        required = keys - {"batch_issues"}
+        if (not isinstance(args, dict) or not required <= set(args) <= keys
+                or any(not isinstance(args[key], str) for key in required)):
             raise ValueError("Invalid tool arguments.")
         issue_id = args.get("issue_id")
         if issue_id is not None and not ISSUE_ID.fullmatch(issue_id):
@@ -680,6 +683,11 @@ class Symphony:
         if name == "set_issue_state":
             return await self.set_issue_state(issue_id, args["state"])
         if name == "set_plan":
+            batch = args.get("batch_issues", [])
+            if (not isinstance(batch, list) or any(not isinstance(identifier, str)
+                    or not ISSUE_ID.fullmatch(identifier) or identifier == issue_id for identifier in batch)
+                    or len(set(batch)) != len(batch)):
+                raise ValueError("Batch candidates must be distinct Linear issue identifiers other than the primary issue.")
             issue, repo = await self.live_issue(issue_id)
             plan = args["plan"].strip()
             if not plan or len(plan) > 24000:
@@ -687,17 +695,30 @@ class Symphony:
             description = with_plan(issue["description"], plan)
             if proposed_plan(description) != plan:
                 raise ValueError("Use level-three headings within the Proposed Plan.")
+            primary_state = issue.get("state") or {}
+            if batch and (primary_state.get("name"), primary_state.get("type")) != ("Backlog", "backlog"):
+                raise ValueError("The primary issue must be in Backlog to propose a batch.")
+            for identifier in batch:
+                candidate, candidate_repo = await self.live_issue(identifier)
+                state = candidate.get("state") or {}
+                if (candidate_repo != repo or state.get("type") != "backlog"
+                        or state.get("name") not in {"Backlog", "Unsure"}
+                        or has_preview_label(candidate) != has_preview_label(issue)):
+                    raise ValueError(f"{identifier} must be in Backlog or Unsure in the same repository with the same Preview setting.")
             updated = await self.linear.update(issue["id"], description=description)
             self.request_issue_refresh()
             title = issue.get("title") or ""
             saved_plan = proposed_plan((updated or {}).get("description") or "") or plan
             plan_hash = hashlib.sha256(saved_plan.encode()).hexdigest()
             label = f": {title}" if title else ""
+            meta = {"kind": "plan_proposal", "issue": issue_id, "title": title, "planHash": plan_hash}
+            if batch:
+                meta["batchIssues"] = batch
             self.runner.chat(
                 "system",
                 f"Proposed plan for {issue_id}{label}",
                 repo=repo,
-                meta={"kind": "plan_proposal", "issue": issue_id, "title": title, "planHash": plan_hash},
+                meta=meta,
             )
             return f"Saved the Proposed Plan section for {issue_id}."
         if name == "worker_status":
@@ -739,23 +760,53 @@ class Symphony:
         return {"draining": self.runner.draining}
 
     async def approve_plan(self, body):
-        """Move a planned Backlog issue straight to Todo so the Flash queue runs it."""
-        if (not isinstance(body, dict) or not {"issue"} <= set(body) <= {"issue", "planHash"}
-                or not isinstance(body["issue"], str) or not ISSUE_ID.fullmatch(body["issue"])):
+        if (not isinstance(body, dict) or not isinstance(body.get("issue"), str)
+                or not ISSUE_ID.fullmatch(body["issue"])):
             raise ValueError("Expected an issue identifier.")
         issue_id = body["issue"]
+        if issue_id in self.approving_plans:
+            raise BusyError(f"Another plan action for {issue_id} is in progress.")
+        self.approving_plans.add(issue_id)
+        try:
+            return await self.apply_plan_action(issue_id, body)
+        finally:
+            self.approving_plans.discard(issue_id)
+
+    async def apply_plan_action(self, issue_id, body):
+        resume = set(body) == {"issue", "action"} and body["action"] == "resume"
+        pause = body.get("pause", False)
+        if not resume and (not set(body) <= {"issue", "planHash", "pause"} or not isinstance(pause, bool)):
+            raise ValueError("Expected an issue identifier and a plan action.")
+        plan_hash = body.get("planHash")
+        if pause and not plan_hash:
+            raise ValueError("Expected the proposed plan hash.")
         issue, repo = await self.live_issue(issue_id)
-        if issue["state"]["type"] in CLOSED_STATES:
-            raise BusyError(f"{issue_id} is already {issue['state']['name']}.")
-        if body.get("planHash"):
+        state = issue["state"]
+        if resume:
+            if (state.get("name"), state.get("type")) != ("Todo", "unstarted") or issue_id not in self.runner.held_plans():
+                raise BusyError(f"{issue_id} is no longer paused in Todo.")
+            self.runner.set_plan_hold(issue_id, False)
+            self.request_issue_refresh()
+            self.runner.chat("system", f"Resumed {issue_id} for automatic Flash dispatch.", repo=repo)
+            return {"resumed": issue_id}
+        if state["type"] != "backlog":
+            raise BusyError(f"{issue_id} is already {state['name']}.")
+        if plan_hash:
             plan = proposed_plan(issue.get("description") or "")
             if not plan:
                 raise BusyError(f"{issue_id} no longer has a proposed plan.")
             live_hash = hashlib.sha256(plan.encode()).hexdigest()
-            if not hmac.compare_digest(live_hash, str(body["planHash"])):
+            if not hmac.compare_digest(live_hash, str(plan_hash)):
                 raise BusyError(f"The proposed plan for {issue_id} changed since it was proposed.")
+        # Install the hold before moving to Todo so even a fast webhook cannot dispatch it.
+        if pause:
+            self.runner.set_plan_hold(issue_id, True)
         await self.linear.set_state(issue_id, "Todo", "unstarted")
         self.request_issue_refresh()
+        if pause:
+            self.runner.chat("system", f"Moved {issue_id} to Todo and paused its dispatch.", repo=repo)
+            return {"approved": issue_id, "repo": repo, "paused": True}
+        self.runner.set_plan_hold(issue_id, False)
         self.runner.chat("system", f"Moved {issue_id} to Todo for automatic Flash dispatch.", repo=repo)
         return {"approved": issue_id, "repo": repo}
 
@@ -1163,6 +1214,7 @@ class Symphony:
         coord_repos = {
             r for r in (set(self.coordinator.turns) | self.compacting_repos | self.busy_repos) if r
         }
+        task_issues = {task.get("issue") for task in tasks if task.get("issue")}
         backlog_by_repo = {}
         for proj in self.issue_snapshot or ():
             proj_repo = proj.get("repo") or ""
@@ -1170,9 +1222,12 @@ class Symphony:
                 continue
             ids = backlog_by_repo.setdefault(proj_repo, set())
             for issue in proj.get("issues") or ():
-                if (issue.get("state") or {}).get("type") == "backlog":
-                    ids.add(issue.get("identifier") or "")
-        task_issues = {task.get("issue") for task in tasks if isinstance(task, dict) and task.get("issue")}
+                state_type = (issue.get("state") or {}).get("type")
+                identifier = issue.get("identifier") or ""
+                if state_type == "backlog":
+                    ids.add(identifier)
+                elif state_type == "started" and identifier and identifier not in task_issues:
+                    worker_repos.add(proj_repo)
         raw_waiting = self.runner.waiting_plan_repos(backlog_by_repo, task_issues) if backlog_by_repo else set()
         waiting_repos = raw_waiting if isinstance(raw_waiting, set) else set()
         waiting_repos.update(task["repo"] for task in tasks if task["repo"] and task["phase"] == "preview")
@@ -1218,6 +1273,7 @@ class Symphony:
             "showThinking": self.show_thinking(),
             "showTools": self.show_tools(),
             "tasks": tasks,
+            "heldIssues": self.runner.held_plans(),
             "workByRepo": work_by_repo,
             "repoWorkDetail": repo_work_detail,
             "appearance": self.appearance_state(),

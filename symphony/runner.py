@@ -16,7 +16,7 @@ from uuid import uuid4
 from .execution import redact
 from .preview import PENDING_VIDEO, TASK_ID_RE, VIDEO_NAME, open_video, prune_videos
 from .services import (
-    CLOSED_STATES, ISSUE_ID, ci_jobs, ci_runs, ci_workflows, git, proposed_plan, stop_process,
+    CLOSED_STATES, ISSUE_ID, ci_jobs, ci_runs, ci_workflows, git, has_preview_label, proposed_plan, stop_process,
 )
 
 
@@ -60,6 +60,7 @@ CHECK_TIMEOUT_SECONDS = 60
 MANUAL_PAUSE_KEY = "manual_pause"
 MANUAL_PAUSE_MODES = {"", "paused", "hard_stopped"}
 LAST_STOP_OUTCOME_KEY = "last_stop_outcome"
+PLAN_HOLD_PREFIX = "plan_hold:"
 
 
 class BusyError(RuntimeError):
@@ -507,6 +508,20 @@ class Runner:
     def save_settings(self, values):
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)", values.items())
+
+    def held_plans(self):
+        return [row["key"].removeprefix(PLAN_HOLD_PREFIX) for row in self.rows(
+            "SELECT key FROM settings WHERE key GLOB ? ORDER BY key", (PLAN_HOLD_PREFIX + "*",),
+        )]
+
+    def set_plan_hold(self, issue, held):
+        key = PLAN_HOLD_PREFIX + issue
+        if held:
+            self.save_setting(key, "1")
+        else:
+            with self.db:
+                self.db.execute("DELETE FROM settings WHERE key=?", (key,))
+            self.wake.set()
 
     def repo_buttons(self, repo):
         return self.rows(
@@ -1450,6 +1465,8 @@ class Runner:
                 if row["attempts"] and live_started.get(identifier) == (row["project"], row["repo"]):
                     continue
                 self.drop_queued_linear_task(row, closed=identifier in closed_issues)
+            self.db.executemany("DELETE FROM settings WHERE key=?",
+                                ((PLAN_HOLD_PREFIX + issue,) for issue in closed_issues))
         self.clear_closed_tasks(closed_issues)
         if queued_new or (closed_issues and self.rows("SELECT 1 FROM tasks WHERE phase='queued' LIMIT 1")):
             self.wake.set()
@@ -1535,10 +1552,13 @@ class Runner:
         has_key = self.has_opencode_go_key()
         dispatched = []
         claimed_repos = set()
+        held = set(self.held_plans())
         for row in candidates:
             issue = row["issue"]
             repo = row["repo"]
             follow_up = row["phase"] == "preview_queued"
+            if not follow_up and issue in held:
+                continue
             approving = follow_up and row["preview_feedback"] is None
             if not approving and not has_key:
                 continue
@@ -1577,9 +1597,7 @@ class Runner:
                     desc = (live.get("description") or "").strip()
                     title = (live.get("title") or title).strip()
                     full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
-                    preview = bool(row["preview_revision"]) or any(
-                        label.get("name") == "Preview" for label in (live.get("labels") or {}).get("nodes", ())
-                    )
+                    preview = bool(row["preview_revision"]) or has_preview_label(live)
                 if not follow_up and todo:
                     try:
                         await self.linear.set_state(issue, "In Progress", "started")
@@ -1590,6 +1608,7 @@ class Runner:
             async with self.config_lock:
                 current = self.rows("SELECT phase, attempts FROM tasks WHERE issue=?", (issue,))
                 if (not current or current[0]["phase"] != row["phase"]
+                        or (not follow_up and self.setting(PLAN_HOLD_PREFIX + issue))
                         or repo in claimed_repos or self._repo_busy(repo)):
                     continue
                 if approving:

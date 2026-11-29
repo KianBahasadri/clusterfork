@@ -2340,6 +2340,13 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(inline_btns.nth(1).text_content(), "Accept plan for KIAN-50")
         self.assertEqual(self.page.locator("#backlog .plan-accept-button").text_content(), "Accept plan for KIAN-50")
         self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50")
+        pending_btn.hover()
+        popup = self.page.locator("#plan-card-popup")
+        popup.wait_for(state="visible", timeout=2000)
+        self.assertEqual(popup.locator(".issue-card-row").inner_text(),
+                         self.page.locator("#backlog .issue-card-row").inner_text())
+        self.page.keyboard.press("Escape")
+        popup.wait_for(state="detached", timeout=2000)
         # The trailing button shares errors with the inline button and retries after a failure.
         pending_btn.click()
         self.page.wait_for_function(
@@ -2360,6 +2367,81 @@ class ChatBrowserTests(unittest.TestCase):
             {"issue": "KIAN-50", "planHash": hash2},
             {"issue": "KIAN-50", "planHash": hash2},
         ])
+
+    def test_plan_batch_preserves_draft_and_paused_plan_can_be_resumed(self):
+        issue = self.issue("KIAN-50", plan="Implement", planHtml="<p>Implement</p>", planHash="a" * 64)
+        self.page.evaluate("""issue => {
+          window.planRequests = [];
+          window.fetch = async (path, options) => {
+            const body = JSON.parse(options.body);
+            window.planRequests.push({path, body});
+            return {ok: true, json: async () => path === "/api/chat"
+              ? {message: {id: 4, role: "user", text: body.text, repo: "owner/a"}}
+              : {approved: issue.identifier}};
+          };
+          updateProjects([{id: issue.projectId, name: "Repo", repo: "owner/a", issues: [issue]}], true);
+          selectProject(issue.projectId);
+          messageField.value = "Leave this draft intact";
+          insertMessage({id: 1, role: "user", text: "Propose a plan"});
+          insertMessage({id: 2, role: "system", text: "Proposed plan", meta: {
+            kind: "plan_proposal", issue: issue.identifier, planHash: issue.planHash, batchIssues: ["KIAN-51", "KIAN-52"],
+          }});
+          insertMessage({id: 3, role: "assistant", text: "These affect the same files"});
+          syncApproveButtons();
+        }""", issue)
+        button = self.page.locator("#pending-plan-actions .plan-batch-button")
+        self.assertEqual(button.inner_text(), "Batch with KIAN-51, KIAN-52")
+        button.click()
+        self.page.wait_for_function("window.planRequests.length === 1", timeout=2000)
+        posted = self.page.evaluate("window.planRequests[0]")
+        self.assertEqual(posted["path"], "/api/chat")
+        self.assertIn("Batch KIAN-51, KIAN-52 into KIAN-50", posted["body"]["text"])
+        self.assertEqual(self.page.locator("#message").input_value(), "Leave this draft intact")
+        self.assertEqual(self.page.locator(".plan-batch-button:visible").count(), 0)
+
+        self.page.evaluate("""issue => {
+          insertMessage({id: 5, role: "system", text: "Revised plan", meta: {
+            kind: "plan_proposal", issue: issue.identifier, planHash: issue.planHash,
+          }});
+          syncApproveButtons();
+        }""", issue)
+        self.page.locator("#messages .plan-pause-button:visible").click()
+        self.page.wait_for_function("window.planRequests.length === 2", timeout=2000)
+        self.assertEqual(self.page.evaluate("window.planRequests[1].body"),
+                         {"issue": "KIAN-50", "planHash": "a" * 64, "pause": True})
+        self.page.evaluate("""issue => {
+          heldIssues = new Set([issue.identifier]);
+          updateProjects([{id: issue.projectId, name: "Repo", repo: "owner/a", issues: [
+            {...issue, state: {name: "Todo", type: "unstarted"}},
+          ]}], true);
+        }""", issue)
+        self.page.get_by_role("button", name="Resume KIAN-50").click()
+        self.page.wait_for_function("window.planRequests.length === 3", timeout=2000)
+        self.assertEqual(self.page.evaluate("window.planRequests[2].body"), {"issue": "KIAN-50", "action": "resume"})
+
+    def test_collapsed_summary_starts_clipboard_write_before_the_response(self):
+        self.page.evaluate("""() => {
+          window.summaryWrites = [];
+          window.fetch = (_path, options) => new Promise(resolve => {
+            window.summaryRequest = JSON.parse(options.body);
+            window.finishSummary = () => resolve({ok: true, json: async () => ({summary: "Old session"})});
+          });
+          window.ClipboardItem = class { constructor(items) { this.text = items["text/plain"]; } };
+          Object.defineProperty(navigator, "clipboard", {value: {write: async ([item]) => {
+            summaryWrites.push("started");
+            summaryWrites.push(await (await item.text).text());
+          }}});
+          insertMessage({id: 1, role: "user", text: "Old question"});
+          insertMessage({id: 2, role: "assistant", text: "Old answer"});
+          insertMessage({id: 3, role: "system", text: "Tools updated", meta: {kind: "new_session", reason: "tools_updated"}});
+        }""")
+        button = self.page.locator(".session-copy-btn")
+        button.click()
+        self.assertEqual(self.page.evaluate("window.summaryWrites"), ["started"])
+        self.assertEqual(self.page.evaluate("window.summaryRequest"), {"project": "", "startId": 1, "endId": 2})
+        self.page.evaluate("window.finishSummary()")
+        self.page.wait_for_function("document.querySelector('.session-copy-btn').textContent === 'Copied!'", timeout=2000)
+        self.assertEqual(self.page.evaluate("window.summaryWrites"), ["started", "Old session"])
 
     def test_repo_prompt_buttons_render_per_repo_and_prepend_on_submit(self):
         self.page.evaluate("""() => {

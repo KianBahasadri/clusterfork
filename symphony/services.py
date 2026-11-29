@@ -150,6 +150,10 @@ def plan_bounds(description):
     return (*plan, len(description)) if plan else None
 
 
+def has_preview_label(issue):
+    return any(label.get("name") == "Preview" for label in (issue.get("labels") or {}).get("nodes", ()))
+
+
 def proposed_plan(description):
     bounds = plan_bounds(description or "")
     return description[bounds[1]:bounds[2]].strip() if bounds else ""

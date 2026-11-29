@@ -78,6 +78,9 @@ const collapsedGroups = new Set();
 const pendingPlans = new Set();
 const approvingPlans = new Set();
 const approvedPlans = new Set();
+const submittedBatches = new Set();
+let heldIssues = new Set();
+let planCardPopup = null;
 const proposalErrors = new Map();
 const priorityIcons = ["ellipsis", "zap", "signal", "signal-medium", "signal-low"];
 let issueCache = new Map();
@@ -753,16 +756,16 @@ function issueStagePill(issue) {
   return pill;
 }
 
-function renderIssue(issue, today) {
+function renderIssue(issue, today, cardOnly = false) {
   const row = element("article", "", "issue");
   const preview = element("button", "", "issue-preview");
   preview.type = "button";
-  preview.id = "issue-open-" + issue.identifier;
+  if (!cardOnly) preview.id = "issue-open-" + issue.identifier;
   preview.setAttribute("aria-haspopup", "dialog");
   preview.setAttribute("aria-controls", "issue-dialog");
   preview.addEventListener("click", () => openIssue(issue.identifier));
   const link = element("span", issue.identifier, "issue-link");
-  link.id = "issue-link-" + issue.identifier;
+  if (!cardOnly) link.id = "issue-link-" + issue.identifier;
   const deadline = issueDeadline(issue.dueDate, today);
 
   const task = tasks.find((item) => item.issue === issue.identifier);
@@ -791,7 +794,10 @@ function renderIssue(issue, today) {
     pill.prepend(dot);
     meta.append(pill);
   }
-  if (task) {
+  const held = heldIssues.has(issue.identifier) && issue.state.name === "Todo";
+  if (held) {
+    meta.append(issuePill("Paused", "Symphony dispatch paused"));
+  } else if (task) {
     const tierSuffix = task.tier ? " · " + task.tier : "";
     const phase = issuePill(stateName + tierSuffix, "Worker " + stateName + tierSuffix);
     if (blocked) phase.dataset.tone = "danger";
@@ -816,10 +822,17 @@ function renderIssue(issue, today) {
     open.addEventListener("click", () => openIssue(issue.identifier, true));
     cardRow.append(open);
   }
+  if (held) {
+    const resume = element("button", "Resume", "plan-secondary-button");
+    resume.type = "button";
+    resume.setAttribute("aria-label", "Resume " + issue.identifier);
+    resume.addEventListener("click", () => resumePlan(issue.identifier, resume));
+    cardRow.append(resume);
+  }
   if (issue.state.name === "Backlog" && !task) {
     const propose = element("button", "", "issue-plan-action");
     propose.type = "button";
-    propose.id = "issue-propose-" + issue.identifier;
+    if (!cardOnly) propose.id = "issue-propose-" + issue.identifier;
     const label = "Propose a plan for " + issue.identifier;
     propose.title = label;
     propose.setAttribute("aria-label", label);
@@ -829,6 +842,7 @@ function renderIssue(issue, today) {
     cardRow.append(propose);
   }
   row.append(cardRow);
+  if (cardOnly) return row;
   if (task?.detail) row.append(element("p", task.detail, "detail"));
   if (issue.plan) {
     const plan = element("details");
@@ -846,15 +860,16 @@ function renderIssue(issue, today) {
         accept.type = "button";
         const key = "card:" + issue.identifier + ":" + issue.planHash;
         const alreadyApproved = approvedPlans.has(issue.identifier);
-        const busy = approvingPlans.has(key);
+        const busy = approvingPlans.has(issue.identifier);
         accept.textContent = alreadyApproved ? "Approved" : busy ? "Approving…" : acceptPlanLabel(issue.identifier);
         accept.disabled = alreadyApproved || busy;
         accept.dataset.state = alreadyApproved ? "approved" : busy ? "pending" : "active";
         accept.addEventListener("click", () => acceptPlan(issue.identifier, issue.planHash, key));
+        bindPlanCardPopup(accept, issue.identifier);
         const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
         err.setAttribute("role", "status");
         err.hidden = !proposalErrors.has(key);
-        actions.append(accept, err);
+        actions.append(accept, pausePlanButton(issue.identifier, issue.planHash, key, alreadyApproved || busy), err);
         plan.append(actions);
       }
       plan.append(element("p", "Click Accept or move this issue to Todo to dispatch it automatically.", "muted"));
@@ -864,9 +879,9 @@ function renderIssue(issue, today) {
   return row;
 }
 
-async function acceptPlan(issueId, planHash, errorKey) {
-  if (!issueId || !planHash || approvingPlans.has(errorKey) || approvedPlans.has(issueId)) return;
-  approvingPlans.add(errorKey);
+async function acceptPlan(issueId, planHash, errorKey, pause = false) {
+  if (!issueId || !planHash || approvingPlans.has(issueId) || approvedPlans.has(issueId)) return;
+  approvingPlans.add(issueId);
   proposalErrors.delete(errorKey);
   syncApproveButtons();
   renderPanes();
@@ -874,17 +889,121 @@ async function acceptPlan(issueId, planHash, errorKey) {
     await api("/api/approve", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({issue: issueId, planHash}),
+      body: JSON.stringify({issue: issueId, planHash, ...(pause && {pause})}),
     });
     approvedPlans.add(issueId);
     wakePoll();
   } catch (error) {
     proposalErrors.set(errorKey, error.message);
   } finally {
-    approvingPlans.delete(errorKey);
+    approvingPlans.delete(issueId);
     syncApproveButtons();
     renderPanes();
   }
+}
+
+async function resumePlan(issue, button) {
+  button.disabled = true;
+  try {
+    await api("/api/approve", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      body: JSON.stringify({issue, action: "resume"}),
+    });
+    heldIssues.delete(issue);
+    renderPanes();
+  } catch (error) {
+    setComposerError(error.message);
+    button.disabled = false;
+  }
+  wakePoll();
+}
+
+function pausePlanButton(issue, planHash, key, disabled = false) {
+  const button = element("button", "Accept plan and pause", "plan-secondary-button plan-pause-button");
+  button.type = "button";
+  button.disabled = disabled;
+  button.addEventListener("click", () => acceptPlan(issue, planHash, key, true));
+  return button;
+}
+
+function batchPlanButton(issue, candidates, key) {
+  const button = element("button", "Batch with " + candidates.join(", "), "plan-secondary-button plan-batch-button");
+  button.type = "button";
+  button.addEventListener("click", async () => {
+    if (submittedBatches.has(key)) return;
+    submittedBatches.add(key);
+    syncApproveButtons();
+    const project = liveIssueIndex().get(issue)?.projectId || selected;
+    if (!selected && project && projectRepos.has(project)) selectProject(project);
+    const result = await submit(
+      `Batch ${candidates.join(", ")} into ${issue}. Recheck eligibility, fold their scope and acceptance criteria into ${issue}'s description and Proposed Plan, and mark the absorbed issues Duplicate of ${issue}. Leave the primary issue in Backlog for review.`,
+      [], project,
+    );
+    if (!result.ok) submittedBatches.delete(key);
+    syncApproveButtons();
+  });
+  return button;
+}
+
+function bindPlanCardPopup(button, issueId) {
+  if (!globalThis.HTMLElement?.prototype.showPopover) return;
+  const open = () => {
+    if (button.disabled || planCardPopup?.anchor === button) return;
+    const issue = liveIssueIndex().get(issueId);
+    if (!issue || issue.state?.type !== "backlog") return;
+    planCardPopup?.close();
+    const popup = element("div", "", "plan-card-popup");
+    popup.id = "plan-card-popup";
+    popup.setAttribute("popover", "auto");
+    popup.setAttribute("role", "group");
+    popup.setAttribute("aria-label", "Backlog card for " + issueId);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    popup.append(renderIssue(issue, today, true));
+    button.after(popup);
+    popup.showPopover({source: button});
+    button.setAttribute("aria-controls", popup.id);
+    button.setAttribute("aria-expanded", "true");
+    const anchor = button.getBoundingClientRect();
+    const {width, height} = popup.getBoundingClientRect();
+    popup.style.left = Math.max(12, Math.min(anchor.left, window.innerWidth - width - 12)) + "px";
+    popup.style.top = Math.max(12, Math.min(anchor.top >= height + 16 ? anchor.top - height - 4 : anchor.bottom + 4,
+      window.innerHeight - height - 12)) + "px";
+    let closeTimer;
+    const cancelClose = () => clearTimeout(closeTimer);
+    const close = () => {
+      if (planCardPopup?.node !== popup) return;
+      planCardPopup = null;
+      cancelClose();
+      button.removeEventListener("pointerleave", maybeClose);
+      button.removeEventListener("blur", maybeClose);
+      window.removeEventListener("resize", close);
+      button.removeAttribute("aria-controls");
+      button.setAttribute("aria-expanded", "false");
+      if (popup.matches(":popover-open")) popup.hidePopover();
+      popup.remove();
+    };
+    const maybeClose = () => {
+      cancelClose();
+      closeTimer = setTimeout(() => {
+        if (!button.matches(":hover, :focus-visible") && !popup.matches(":hover, :focus-within")) close();
+      }, 150);
+    };
+    button.addEventListener("pointerleave", maybeClose);
+    button.addEventListener("blur", maybeClose);
+    popup.addEventListener("pointerleave", maybeClose);
+    popup.addEventListener("focusout", maybeClose);
+    popup.addEventListener("pointerenter", cancelClose);
+    window.addEventListener("resize", close);
+    popup.addEventListener("toggle", (event) => {
+      if (event.newState === "closed") close();
+    });
+    planCardPopup = {anchor: button, node: popup, close};
+  };
+  button.setAttribute("aria-expanded", "false");
+  button.addEventListener("pointerenter", open);
+  button.addEventListener("focus", open);
 }
 
 function acceptPlanLabel(issueId) {
@@ -957,7 +1076,9 @@ function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
       box.dataset.issue || "",
       msgId,
       box.dataset.planHash || "",
-      approvingPlans.has(key) ? 1 : 0,
+      liveIssues.get(box.dataset.issue)?.state?.name || "",
+      approvingPlans.has(box.dataset.issue) ? 1 : 0,
+      submittedBatches.has(key) ? 1 : 0,
       proposalErrors.get(key) || "",
     ];
   });
@@ -970,17 +1091,25 @@ function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
     const planHash = box.dataset.planHash || "";
     const msgId = Number(box.dataset.messageId) || 0;
     const key = "chat:" + msgId;
-    const busy = approvingPlans.has(key);
+    const busy = approvingPlans.has(issue);
     const actions = element("div", "", "plan-proposal-actions");
     const accept = element("button", busy ? "Approving…" : acceptPlanLabel(issue), "plan-accept-button");
     accept.type = "button";
     accept.disabled = busy;
     accept.dataset.state = busy ? "pending" : "active";
     accept.addEventListener("click", () => acceptPlan(issue, planHash, key));
+    bindPlanCardPopup(accept, issue);
     const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
     err.setAttribute("role", "status");
     err.hidden = !proposalErrors.has(key);
-    actions.append(accept, err);
+    actions.append(accept, pausePlanButton(issue, planHash, key, busy));
+    const candidates = (box.dataset.batchIssues || "").split(" ").filter(Boolean);
+    if (candidates.length && liveIssues.get(issue)?.state?.name === "Backlog" && !submittedBatches.has(key)) {
+      const batch = batchPlanButton(issue, candidates, key);
+      batch.disabled = busy;
+      actions.append(batch);
+    }
+    actions.append(err);
     return actions;
   });
   pendingPlanActionsEl.replaceChildren(...nodes);
@@ -988,6 +1117,8 @@ function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
 
 function syncApproveButtons() {
   const containers = [...(messages.querySelectorAll?.(".plan-proposal-actions") || [])];
+  const latestUser = [...(messages.children || [])].reduce((latest, node) =>
+    node.dataset?.role === "user" ? Math.max(latest, Number(node.dataset.messageId) || 0) : latest, 0);
   const latestByIssue = new Map();
   for (const box of containers) {
     const issue = box.dataset.issue || "";
@@ -1004,14 +1135,27 @@ function syncApproveButtons() {
     const err = box.querySelector(".plan-accept-error");
     if (!button || !err) continue;
     const state = planProposalState(issue, msgId, latestByIssue, liveIssues);
-    const busy = state === "active" && approvingPlans.has(key);
+    const busy = state === "active" && approvingPlans.has(issue);
     button.textContent = state === "approved" ? "Approved"
       : state === "closed" ? "Closed"
       : state === "superseded" ? "Superseded"
       : busy ? "Approving…"
       : acceptPlanLabel(issue);
     button.disabled = state !== "active" || busy;
+    if (button.disabled && planCardPopup?.anchor === button) planCardPopup.close();
     button.dataset.state = busy ? "pending" : state;
+    const pause = box.querySelector(".plan-pause-button");
+    if (pause) {
+      pause.hidden = state !== "active";
+      pause.disabled = busy;
+    }
+    const batch = box.querySelector(".plan-batch-button");
+    if (batch) {
+      batch.hidden = state !== "active" || liveIssues.get(issue)?.state?.name !== "Backlog"
+        || msgId <= latestUser || box.dataset.collapsedSession === "1"
+        || queuedMessages.length > 0 || submittedBatches.has(key);
+      batch.disabled = busy;
+    }
     if (state !== "active") proposalErrors.delete(key);
     const errText = proposalErrors.get(key) || "";
     err.textContent = errText;
@@ -1022,6 +1166,7 @@ function syncApproveButtons() {
     }
   }
   renderPendingPlanActions(containers, latestByIssue, liveIssues);
+  if (planCardPopup && !planCardPopup.anchor.isConnected) planCardPopup.close();
 }
 
 function postPreviewAction(issue, revision, action, feedback) {
@@ -1159,6 +1304,7 @@ async function proposePlan(issue, button) {
     await submit("Propose a plan for " + issue.identifier + ".", [], project);
   } finally {
     pendingPlans.delete(issue.identifier);
+    button.disabled = false;
     const current = byId("issue-propose-" + issue.identifier);
     if (current) current.disabled = false;
   }
@@ -2028,12 +2174,19 @@ function createMessage(item) {
     actions.dataset.issue = item.meta.issue;
     actions.dataset.planHash = item.meta.planHash;
     actions.dataset.messageId = String(item.id || 0);
+    const key = "chat:" + actions.dataset.messageId;
     const accept = element("button", acceptPlanLabel(item.meta.issue), "plan-accept-button");
     accept.type = "button";
+    bindPlanCardPopup(accept, item.meta.issue);
     const err = element("p", "", "plan-accept-error");
     err.setAttribute("role", "status");
     err.hidden = true;
-    actions.append(accept, err);
+    actions.append(accept, pausePlanButton(item.meta.issue, item.meta.planHash, key));
+    if (Array.isArray(item.meta.batchIssues) && item.meta.batchIssues.length) {
+      actions.dataset.batchIssues = item.meta.batchIssues.join(" ");
+      actions.append(batchPlanButton(item.meta.issue, item.meta.batchIssues, key));
+    }
+    actions.append(err);
     entry.append(actions);
   }
   if (item.meta?.kind === "preview") {
@@ -2074,6 +2227,8 @@ function copyTextToClipboard(text) {
   return Promise.reject(new Error("Clipboard access is unavailable."));
 }
 
+const summariesToCopy = new WeakMap();
+
 async function summarizeAndCopyContext(button, range = null) {
   if (!button || button.disabled) return;
   const originalLabel = button.dataset.defaultLabel || button.textContent || "Copy summary";
@@ -2081,20 +2236,52 @@ async function summarizeAndCopyContext(button, range = null) {
   button.disabled = true;
   button.textContent = "Summarizing…";
   button.dataset.state = "loading";
+  const project = selected;
   try {
-    const payload = {project: selected};
-    if (range && Number.isFinite(range.startId) && Number.isFinite(range.endId)) {
-      payload.startId = range.startId;
-      payload.endId = range.endId;
+    const cached = summariesToCopy.get(button);
+    let summary = cached?.project === project ? cached.summary : "";
+    let clipboardWrite;
+    if (!summary) {
+      const payload = {project};
+      if (range && Number.isFinite(range.startId) && Number.isFinite(range.endId)) {
+        payload.startId = range.startId;
+        payload.endId = range.endId;
+      }
+      const request = api("/api/chat/summarize", {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+        body: JSON.stringify(payload),
+      }).then((result) => {
+        const text = String(result?.summary || "").trim();
+        if (!text) throw new Error("Empty summary returned.");
+        return text;
+      });
+      if (globalThis.ClipboardItem && globalThis.navigator?.clipboard?.write) {
+        // Start the clipboard write during the click, before the model request resolves.
+        const blob = request.then((text) => new Blob([text], {type: "text/plain"}));
+        blob.catch(() => {});
+        try {
+          const item = new ClipboardItem({"text/plain": blob});
+          clipboardWrite = navigator.clipboard.write([item]).then(() => true, () => false);
+        } catch {
+          clipboardWrite = null;
+        }
+      }
+      summary = await request;
     }
-    const result = await api("/api/chat/summarize", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify(payload),
-    });
-    const summary = String(result?.summary || "").trim();
-    if (!summary) throw new Error("Empty summary returned.");
-    await copyTextToClipboard(summary);
+    if (!await clipboardWrite) {
+      try {
+        await copyTextToClipboard(summary);
+      } catch (error) {
+        summariesToCopy.set(button, {project, summary});
+        button.textContent = "Copy generated summary";
+        button.title = error.message || "Click to copy the generated summary.";
+        button.dataset.state = "";
+        return;
+      }
+    }
+    summariesToCopy.delete(button);
+    button.title = "";
     button.textContent = "Copied!";
     button.dataset.state = "copied";
     setTimeout(() => {
@@ -2982,7 +3169,10 @@ async function poll() {
     applyActivityVisibility();
     renderQueuedMessages(state.queuedMessages || []);
     const nextCoordinator = state.coordinator || {};
-    const tasksChanged = JSON.stringify(tasks) !== JSON.stringify(state.tasks);
+    const nextHeld = state.heldIssues || [];
+    const tasksChanged = JSON.stringify(tasks) !== JSON.stringify(state.tasks)
+      || nextHeld.length !== heldIssues.size || nextHeld.some((issue) => !heldIssues.has(issue));
+    heldIssues = new Set(nextHeld);
     const choicesChanged = JSON.stringify([coordinator.models, coordinator.efforts])
       !== JSON.stringify([nextCoordinator.models, nextCoordinator.efforts]);
     const today = new Date().toDateString();

@@ -1619,6 +1619,19 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         await agy.logout()
         self.assertIsNone((await app.state(0, project="project"))["usageAlert"])
 
+    async def test_quota_display_ignores_expired_windows_and_old_snapshots(self):
+        self.seed_agy_token()
+        agy = self.app().coordinator
+        await agy.connect()
+        now = time.time()
+        limits = {"5h": {"left": 3, "resetsAt": now - 1}, "weekly": {"left": 51, "resetsAt": now + 3600}}
+        with patch("symphony.antigravity.fetch_code_assist_quota", return_value=(limits, "Pro")):
+            await agy.refresh_quota()
+        self.assertEqual(agy.status()["rateLimits"], {"weekly": limits["weekly"]})
+        agy.accounts[agy.active_account]["checkedAt"] = now - 121
+        self.assertEqual(agy.status()["rateLimits"], {})
+        self.assertEqual(agy.saved_accounts()[0]["rateLimits"], {})
+
     async def test_mcp_bridge_and_internal_tool_endpoint_enforce_bearer_auth(self):
         init = mcp_handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "symphony")
@@ -1859,6 +1872,18 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<strong>New summary</strong>", msgs[-1]["meta"]["compactionHtml"])
         self.assertNotIn("<script>", msgs[-1]["meta"]["compactionHtml"])
         self.assertIn("&lt;script&gt;", msgs[-1]["meta"]["compactionHtml"])
+
+    async def test_linear_started_issue_marks_project_working_without_worker_row(self):
+        app = self.app()
+        app.issue_snapshot = [{"id": "project", "repo": REPO, "issues": [
+            {"identifier": ISSUE, "state": {"name": "In Progress", "type": "started"}},
+        ]}]
+        state = await app.state(0)
+        self.assertEqual(state["workByRepo"][REPO], "working")
+        self.assertTrue(state["repoWorkDetail"][REPO]["worker"])
+        self.queue_linear_todo()
+        self.runner.change(ISSUE, phase="parked", detail="Needs attention")
+        self.assertEqual((await app.state(0))["workByRepo"][REPO], "stopped")
 
     async def test_all_repositories_project_resolution_and_linear_project_status(self):
         app = self.app()
@@ -2665,6 +2690,59 @@ else:
         self.assertEqual(result, {"approved": ISSUE, "repo": REPO})
         set_state.assert_awaited_once_with(ISSUE, "Todo", "unstarted")
         coord_respond.assert_not_awaited()
+
+    async def test_set_plan_validates_and_records_batch_candidates(self):
+        app = self.app()
+        schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == "set_plan")
+        self.assertEqual(schema["required"], ["issue_id", "plan"])
+        self.assertEqual(schema["properties"]["batch_issues"]["items"], {"type": "string"})
+        primary = {"id": "primary", "description": "Original", "title": "Primary",
+                   "state": {"name": "Backlog", "type": "backlog"}}
+        candidate = {"state": {"name": "Unsure", "type": "backlog"}}
+        candidate_id = "KIAN-202"
+        args = {"issue_id": ISSUE, "plan": "Combined scope"}
+        with patch.object(app, "live_issue", side_effect=lambda identifier:
+                          (primary if identifier == ISSUE else candidate, REPO)), \
+             patch.object(app.linear, "update", return_value=None) as update:
+            for batch in (ISSUE, [ISSUE], ["invalid"], [candidate_id, candidate_id], [42]):
+                with self.subTest(batch=batch), self.assertRaises(ValueError):
+                    await app.tool("set_plan", {**args, "batch_issues": batch})
+            candidate["labels"] = {"nodes": [{"name": "Preview"}]}
+            with self.assertRaisesRegex(ValueError, "same Preview"):
+                await app.tool("set_plan", {**args, "batch_issues": [candidate_id]})
+            update.assert_not_awaited()
+            candidate["labels"] = {"nodes": []}
+            await app.tool("set_plan", {**args, "batch_issues": [candidate_id]})
+            update.assert_awaited_once()
+        self.assertEqual(json.loads(self.runner.latest_chat(REPO)["meta"])["batchIssues"], [candidate_id])
+
+    async def test_accept_and_pause_holds_before_linear_moves_and_survives_restart(self):
+        app = self.app()
+        plan = "Write a verification file."
+        live = {"state": {"name": "Backlog", "type": "backlog"},
+                "description": f"## Proposed Plan\n\n{plan}"}
+
+        async def move(*_args):
+            live["state"] = {"name": "Todo", "type": "unstarted"}
+            self.queue_linear_todo()
+            self.assertEqual(await self.runner.dispatch_queued(), [])
+
+        with patch.object(app, "live_issue", return_value=(live, REPO)), \
+             patch.object(app.linear, "set_state", side_effect=move):
+            with self.assertRaisesRegex(ValueError, "plan hash"):
+                await app.approve_plan({"issue": ISSUE, "pause": True})
+            plan_hash = hashlib.sha256(plan.encode()).hexdigest()
+            accepted = await app.approve_plan({"issue": ISSUE, "planHash": plan_hash, "pause": True})
+            self.assertTrue(accepted["paused"])
+            restarted = Runner(self.root, self.linear)
+            self.addCleanup(restarted.db.close)
+            self.assertEqual(restarted.held_plans(), [ISSUE])
+            self.assertEqual(await restarted.dispatch_queued(), [])
+            self.assertEqual(restarted.task(ISSUE)["attempts"], 0)
+            self.assertEqual((await app.state(0))["heldIssues"], [ISSUE])
+            self.assertEqual(await app.approve_plan({"issue": ISSUE, "action": "resume"}), {"resumed": ISSUE})
+        self.assertEqual(restarted.held_plans(), [])
+        self.assertTrue(self.runner.wake.is_set())
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     async def test_plan_proposal_stays_hidden_after_task_completes_and_page_reloads(self):

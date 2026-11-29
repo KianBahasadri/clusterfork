@@ -94,7 +94,13 @@ proposals from the current turn (clearing it once accepted, moved out of
 Backlog, or followed by a newer user turn), and shows the same label inside
 unstarted Backlog cards' `Proposed plan` dropdown, backed by same-origin
 `POST /api/approve` with live `planHash` verification, which moves the issue
-straight to Linear `Todo` for automatic Flash dispatch.
+straight to Linear `Todo` for automatic Flash dispatch. Hover or focus the
+accept button to open the same card shown in Backlog. **Accept plan and pause**
+moves the issue to `Todo` and holds its dispatch across restarts. Use **Resume**
+on that issue's queue card to release it. When the coordinator finds closely
+related Backlog or Unsure issues in the same repository with the same Preview
+setting, **Batch with …** asks it to fold them into the primary plan and link
+the absorbed issues as Linear duplicates. The revised plan awaits approval.
 
 Symphony keeps a shared cache of every mapped project's issues using a batched,
 paginated Linear query. It reconciles every 300 seconds, promptly after a
@@ -107,7 +113,8 @@ hours (`completedAt`), and Canceled/Duplicate issues canceled within the last
 rolling 24 hours (`canceledAt`). Visible idle tabs poll `/api/state` every
 second, hidden idle tabs every two seconds, and active coordinator turns every
 200 ms. Switching projects uses the cache and restores each pane's scroll
-position and expanded plans.
+position and expanded plans. An issue in Linear `In Progress` without a local
+task also lights up its project chip.
 
 Unsure sits above Backlog in collapsible left-pane groups. Todo, In Progress,
 Done, Canceled, and Duplicate are collapsible groups in the right-hand Queue
@@ -183,7 +190,9 @@ messages enter the transcript when the prior turn finishes. **Copy summary**
 (in the composer bar for the active session, and on
 each collapsed previous-session header for that historical session slice)
 summarizes the transcript with the worker model (`POST /api/chat/summarize`) and
-copies it to the clipboard. Coordinator
+copies it to the clipboard. If the browser requires a second click to grant
+clipboard access, **Copy generated summary** copies the result already on hand.
+Coordinator
 compaction notices expand in place to reveal the captured compaction summary.
 Assistant Markdown renders incrementally in place with raw HTML escaped and
 unsafe URL schemes blocked; user and worker messages remain plain text. Live
@@ -198,7 +207,8 @@ coordinator subprocess cleanly.
 The composer status line shows the active Antigravity model, the session's
 account name immediately to the right of the model name, context usage percentage,
 its model group's 5-hour and weekly quota (polled from Code Assist `loadCodeAssist` /
-`retrieveUserQuotaSummary`), and turn timing. Claude and GPT share their own
+`retrieveUserQuotaSummary`), and turn timing. The quota display suppresses
+expired windows and snapshots that are two minutes old. Claude and GPT share their own
 quota group. Animations stop under reduced motion. When the active group's
 quota reaches `0%` or a turn fails with
 a quota/rate-limit error, Symphony displays an alert banner with the reset

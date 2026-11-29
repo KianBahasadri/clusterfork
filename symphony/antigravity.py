@@ -33,6 +33,8 @@ LOGIN_MODEL = "gemini-4-hydrogen-low"
 ESCALATION_QUOTA_MIN_LEFT = 20
 QUOTA_WINDOWS = ("5h", "weekly")
 PARTNER_QUOTA_WINDOWS = ("other5h", "otherWeekly")
+QUOTA_POLL_SECONDS = 60
+QUOTA_MAX_AGE_SECONDS = 2 * QUOTA_POLL_SECONDS
 ACCOUNT_NAMES_KEY = "antigravity_account_names"
 ACCOUNT_NAME_LIMIT = 40
 LAST_SESSION_ACCOUNT_KEY = "antigravity_last_session_account"
@@ -69,6 +71,8 @@ How Symphony executes work:
 - Only edit repository files directly if the user explicitly asks you to implement something yourself instead of queueing a worker.
 - When discussing architectural tradeoffs, plans, or direction A vs B, give candid, sharp engineering feedback and catch pitfalls before recommending a path.
 - Always use symphony.set_plan for Linear ## Proposed Plan proposals when the user asks you to draft or refine a plan.
+- Before proposing or refining a plan, use Linear to inspect Backlog and Unsure issues in the same repository. Pass closely related candidates as batch_issues to symphony.set_plan only when they touch overlapping files or the same subsystem, share the same Preview setting, and fit into one Flash run. Explain the overlap and wait for the user's approval or the Batch button before merging any scope.
+- When the user confirms a batch, recheck the candidates, fold their scope and acceptance criteria into the primary issue's description and Proposed Plan via Linear and symphony.set_plan, then use linear.save_issue with duplicateOf set to the primary issue for each absorbed issue. Leave the revised primary issue in Backlog for plan approval.
 - Always use symphony.set_issue_state for workflow state transitions and symphony.create_issue for creating enrolled Backlog issues. create_issue enforces the priority/estimate checks and refreshes immediately; only create in Todo when the user asks, because Todo dispatches a Flash worker automatically.
 - Use the official `linear` MCP server for everything else in Linear: reading and searching issues, projects, milestones, labels, comments, relations, and editing issue fields.
 - For mutations the Linear MCP server does not expose (such as updating or deleting a project external link via entityExternalLinkUpdate), fall back to https://api.linear.app/graphql with $LINEAR_API_KEY. Never print or log the token.
@@ -106,13 +110,28 @@ ENQUEUE_TASK_SCHEMA = {
     "additionalProperties": False,
 }
 
+SET_PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "issue_id": {"type": "string"},
+        "plan": {"type": "string"},
+        "batch_issues": {
+            "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+            "description": "Related Backlog or Unsure issue identifiers to suggest batching after user confirmation.",
+        },
+    },
+    "required": ["issue_id", "plan"],
+    "additionalProperties": False,
+}
+
 TOOL_SPECS = {
     "enqueue_task": (
         "Queue an ad-hoc coding task directly onto a repository's sequential Flash worker queue (no Linear issue required).",
         ("repo", "prompt", "title", "preview"),
     ),
     "list_repos": ("List enrolled Linear projects with GitHub repository links.", ()),
-    "set_plan": ("Save or update the optional Proposed Plan section of a Linear issue.", ("issue_id", "plan")),
+    "set_plan": ("Save or update the optional Proposed Plan section of a Linear issue.",
+                 ("issue_id", "plan", "batch_issues")),
     "worker_status": ("List active, queued, and parked tasks and recent outcomes.", ()),
     "retry_task": ("Re-queue a parked or failed task (Linear issue ID or ADHOC-N).", ("task_id",)),
     "create_issue": ("Create one issue in an enrolled repository; state defaults to Backlog.",
@@ -135,6 +154,8 @@ def _build_tools():
             schema = CREATE_ISSUE_SCHEMA
         elif name == "enqueue_task":
             schema = ENQUEUE_TASK_SCHEMA
+        elif name == "set_plan":
+            schema = SET_PLAN_SCHEMA
         else:
             schema = {
                 "type": "object",
@@ -328,6 +349,14 @@ def fetch_code_assist_quota(token):
     return limits, tier
 
 
+def current_quota(limits, checked_at):
+    now = time.time()
+    if not isinstance(checked_at, (int, float)) or now - checked_at >= QUOTA_MAX_AGE_SECONDS:
+        return {}
+    return {key: limit for key, limit in limits.items()
+            if limit.get("resetsAt") is None or limit["resetsAt"] > now}
+
+
 def read_latest_compaction(conv_id, home_dir=None):
     if not conv_id:
         return None, ""
@@ -432,6 +461,7 @@ class Antigravity:
         self.models = dict(DEFAULT_MODELS)
         self.models_fetched = False
         self.rate_limits = {}
+        self.quota_checked_at = 0
         self.turn_timings = {}
         self.context_usages = {}
         self.injected_rules = {}
@@ -716,7 +746,7 @@ class Antigravity:
             "plan": entry.get("plan", ""),
             "active": key == self.active_account,
             "busy": self.account_busy(key),
-            "rateLimits": entry.get("limits", {}),
+            "rateLimits": current_quota(entry.get("limits", {}), entry.get("checkedAt")),
         } for key, entry in self.accounts.items()]
 
     def select_account(self, account_id, *, prime_round_robin=True):
@@ -1003,12 +1033,15 @@ class Antigravity:
                     )
         return True, ""
 
-    def model_rate_limits(self, model, account_id=""):
+    def model_rate_limits(self, model, account_id="", *, fresh=False):
         keys = PARTNER_QUOTA_WINDOWS if partner_model(model) else QUOTA_WINDOWS
         if account_id and account_id in self.accounts and account_id != self.active_account:
             source = self.accounts[account_id].get("limits") or {}
         else:
             source = self.rate_limits
+        if fresh:
+            entry = self.accounts.get(account_id or self.active_account)
+            source = current_quota(source, entry.get("checkedAt") if entry is not None else self.quota_checked_at)
         return {window: source[key] for window, key in zip(QUOTA_WINDOWS, keys)
                 if key in source}
 
@@ -1041,7 +1074,7 @@ class Antigravity:
             "accountId": account_id,
             "effort": "",
             "contextUsed": context_pct,
-            "rateLimits": self.model_rate_limits(name, account_id),
+            "rateLimits": self.model_rate_limits(name, account_id, fresh=True),
             "turnTiming": self.turn_timings.get(repo, {}),
             "models": dict(self.models),
             "efforts": [],
@@ -1049,7 +1082,7 @@ class Antigravity:
 
     def usage_alert(self):
         model = self.current_model()
-        limits = self.model_rate_limits(model)
+        limits = self.model_rate_limits(model, fresh=True)
         error = self.usage_error
         if error and partner_model(error["model"]) != partner_model(model):
             error = None
@@ -1413,6 +1446,7 @@ class Antigravity:
             if account_id == self.active_account or not account_id:
                 if limits:
                     self.rate_limits = limits
+                    self.quota_checked_at = time.time()
                     error_limits = self.model_rate_limits(self.usage_error["model"]) if self.usage_error else {}
                     if error_limits and all(limit["left"] > 0 for limit in error_limits.values()):
                         self.usage_error = None
@@ -1431,12 +1465,12 @@ class Antigravity:
                     or time.monotonic() >= self.login_expires):
                 await self.cancel_login()
             self.read_account()
-            if self.account:
+            if self.account or self.accounts:
                 if not self.models_fetched:
                     await self.refresh_models()
                 await self.refresh_quota()
             with suppress(TimeoutError):
-                await asyncio.wait_for(self.status_wake.wait(), 5 if self.login_pending else 60)
+                await asyncio.wait_for(self.status_wake.wait(), 5 if self.login_pending else QUOTA_POLL_SECONDS)
 
     async def mcp_servers(self):
         servers = []
