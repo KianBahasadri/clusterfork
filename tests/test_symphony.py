@@ -39,7 +39,7 @@ from symphony.runner import (
 )
 from symphony.services import (
     CreatedIssueError, Linear, ci_workflows, estimate_scale, git as symphony_git,
-    matches_filter, proposed_plan, with_plan,
+    matches_filter, proposed_plan, stop_process, with_plan,
 )
 
 
@@ -2786,6 +2786,155 @@ else:
         self.assertEqual(saved_activity[1]["state"], "done")
         self.assertEqual(saved_activity[1]["output"], "clean")
         self.assertEqual(saved_activity[1]["duration"], 0.25)
+
+    async def test_pause_resume_holds_turns_and_workers_and_survives_restart(self):
+        app = self.app()
+        app.repos = {REPO: [{"id": "project", "name": "Fixture"}]}
+        self.runner.enqueue_adhoc(REPO, "Queued work")
+        with patch.object(self.runner, "has_opencode_go_key", return_value=True):
+            # Mark an active turn first so Pause enters draining state, then paused once idle.
+            app.coordinator.turns[REPO] = "turn-active"
+            cfg = await app.update_config({"action": "pause_symphony"})
+            self.assertEqual(cfg["control"]["state"], "draining")
+            self.assertEqual(cfg["control"]["manualPause"], "paused")
+            self.assertEqual(len(cfg["control"]["activeWork"]["coordinators"]), 1)
+
+            app.coordinator.turns.clear()
+            cfg_idle = await app.config_state()
+            self.assertEqual(cfg_idle["control"]["state"], "paused")
+
+            # New coordinator turn is held (queued deferred) and worker dispatch is held.
+            submitted = await app.submit({"text": "hello while paused", "project": "project"})
+            self.assertIn("queued", submitted)
+            self.assertEqual(await self.runner.dispatch_queued(), [])
+
+            # /continue clears provider pause only, not manual pause.
+            await app.handle(REPO, "/continue", "/continue")
+            self.assertEqual(self.runner.manual_pause(), "paused")
+            self.assertEqual(await self.runner.dispatch_queued(), [])
+
+            # Simulate Symphony restart against the same SQLite DB.
+            restarted_runner = Runner(self.root, self.linear)
+            self.addCleanup(restarted_runner.db.close)
+            with patch.dict(os.environ, {"LINEAR_API_KEY": "fixture"}), \
+                 patch("symphony.__main__.Runner", return_value=restarted_runner):
+                restarted = Symphony(self.root)
+            self.assertEqual(restarted_runner.manual_pause(), "paused")
+            self.assertEqual((await restarted.config_state())["control"]["state"], "paused")
+            with patch.object(restarted_runner, "has_opencode_go_key", return_value=True):
+                self.assertEqual(await restarted_runner.dispatch_queued(), [])
+
+            # Resume explicitly releases manual pause and wakes dispatch.
+            restarted_runner.wake.clear()
+            resumed = await restarted.update_config({"action": "resume_symphony"})
+            self.assertEqual(resumed["control"]["state"], "running")
+            self.assertEqual(resumed["control"]["manualPause"], "")
+            self.assertTrue(restarted_runner.wake.is_set())
+
+    async def test_hard_stop_cancels_active_work_and_preserves_recovery_artifacts(self):
+        app = self.app()
+        app.repos = {REPO: [{"id": "project", "name": "Fixture"}]}
+        fake_home = self.root / "agy-hard-stop-home"
+        token_path = fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(json.dumps({"access_token": "tok-1", "email": "stop@example.com"}))
+        fake_agy = self.root / "fake-agy-sleep"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, time\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': 'conv-stop'}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        fake_agy.chmod(0o755)
+        app.coordinator = Antigravity(
+            self.runner, app.tool, alert_repo=app.resolve_repo, home_dir=fake_home, agy_bin=str(fake_agy),
+        )
+        await app.coordinator.connect()
+
+        # Prepare active worker task with real worktree, log file, and live subprocess.
+        work_issue = "ADHOC-1"
+        ci_issue = "ADHOC-2"
+        queued_issue = "ADHOC-3"
+        with self.runner.db:
+            for task_id, phase, tier in (
+                (work_issue, "working", "flash"),
+                (ci_issue, "ci", "flash"),
+                (queued_issue, "queued", ""),
+            ):
+                self.runner.db.execute(
+                    """INSERT INTO tasks(issue,project,repo,title,plan,phase,tier,updated)
+                       VALUES (?,'',?,?,'Plan',?,?,1)""",
+                    (task_id, REPO, f"Task {task_id}", phase, tier),
+                )
+        worktree = self.runner.worktree(work_issue)
+        worktree.mkdir(parents=True, exist_ok=True)
+        (worktree / "wip.txt").write_text("keep me")
+        artifacts = self.runner.artifacts(work_issue)
+        artifacts.mkdir(parents=True, exist_ok=True)
+        (artifacts / "worker.log").write_text("important worker log\n")
+
+        worker_proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(30)",
+            start_new_session=True,
+        )
+        self.runner.active_procs[work_issue] = worker_proc
+
+        async def _fake_worker():
+            await asyncio.sleep(30)
+
+        async def _fake_ci():
+            await asyncio.sleep(30)
+
+        self.runner.issue_job(work_issue, _fake_worker())
+        self.runner.issue_job(ci_issue, _fake_ci())
+
+        # Start an active coordinator turn via _drain_repo and queue a second follow-up message.
+        app.queue_for(REPO).append({
+            "id": None, "repo": REPO, "text": "run forever", "message": "run forever", "images": (), "deferred": False,
+        })
+        app.queue_for(REPO).append({
+            "id": 99, "repo": REPO, "text": "queued follow-up", "message": "queued follow-up", "images": (), "deferred": True,
+        })
+        coord_task = asyncio.create_task(app._drain_repo(REPO))
+        app.repo_workers[REPO] = coord_task
+
+        try:
+            deadline = time.monotonic() + 5
+            while REPO not in app.coordinator.active_procs and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            self.assertIn(REPO, app.coordinator.active_procs)
+            coord_proc = app.coordinator.active_procs[REPO]
+
+            before = await app.config_state()
+            self.assertEqual(len(before["control"]["activeWork"]["coordinators"]), 1)
+            self.assertEqual({w["issue"] for w in before["control"]["activeWork"]["workers"]}, {work_issue, ci_issue})
+            self.assertEqual(before["control"]["activeWork"]["queuedTasks"], 1)
+            self.assertEqual(before["control"]["activeWork"]["queuedMessages"], 1)
+
+            after = await app.update_config({"action": "hard_stop_symphony"})
+            control = after["control"]
+            self.assertEqual(control["state"], "hard_stopped")
+            self.assertEqual(control["manualPause"], "hard_stopped")
+            self.assertIsNotNone(coord_proc.returncode)
+            self.assertIsNotNone(worker_proc.returncode)
+
+            # Interrupted active tasks are parked; queued task, worktree, log, and queued chat message remain intact.
+            self.assertEqual(self.runner.task(work_issue)["phase"], "parked")
+            self.assertEqual(self.runner.task(ci_issue)["phase"], "parked")
+            self.assertEqual(self.runner.task(queued_issue)["phase"], "queued")
+            self.assertEqual((worktree / "wip.txt").read_text(), "keep me")
+            self.assertEqual((artifacts / "worker.log").read_text(), "important worker log\n")
+            self.assertEqual(len(app.queue_for(REPO)), 1)
+            self.assertEqual(app.queue_for(REPO)[0]["text"], "queued follow-up")
+
+            outcome = control["lastStopOutcome"]
+            self.assertEqual([c["repo"] for c in outcome["interruptedCoordinators"]], [REPO])
+            self.assertEqual({w["issue"] for w in outcome["interruptedWorkers"]}, {work_issue, ci_issue})
+            self.assertEqual(outcome["failed"], [])
+        finally:
+            await stop_process(worker_proc)
+            if not coord_task.done():
+                await self._cancel_task(coord_task)
 
     @staticmethod
     async def _cancel_task(task):

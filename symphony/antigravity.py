@@ -419,6 +419,7 @@ class Antigravity:
         self.login_url = ""
         self.turns = {}
         self.active_procs = {}
+        self.escalation_procs = {}
         self.interrupted_repos = set()
         self.streams = {}
         self.activities = {}
@@ -1908,6 +1909,8 @@ class Antigravity:
             start_new_session=True,
             limit=4 * 1024 * 1024,
         )
+        self.escalation_procs[issue] = process
+        self.runner.active_procs[issue] = process
         self.runner.change(issue, pid=process.pid)
         result_payload = None
         last_error = ""
@@ -1926,6 +1929,10 @@ class Antigravity:
                         result_payload = event.get("result") or event
                 exit_code = await process.wait()
         finally:
+            if self.escalation_procs.get(issue) is process:
+                self.escalation_procs.pop(issue, None)
+            if self.runner.active_procs.get(issue) is process:
+                self.runner.active_procs.pop(issue, None)
             await stop_process(process)
         if isinstance(result_payload, dict):
             usage = result_payload.get("usage")
@@ -1949,8 +1956,37 @@ class Antigravity:
         self.status_wake.set()
         return chosen
 
+    async def hard_stop_all(self):
+        """Stop all active coordinator and escalation subprocesses cleanly."""
+        repos = list(dict.fromkeys([*self.turns.keys(), *self.active_procs.keys()]))
+        stopped_repos = []
+        failed = []
+        for repo in repos:
+            self.interrupted_repos.add(repo)
+            proc = self.active_procs.get(repo)
+            if proc is not None:
+                try:
+                    await stop_process(proc)
+                except (OSError, RuntimeError, TimeoutError) as error:
+                    failed.append({"kind": "coordinator", "id": repo or "All repositories", "error": str(error) or "Could not stop coordinator subprocess."})
+                    continue
+            self.streams.pop(repo, None)
+            self.activities.pop(repo, None)
+            stopped_repos.append(repo)
+        stopped_escalations = []
+        for issue, proc in list(self.escalation_procs.items()):
+            try:
+                await stop_process(proc)
+                stopped_escalations.append(issue)
+            except (OSError, RuntimeError, TimeoutError) as error:
+                failed.append({"kind": "escalation", "id": issue, "error": str(error) or "Could not stop escalation subprocess."})
+        return {"coordinators": stopped_repos, "escalations": stopped_escalations, "failed": failed}
+
     async def close(self):
         await self.cancel_login()
         for process in list(self.active_procs.values()):
             await stop_process(process)
         self.active_procs.clear()
+        for process in list(self.escalation_procs.values()):
+            await stop_process(process)
+        self.escalation_procs.clear()

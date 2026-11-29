@@ -474,6 +474,63 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 #usage-alert-text { min-width: 0; flex: 1 1 220px; }
 #usage-notify-enable { flex: none; background: var(--surface-raised); border-color: var(--danger); color: var(--ink-strong); }
 #paused { background: var(--caution-soft); color: var(--caution); }
+#control-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; background: var(--caution-soft); color: var(--caution); }
+#control-notice[data-tone="danger"] {
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface-raised));
+  color: var(--danger);
+  border-left: 3px solid var(--danger);
+}
+#control-notice-text { min-width: 0; flex: 1 1 220px; }
+#control-notice-config { flex: none; background: var(--surface-raised); border-color: currentColor; }
+.button-danger {
+  border-radius: 0;
+  border-color: var(--danger);
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  font-weight: 500;
+}
+.button-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+}
+#config-control-status[data-state="draining"],
+#config-control-status[data-state="paused"] { color: var(--caution); font-weight: 500; }
+#config-control-status[data-state="hard_stopped"] { color: var(--danger); font-weight: 600; }
+.config-outcome {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--canvas);
+  font-size: 13px;
+}
+.config-outcome-heading { font-weight: 600; margin-bottom: 4px; }
+.config-outcome-list { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 2px; }
+.config-outcome-error { color: var(--danger); margin-top: 6px; }
+.confirm-dialog {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 20px 24px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow: var(--overlay-shadow);
+  overflow: auto;
+}
+.confirm-dialog[open] { display: flex; flex-direction: column; gap: 14px; }
+.confirm-dialog::backdrop { background: rgba(0, 0, 0, .65); backdrop-filter: blur(2px); }
+.confirm-work-list {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--canvas);
+  font-size: 13px;
+  max-height: 240px;
+  overflow: auto;
+}
+.confirm-work-heading { font-weight: 600; margin-bottom: 6px; }
+.confirm-work-items { margin: 0 0 8px; padding-left: 18px; display: grid; gap: 4px; }
+.confirm-dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
 #login button { background: var(--action-primary); border-color: transparent; }
 #login button:hover { background: var(--action-primary-hover); }
 #update-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }

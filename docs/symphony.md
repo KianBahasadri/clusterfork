@@ -188,10 +188,22 @@ repository's `AGENTS.md` on the first turn of a session or when either file
 changes, keeping subsequent turns lean (and adding a one-shot reminder after
 `/compact`).
 
-The **Config** button opens a dialog for managing **OpenCode Go** credentials
-and **Antigravity** authentication alongside a read-only formatted Markdown view
-of `agents/AGENTS.md` without starting a coordinator turn:
+The **Config** button opens a dialog for controlling Symphony execution, managing
+**OpenCode Go** credentials and **Antigravity** authentication, and viewing a
+read-only formatted Markdown copy of `agents/AGENTS.md` without starting a
+coordinator turn:
 
+- **Symphony Control:** **Pause Symphony** holds new coordinator turns and new
+  worker dispatches across all repositories while active work finishes, showing
+  `draining` until active work completes and `paused` afterward. **Hard Stop
+  Symphony** opens a confirmation modal listing every active coordinator turn,
+  worker/escalation, publication, and CI wait across repositories (with Cancel
+  focused before Hard Stop); confirming sets a persistent pause, cancels active
+  coordinator and worker tasks and process groups, marks interrupted runs
+  `parked` while preserving queued work, worktrees, and logs for recovery, and
+  reports the stop outcome (including any failures) in Config. **Resume
+  Symphony** explicitly releases the pause. Manual pauses and hard stops persist
+  in SQLite `settings` across restarts.
 - **OpenCode Go:** Stored in OpenCode's native PVC credential store under
   `worker-data/opencode/opencode.db` (mode `0600`, with read-only recognition of
   pre-migration `auth.json`), managed via `opencode auth --standalone` over

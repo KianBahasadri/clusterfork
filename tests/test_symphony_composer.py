@@ -1663,6 +1663,159 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(res["showMatches"], ["/show-thinking", "/show-tools"])
         self.assertEqual(res["thinkMatches"], ["/thinking"])
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_config_control_pause_resume_and_confirmed_hard_stop_modal(self):
+        web = Path(__file__).resolve().parents[1] / "symphony/web"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+const makeNode = (tag = "div", id = "") => {
+  const node = {
+    tag, id, tagName: tag.toUpperCase(), nodeType: 1, textContent: "", innerHTML: "", value: "",
+    hidden: false, disabled: false, open: false, dataset: {}, style: {setProperty() {}},
+    listeners: {}, children: [], get childNodes() { return this.children; },
+    className: "",
+    classList: {add() {}, remove() {}},
+    addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    setAttribute(n, v) { this[n] = String(v); }, removeAttribute(n) { delete this[n]; },
+    toggleAttribute() {}, focus() { doc.activeElement = this; }, setSelectionRange() {},
+    showModal() { this.open = true; },
+    close() { this.open = false; (this.listeners.close || []).forEach((h) => h()); },
+    contains() { return false; }, closest() { return makeNode("aside"); },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector() { return null; }, querySelectorAll() { return []; },
+  };
+  return node;
+};
+const doc = {
+  activeElement: null,
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  createTextNode(text) { return {nodeType: 3, textContent: text}; },
+  querySelector(sel) { return sel === "main" ? this.getElementById("main") : null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const actions = [];
+let serverControl = {
+  state: "running", manualPause: "", draining: false, holding: false,
+  activeWork: {
+    coordinators: [{repo: "owner/repo", label: "Fixture (owner/repo)", compacting: false}],
+    workers: [{issue: "KIAN-42", repo: "owner/repo", title: "Fix thing", phase: "working", tier: "flash"}],
+    queuedMessages: 1, queuedTasks: 2, activeCount: 2,
+  },
+  lastStopOutcome: null,
+};
+const configPayload = () => ({
+  control: serverControl,
+  opencodeGo: {configured: true, malformed: false, busy: false},
+  antigravity: {signedIn: true, account: {}, accounts: [], login: null, busy: false},
+});
+const fetch = async (path, options = {}) => {
+  if (path === "/api/config" && !options.method) {
+    return {ok: true, json: async () => configPayload()};
+  }
+  if (path === "/api/config" && options.method === "POST") {
+    const body = JSON.parse(options.body);
+    actions.push(body.action);
+    if (body.action === "pause_symphony") {
+      serverControl = {...serverControl, state: "draining", manualPause: "paused", holding: true};
+    } else if (body.action === "hard_stop_symphony") {
+      serverControl = {
+        state: "hard_stopped", manualPause: "hard_stopped", draining: false, holding: true,
+        activeWork: {coordinators: [], workers: [], queuedMessages: 1, queuedTasks: 2, activeCount: 0},
+        lastStopOutcome: {
+          at: 1,
+          interruptedCoordinators: [{repo: "owner/repo", label: "Fixture (owner/repo)"}],
+          interruptedWorkers: [{issue: "KIAN-42", repo: "owner/repo", title: "Fix thing", phase: "working", tier: "flash"}],
+          failed: [{kind: "worker", id: "KIAN-99", error: "still exiting"}],
+        },
+      };
+    } else if (body.action === "resume_symphony") {
+      serverControl = {...serverControl, state: "running", manualPause: "", holding: false, lastStopOutcome: null};
+    }
+    return {ok: true, json: async () => configPayload()};
+  }
+  return {ok: true, json: async () => ({content: "", html: ""})};
+};
+const ctx = vm.createContext({
+  document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console,
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+(async () => {
+  ctx.openConfig();
+  await new Promise((r) => setTimeout(r, 10));
+  const initialPauseHidden = doc.getElementById("config-control-pause").hidden;
+  const initialResumeHidden = doc.getElementById("config-control-resume").hidden;
+
+  // Pause enters draining while active work exists.
+  await doc.getElementById("config-control-pause").listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  const drainingStatus = doc.getElementById("config-control-status").textContent;
+  const drainingResumeHidden = doc.getElementById("config-control-resume").hidden;
+
+  // Hard Stop opens confirmation modal listing active work and focusing Cancel.
+  await doc.getElementById("config-control-hard-stop").listeners.click[0]();
+  const modalOpen = doc.getElementById("hard-stop-dialog").open;
+  const focusedId = doc.activeElement?.id || "";
+  const collectText = (n) => (n.textContent || "") + (n.children || []).map(collectText).join(" ");
+  const modalText = collectText(doc.getElementById("hard-stop-work-list"));
+
+  // Cancel closes without invoking hard_stop_symphony.
+  doc.getElementById("hard-stop-cancel").listeners.click[0]();
+  const afterCancelOpen = doc.getElementById("hard-stop-dialog").open;
+  const actionsAfterCancel = [...actions];
+
+  // Confirming Hard Stop runs hard_stop_symphony and displays outcome + failure in Config.
+  await doc.getElementById("config-control-hard-stop").listeners.click[0]();
+  await doc.getElementById("hard-stop-confirm").listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  const outcomeHidden = doc.getElementById("config-control-outcome").hidden;
+  const outcomeText = collectText(doc.getElementById("config-control-outcome"));
+
+  // Resume clears pause and outcome.
+  await doc.getElementById("config-control-resume").listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  const resumedState = doc.getElementById("config-control-status").dataset.state;
+  const outcomeHiddenAfterResume = doc.getElementById("config-control-outcome").hidden;
+
+  console.log(JSON.stringify({
+    initialPauseHidden, initialResumeHidden, drainingStatus, drainingResumeHidden,
+    modalOpen, focusedId, modalText, afterCancelOpen, actionsAfterCancel,
+    actions, outcomeHidden, outcomeText, resumedState, outcomeHiddenAfterResume,
+  }));
+})();
+"""
+        run = subprocess.run(
+            ["node", "-e", probe, str(web / "panes.js"), str(web / "app.js")],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertFalse(res["initialPauseHidden"])
+        self.assertTrue(res["initialResumeHidden"])
+        self.assertIn("Draining", res["drainingStatus"])
+        self.assertFalse(res["drainingResumeHidden"])
+        self.assertTrue(res["modalOpen"])
+        self.assertEqual(res["focusedId"], "hard-stop-cancel")
+        self.assertIn("KIAN-42", res["modalText"])
+        self.assertIn("Fixture (owner/repo)", res["modalText"])
+        self.assertFalse(res["afterCancelOpen"])
+        self.assertEqual(res["actionsAfterCancel"], ["pause_symphony"])
+        self.assertEqual(res["actions"], ["pause_symphony", "hard_stop_symphony", "resume_symphony"])
+        self.assertFalse(res["outcomeHidden"])
+        self.assertIn("KIAN-42", res["outcomeText"])
+        self.assertIn("KIAN-99", res["outcomeText"])
+        self.assertEqual(res["resumedState"], "running")
+        self.assertTrue(res["outcomeHiddenAfterResume"])
+
 
 if __name__ == "__main__":
     unittest.main()

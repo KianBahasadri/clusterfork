@@ -92,7 +92,7 @@ def render_metrics(app):
                  [((), int(bool(runner.setting("paused"))))])
     _emit_family(lines, "symphony_draining", "gauge",
                  "Whether Symphony is draining for a rollout (1) or accepting new dispatches (0).",
-                 [((), int(bool(runner.draining)))])
+                 [((), int(bool(runner.draining or runner.manual_pause())))])
     _emit_family(lines, "symphony_coordinator_signed_in", "gauge",
                  "Whether the Antigravity coordinator is currently signed in (1) or signed out (0).",
                  [((), int(bool(getattr(coordinator, "account", ""))))])

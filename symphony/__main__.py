@@ -29,7 +29,7 @@ from .antigravity import Antigravity, TOOL_SPECS, is_usage_error
 from .execution import card_stage, execution_payload, history_summary
 from .issue_details import issue_details, markdown, open_asset
 from .metrics import render_metrics
-from .runner import BusyError, Runner, rules_state, shared_agents
+from .runner import BusyError, LAST_STOP_OUTCOME_KEY, Runner, rules_state, shared_agents
 from .services import (
     CLOSED_STATES, ISSUE_ID, CreatedIssueError, Linear, estimate_scale, proposed_plan, with_plan,
 )
@@ -802,10 +802,160 @@ class Symphony:
         }
         return self.login
 
+    def is_holding_new_work(self):
+        return bool(self.runner.draining or self.runner.manual_pause())
+
+    def _repo_label(self, repo):
+        if not repo:
+            return "All repositories"
+        projects = self.repos.get(repo) or []
+        names = ", ".join(project["name"] for project in projects if project.get("name"))
+        return f"{names} ({repo})" if names else repo
+
+    def active_work_summary(self):
+        active_repos = sorted(set(self.coordinator.turns) | set(self.busy_repos) | set(self.repo_workers))
+        coordinators = [
+            {
+                "repo": repo,
+                "label": self._repo_label(repo),
+                "compacting": repo in self.compacting_repos,
+            }
+            for repo in active_repos
+        ]
+        workers = [
+            {
+                "issue": row["issue"],
+                "repo": row["repo"],
+                "title": row["title"],
+                "phase": row["phase"],
+                "tier": row.get("tier") or "",
+            }
+            for row in self.runner.active_tasks()
+        ]
+        queued_messages = sum(len(queue) for queue in self.repo_queues.values())
+        queued_tasks = self.runner.rows("SELECT COUNT(*) AS cnt FROM tasks WHERE phase='queued'")[0]["cnt"]
+        return {
+            "coordinators": coordinators,
+            "workers": workers,
+            "queuedMessages": queued_messages,
+            "queuedTasks": queued_tasks,
+            "activeCount": len(coordinators) + len(workers),
+        }
+
+    def last_stop_outcome(self):
+        raw = self.runner.setting(LAST_STOP_OUTCOME_KEY)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def control_state(self):
+        manual = self.runner.manual_pause()
+        draining = bool(self.runner.draining)
+        holding = bool(manual or draining)
+        active_work = self.active_work_summary()
+        if not holding:
+            state = "running"
+        elif active_work["activeCount"] > 0:
+            state = "draining"
+        elif manual == "hard_stopped":
+            state = "hard_stopped"
+        else:
+            state = "paused"
+        return {
+            "state": state,
+            "manualPause": manual,
+            "draining": draining,
+            "holding": holding,
+            "activeWork": active_work,
+            "lastStopOutcome": self.last_stop_outcome(),
+        }
+
+    async def pause_symphony(self):
+        self.runner.set_manual_pause("paused")
+        self.runner.save_setting(LAST_STOP_OUTCOME_KEY, "")
+        return self.control_state()
+
+    async def resume_symphony(self):
+        self.runner.draining = False
+        self.runner.set_manual_pause("")
+        self.runner.save_setting(LAST_STOP_OUTCOME_KEY, "")
+        self.runner.wake.set()
+        return self.control_state()
+
+    async def hard_stop_symphony(self):
+        # Block all new dispatches and coordinator turns first.
+        self.runner.set_manual_pause("hard_stopped")
+        self.runner.draining = False
+        failed = []
+        interrupted_coordinators = []
+
+        # Stop active Antigravity coordinator and escalation subprocesses.
+        agy_result = await self.coordinator.hard_stop_all()
+        failed.extend(agy_result["failed"])
+        stopped_repos = set(agy_result["coordinators"])
+
+        # Cancel active coordinator worker tasks across all repositories.
+        for repo, task in list(self.repo_workers.items()):
+            stopped_repos.add(repo)
+            if not task.done():
+                task.cancel()
+                try:
+                    async with asyncio.timeout(5):
+                        await task
+                except asyncio.CancelledError:
+                    pass
+                except TimeoutError:
+                    failed.append({
+                        "kind": "coordinator",
+                        "id": self._repo_label(repo),
+                        "error": "Coordinator task did not cancel within 5s.",
+                    })
+                except Exception as error:
+                    failed.append({
+                        "kind": "coordinator",
+                        "id": self._repo_label(repo),
+                        "error": str(error) or "Coordinator task stopped with error.",
+                    })
+            self.repo_workers.pop(repo, None)
+            self.busy_repos.discard(repo)
+            self.compacting_repos.discard(repo)
+
+        for repo in sorted(stopped_repos):
+            interrupted_coordinators.append({"repo": repo, "label": self._repo_label(repo)})
+
+        # Cancel active workers, publications, CI waits, and finishes while preserving worktrees/logs/queue.
+        runner_result = await self.runner.stop_all_active("Hard stopped from Config.")
+        failed.extend(runner_result["failed"])
+
+        outcome = {
+            "at": int(time.time()),
+            "interruptedCoordinators": interrupted_coordinators,
+            "interruptedWorkers": runner_result["stopped"],
+            "failed": failed,
+        }
+        self.runner.save_setting(LAST_STOP_OUTCOME_KEY, json.dumps(outcome, ensure_ascii=False))
+
+        parts = ["Symphony hard stopped and paused."]
+        if interrupted_coordinators:
+            parts.append(f"Interrupted {len(interrupted_coordinators)} coordinator turn(s).")
+        if runner_result["stopped"]:
+            parts.append(f"Parked {len(runner_result['stopped'])} active task(s) with worktrees and logs preserved.")
+        if failed:
+            parts.append(f"{len(failed)} item(s) could not be stopped cleanly—see Config for details.")
+        if not interrupted_coordinators and not runner_result["stopped"] and not failed:
+            parts.append("No active work was running.")
+        self.runner.chat("system", " ".join(parts), repo="")
+        return self.control_state()
+
     async def config_state(self):
         login = self.active_login()
         active_id = self.coordinator.active_account
         return {
+            "control": self.control_state(),
             "opencodeGo": {**self.runner.opencode_go_status(), "busy": self.runner.opencode_go_busy()},
             "antigravity": {
                 "signedIn": bool(self.coordinator.account),
@@ -862,6 +1012,19 @@ class Symphony:
                 raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(5), self.auth_config_lock:
                 self.coordinator.rename_account(body["accountId"], body["name"])
+        elif action == "pause_symphony":
+            if set(body) != {"action"}:
+                raise ValueError("Unsupported config fields.")
+            await self.pause_symphony()
+        elif action == "resume_symphony":
+            if set(body) != {"action"}:
+                raise ValueError("Unsupported config fields.")
+            await self.resume_symphony()
+        elif action == "hard_stop_symphony":
+            if set(body) != {"action"}:
+                raise ValueError("Unsupported config fields.")
+            async with asyncio.timeout(30):
+                await self.hard_stop_symphony()
         else:
             raise ValueError("Unsupported config action.")
         return await self.config_state()
@@ -962,6 +1125,7 @@ class Symphony:
             "updateAvailable": self.updates.available,
             "update": self.updates.details(),
             "draining": self.runner.draining,
+            "control": self.control_state(),
             "version": self.version,
             "usageAlert": self.coordinator.usage_alert(),
         }
@@ -1035,7 +1199,7 @@ class Symphony:
         message = text
         attachments = self.save_chat_images(images)
         queue = self.queue_for(repo)
-        deferred = self.repo_busy(repo)
+        deferred = self.repo_busy(repo) or self.is_holding_new_work()
         if deferred:
             self.queued_seq += 1
             queued_id = self.queued_seq
@@ -1205,6 +1369,8 @@ class Symphony:
         self.busy_repos.add(repo)
         try:
             while True:
+                if self.is_holding_new_work():
+                    break
                 queue = self.repo_queues.get(repo)
                 if not queue:
                     self.repo_queues.pop(repo, None)
@@ -1224,21 +1390,22 @@ class Symphony:
         finally:
             self.busy_repos.discard(repo)
             self.repo_workers.pop(repo, None)
-            if self.repo_queues.get(repo):
+            if self.repo_queues.get(repo) and not self.is_holding_new_work():
                 self.runner.wake.set()
 
     async def pump(self):
         while True:
             await self.runner.wake.wait()
             self.runner.wake.clear()
-            for repo, queue in list(self.repo_queues.items()):
-                if queue and repo not in self.repo_workers:
-                    task = asyncio.create_task(self._drain_repo(repo))
-                    self.repo_workers[repo] = task
-                    self.runner.jobs.add(task)
-                    task.add_done_callback(self.runner.jobs.discard)
-            if not self.runner.setting("paused"):
-                await self.runner.dispatch_queued()
+            if not self.is_holding_new_work():
+                for repo, queue in list(self.repo_queues.items()):
+                    if queue and repo not in self.repo_workers:
+                        task = asyncio.create_task(self._drain_repo(repo))
+                        self.repo_workers[repo] = task
+                        self.runner.jobs.add(task)
+                        task.add_done_callback(self.runner.jobs.discard)
+                if not self.runner.setting("paused"):
+                    await self.runner.dispatch_queued()
 
     async def start(self):
         self.runner.recover()

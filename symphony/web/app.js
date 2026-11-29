@@ -21,6 +21,17 @@ const commandList = byId("command-list");
 const interrupt = byId("interrupt");
 const configButton = byId("config-open");
 const configDialog = byId("config-dialog");
+const configControlStatus = byId("config-control-status");
+const configControlActive = byId("config-control-active");
+const configControlPause = byId("config-control-pause");
+const configControlResume = byId("config-control-resume");
+const configControlHardStop = byId("config-control-hard-stop");
+const configControlOutcome = byId("config-control-outcome");
+const configControlFeedback = byId("config-control-feedback");
+const hardStopDialog = byId("hard-stop-dialog");
+const hardStopWorkList = byId("hard-stop-work-list");
+const hardStopCancel = byId("hard-stop-cancel");
+const hardStopConfirm = byId("hard-stop-confirm");
 const configOpenCodeStatus = byId("config-opencode-status");
 const configOpenCodeForm = byId("config-opencode-form");
 const configOpenCodeKey = byId("config-opencode-key");
@@ -207,8 +218,144 @@ async function api(path, options) {
   return body;
 }
 
+function renderControlOutcome(outcome) {
+  if (!configControlOutcome) return;
+  if (!outcome || typeof outcome !== "object") {
+    configControlOutcome.replaceChildren();
+    configControlOutcome.hidden = true;
+    return;
+  }
+  const coords = Array.isArray(outcome.interruptedCoordinators) ? outcome.interruptedCoordinators : [];
+  const workers = Array.isArray(outcome.interruptedWorkers) ? outcome.interruptedWorkers : [];
+  const failed = Array.isArray(outcome.failed) ? outcome.failed : [];
+  const nodes = [element("p", "Last hard stop outcome:", "config-outcome-heading")];
+  const summaryParts = [];
+  if (coords.length) summaryParts.push(coords.length + " coordinator turn(s) interrupted");
+  if (workers.length) summaryParts.push(workers.length + " worker task(s) parked");
+  if (!coords.length && !workers.length) summaryParts.push("No active work was running");
+  nodes.push(element("p", summaryParts.join(" · ") + ". Queued work, worktrees, and logs preserved.", "muted"));
+  if (coords.length || workers.length) {
+    const list = element("ul", "", "config-outcome-list");
+    for (const item of coords) list.append(element("li", "Coordinator: " + (item.label || item.repo || "All repositories")));
+    for (const item of workers) {
+      const detail = [item.issue, item.phase, item.tier, item.repo].filter(Boolean).join(" · ");
+      list.append(element("li", "Worker: " + detail));
+    }
+    nodes.push(list);
+  }
+  if (failed.length) {
+    const errHeading = element("p", "Could not interrupt cleanly:", "config-outcome-error");
+    const errList = element("ul", "", "config-outcome-list config-outcome-error");
+    for (const item of failed) {
+      errList.append(element("li", [item.kind, item.id, item.error].filter(Boolean).join(" · ")));
+    }
+    nodes.push(errHeading, errList);
+  }
+  configControlOutcome.replaceChildren(...nodes);
+  configControlOutcome.hidden = false;
+}
+
+function renderControlSection(control) {
+  if (!configControlStatus) return;
+  if (!control) {
+    configControlStatus.textContent = "Loading Symphony control state…";
+    configControlStatus.dataset.state = "";
+    if (configControlActive) configControlActive.hidden = true;
+    if (configControlPause) configControlPause.disabled = true;
+    if (configControlResume) configControlResume.hidden = true;
+    if (configControlHardStop) configControlHardStop.disabled = true;
+    renderControlOutcome(null);
+    return;
+  }
+  const stateLabel = {
+    running: "Running — accepting new coordinator turns and worker dispatches.",
+    draining: "Draining — holding new work while active work finishes.",
+    paused: "Paused — new coordinator turns and worker dispatches are held.",
+    hard_stopped: "Hard Stopped — paused after interrupting active work.",
+  }[control.state] || "Running.";
+  configControlStatus.textContent = stateLabel;
+  configControlStatus.dataset.state = control.state || "running";
+  const work = control.activeWork || {};
+  const coords = Array.isArray(work.coordinators) ? work.coordinators : [];
+  const workers = Array.isArray(work.workers) ? work.workers : [];
+  const summaryParts = [];
+  if (coords.length) summaryParts.push(coords.length + " active coordinator turn(s)");
+  if (workers.length) summaryParts.push(workers.length + " active worker/CI task(s)");
+  if (work.queuedMessages) summaryParts.push(work.queuedMessages + " queued chat message(s)");
+  if (work.queuedTasks) summaryParts.push(work.queuedTasks + " queued worker task(s)");
+  if (configControlActive) {
+    configControlActive.textContent = summaryParts.length ? summaryParts.join(" · ") : "No active or queued work.";
+    configControlActive.hidden = false;
+  }
+  const holding = Boolean(control.holding);
+  if (configControlPause) {
+    configControlPause.hidden = holding;
+    configControlPause.disabled = configPending;
+  }
+  if (configControlResume) {
+    configControlResume.hidden = !holding;
+    configControlResume.disabled = configPending;
+  }
+  if (configControlHardStop) {
+    configControlHardStop.disabled = configPending;
+  }
+  renderControlOutcome(control.lastStopOutcome || null);
+}
+
+function renderControlNotice(control) {
+  const notice = byId("control-notice");
+  const text = byId("control-notice-text");
+  if (!notice || !text) return;
+  if (!control?.manualPause) {
+    notice.hidden = true;
+    text.textContent = "";
+    return;
+  }
+  notice.hidden = false;
+  notice.dataset.tone = control.state === "hard_stopped" ? "danger" : "draining";
+  text.textContent = control.state === "draining"
+    ? "Symphony is draining: new coordinator turns and worker dispatches are held while active work finishes."
+    : control.state === "hard_stopped"
+    ? "Symphony is paused after a hard stop. Open Config to review the outcome or resume."
+    : "Symphony is paused: new coordinator turns and worker dispatches are held until resumed.";
+}
+
+function openHardStopConfirmation() {
+  if (!hardStopDialog || !hardStopWorkList) return;
+  const work = configData?.control?.activeWork || {};
+  const coords = Array.isArray(work.coordinators) ? work.coordinators : [];
+  const workers = Array.isArray(work.workers) ? work.workers : [];
+  const nodes = [];
+  if (!coords.length && !workers.length) {
+    nodes.push(element("p", "No active coordinator turns, workers, publications, or CI waits are currently running. Confirming will pause Symphony immediately.", "muted"));
+  } else {
+    nodes.push(element("p", "Work that will be interrupted across all repositories:", "confirm-work-heading"));
+    const list = element("ul", "", "confirm-work-items");
+    for (const item of coords) {
+      const label = (item.label || item.repo || "All repositories") + (item.compacting ? " (compacting)" : "");
+      list.append(element("li", "Coordinator turn · " + label));
+    }
+    for (const item of workers) {
+      const phaseLabel = String(item.phase || "working").replaceAll("_", " ");
+      const tier = item.tier ? " (" + item.tier + ")" : "";
+      list.append(element("li", item.issue + " · " + phaseLabel + tier + (item.repo ? " · " + item.repo : "") + (item.title ? " — " + item.title : "")));
+    }
+    nodes.push(list);
+  }
+  if (work.queuedTasks || work.queuedMessages) {
+    const kept = [];
+    if (work.queuedTasks) kept.push(work.queuedTasks + " queued worker task(s)");
+    if (work.queuedMessages) kept.push(work.queuedMessages + " queued chat message(s)");
+    nodes.push(element("p", "Preserved for recovery: " + kept.join(" and ") + ".", "muted"));
+  }
+  hardStopWorkList.replaceChildren(...nodes);
+  if (!hardStopDialog.open) hardStopDialog.showModal?.();
+  hardStopCancel?.focus?.({preventScroll: true});
+}
+
 function renderConfigProviders() {
   const data = configData;
+  renderControlSection(data?.control || null);
   const openCode = data?.opencodeGo;
   if (!openCode) {
     configOpenCodeStatus.textContent = "Loading OpenCode Go status…";
@@ -396,6 +543,10 @@ function openConfig() {
   renderedRenameAccountId = "";
   configAntigravityFeedback.textContent = "";
   configAntigravityFeedback.dataset.error = "";
+  if (configControlFeedback) {
+    configControlFeedback.textContent = "";
+    configControlFeedback.dataset.error = "";
+  }
   configData = null;
   if (!configDialog.open) configDialog.showModal();
   byId("config-close").focus();
@@ -1938,6 +2089,7 @@ function canAutoReload() {
   const openDialog = document.querySelector?.("dialog[open]");
   const hasOpenDialog = Boolean(
     byId("config-dialog")?.open
+    || byId("hard-stop-dialog")?.open
     || byId("issue-dialog")?.open
     || byId("image-dialog")?.open
     || (openDialog && openDialog.id !== "main" && openDialog.tag !== "main")
@@ -2065,6 +2217,7 @@ async function poll() {
     if (choicesChanged || tasksChanged) renderCommands();
     showCoordinatorStatus();
     renderUpdateNotice();
+    renderControlNotice(state.control || null);
     renderUsageAlert(state.usageAlert || null);
     checkServerVersion(state.version);
     byId("connection-error").hidden = true;
@@ -2076,6 +2229,8 @@ async function poll() {
       state.login?.url || "",
       state.coordinator?.account || "",
       Boolean(state.busy),
+      state.control?.state || "",
+      state.control?.activeWork?.activeCount || 0,
     ]);
     if (nextAuthKey !== configAuthKey) {
       configAuthKey = nextAuthKey;
@@ -2407,7 +2562,48 @@ byId("usage-notify-enable").addEventListener("click", async () => {
   }
 });
 configButton.addEventListener("click", openConfig);
+byId("control-notice-config")?.addEventListener("click", openConfig);
 byId("config-close").addEventListener("click", closeConfig);
+configControlPause?.addEventListener("click", () => {
+  mutateConfig(
+    {action: "pause_symphony"},
+    configControlFeedback,
+    "Symphony paused. New turns and worker dispatches are held while active work finishes.",
+  );
+});
+configControlResume?.addEventListener("click", () => {
+  mutateConfig(
+    {action: "resume_symphony"},
+    configControlFeedback,
+    "Symphony resumed.",
+  );
+});
+configControlHardStop?.addEventListener("click", async () => {
+  if (configPending) return;
+  try {
+    configData = await api("/api/config");
+    renderConfigProviders();
+  } catch {
+    // Fall back to the last loaded snapshot if refresh fails.
+  }
+  openHardStopConfirmation();
+});
+hardStopCancel?.addEventListener("click", () => hardStopDialog?.close?.());
+hardStopConfirm?.addEventListener("click", () => {
+  hardStopDialog?.close?.();
+  mutateConfig(
+    {action: "hard_stop_symphony"},
+    configControlFeedback,
+    "Symphony hard stopped and paused.",
+  );
+});
+hardStopDialog?.addEventListener("click", (event) => {
+  if (event.target === hardStopDialog) hardStopDialog.close?.();
+});
+hardStopDialog?.addEventListener("close", () => {
+  if (configDialog.open) configControlHardStop?.focus?.({preventScroll: true});
+  maybeAutoReload();
+});
 configOpenCodeForm.addEventListener("submit", (event) => {
   event.preventDefault();
   mutateConfig(

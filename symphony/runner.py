@@ -52,6 +52,9 @@ AGENTS_BYTES = 32000
 SHARED_AGENTS = Path(__file__).resolve().parents[1] / "agents" / "AGENTS.md"
 ACTIVE_LOCK_PHASES = ("working", "publishing", "ci", "finishing")
 TASK_ID_RE = re.compile(r"(?:[A-Z][A-Z0-9]*-[0-9]+|ADHOC-[0-9]+)\Z")
+MANUAL_PAUSE_KEY = "manual_pause"
+MANUAL_PAUSE_MODES = {"", "paused", "hard_stopped"}
+LAST_STOP_OUTCOME_KEY = "last_stop_outcome"
 
 
 class BusyError(RuntimeError):
@@ -293,6 +296,8 @@ class Runner:
         self.db.executescript(SCHEMA)
         self._migrate_schema()
         self.jobs = set()
+        self.task_jobs = {}
+        self.active_procs = {}
         self.cloning = {}
         self.publish_locks = {}
         self.config_lock = asyncio.Lock()
@@ -300,6 +305,21 @@ class Runner:
         self.issue_refresh = asyncio.Event()
         self.projects_changed = False
         self.draining = False
+
+    def manual_pause(self):
+        mode = self.setting(MANUAL_PAUSE_KEY)
+        return mode if mode in MANUAL_PAUSE_MODES else ""
+
+    def set_manual_pause(self, mode):
+        if mode not in MANUAL_PAUSE_MODES:
+            raise ValueError(f"Invalid manual pause mode: {mode}")
+        self.save_setting(MANUAL_PAUSE_KEY, mode)
+        if not mode:
+            self.wake.set()
+        return mode
+
+    def is_holding_dispatch(self):
+        return bool(self.setting("paused") or self.draining or self.manual_pause())
 
     def _migrate_schema(self):
         with self.db:
@@ -919,6 +939,77 @@ class Runner:
         task = asyncio.create_task(coroutine)
         self.jobs.add(task)
         task.add_done_callback(self.jobs.discard)
+        return task
+
+    def issue_job(self, issue, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.jobs.add(task)
+        self.task_jobs[issue] = task
+
+        def _done(finished):
+            self.jobs.discard(finished)
+            if self.task_jobs.get(issue) is finished:
+                self.task_jobs.pop(issue, None)
+
+        task.add_done_callback(_done)
+        return task
+
+    def active_tasks(self):
+        placeholders = ", ".join("?" for _ in ACTIVE_LOCK_PHASES)
+        return self.rows(
+            f"""SELECT issue, repo, title, phase, tier, escalated, updated
+                FROM tasks WHERE phase IN ({placeholders}) ORDER BY updated ASC""",
+            ACTIVE_LOCK_PHASES,
+        )
+
+    async def stop_all_active(self, reason="Hard stopped from Config."):
+        """Cancel all active worker/publish/CI/finish tasks, kill subprocesses, and park while preserving worktrees/logs."""
+        active_rows = {row["issue"]: row for row in self.active_tasks()}
+        issues = list(dict.fromkeys([*active_rows.keys(), *self.task_jobs.keys(), *self.active_procs.keys()]))
+        stopped = []
+        failed = []
+        for issue in issues:
+            row = active_rows.get(issue)
+            phase = row["phase"] if row else "working"
+            repo = row["repo"] if row else self._issue_repo(issue)
+            title = row["title"] if row else issue
+            tier = row.get("tier", "") if row else ""
+            proc = self.active_procs.pop(issue, None)
+            if proc is not None:
+                try:
+                    await stop_process(proc)
+                except (OSError, RuntimeError, TimeoutError) as error:
+                    failed.append({"kind": "worker", "id": issue, "repo": repo, "phase": phase, "error": str(error) or "Could not stop subprocess."})
+            task = self.task_jobs.get(issue)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    async with asyncio.timeout(5):
+                        await task
+                except asyncio.CancelledError:
+                    pass
+                except TimeoutError:
+                    failed.append({"kind": "worker", "id": issue, "repo": repo, "phase": phase, "error": "Task did not cancel within 5s."})
+                except Exception as error:
+                    failed.append({"kind": "worker", "id": issue, "repo": repo, "phase": phase, "error": str(error) or "Task stopped with error."})
+            self.task_jobs.pop(issue, None)
+            if row is not None:
+                current = self.rows("SELECT phase FROM tasks WHERE issue=?", (issue,))
+                if current and current[0]["phase"] in ACTIVE_LOCK_PHASES:
+                    now = time.time()
+                    self.finish_open_attempt(issue, ended=now)
+                    self.close_open_execution(issue, ended=now, detail=reason)
+                    self.record_execution(issue, "interruption", started=now, ended=now, detail=reason)
+                    self.change(
+                        issue,
+                        event=f"Hard stopped ({phase}). Worktree and logs preserved; use /retry to re-queue.",
+                        phase="parked",
+                        pid=None,
+                        detail=reason,
+                        supersede=True,
+                    )
+            stopped.append({"issue": issue, "repo": repo, "title": title, "phase": phase, "tier": tier})
+        return {"stopped": stopped, "failed": failed}
 
     def repo_dir(self, repo):
         return self.directory / "repos" / repo
@@ -1036,7 +1127,7 @@ class Runner:
         row = self.task(task_id)
         if row["phase"] == "finish_failed":
             self.change(task_id, phase="finishing", detail=None)
-            self.job(self.finish(task_id))
+            self.issue_job(task_id, self.finish(task_id))
             return {"issue": task_id, "phase": "finishing"}
         if row["phase"] not in {"parked", "blocked"}:
             raise ValueError(f"{task_id} is {row['phase']}, not parked.")
@@ -1065,7 +1156,7 @@ class Runner:
         return len(self.rows("SELECT 1 FROM tasks WHERE phase='working'"))
 
     async def dispatch_queued(self):
-        if self.setting("paused") or self.draining or not self.has_opencode_go_key():
+        if self.is_holding_dispatch() or not self.has_opencode_go_key():
             return []
         candidates = self.rows(
             "SELECT * FROM tasks WHERE phase='queued' ORDER BY priority ASC, updated ASC, issue ASC"
@@ -1117,7 +1208,7 @@ class Runner:
                     detail=None,
                     supersede=True,
                 )
-            self.job(self.run_worker(issue))
+            self.issue_job(issue, self.run_worker(issue))
             dispatched.append(issue)
         return dispatched
 
@@ -1138,10 +1229,13 @@ class Runner:
             "bash", "-e", "-o", "pipefail", "-c", checks, cwd=worktree, env=env,
             stdout=log, stderr=log, start_new_session=True,
         )
+        self.active_procs[issue] = process
         self.change(issue, pid=process.pid)
         try:
             status = await process.wait()
         finally:
+            if self.active_procs.get(issue) is process:
+                self.active_procs.pop(issue, None)
             await stop_process(process)
         self.close_execution_kind(issue, "verification", detail=f"Verification exited {status}.")
         return status
@@ -1365,6 +1459,7 @@ class Runner:
             *args, cwd=cwd, env=env, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT, start_new_session=True, limit=4 * 1024 * 1024,
         )
+        self.active_procs[issue] = process
         self.change(issue, pid=process.pid)
         error = ""
         error_status = None
@@ -1397,6 +1492,8 @@ class Runner:
                     )
             status = await process.wait()
         finally:
+            if self.active_procs.get(issue) is process:
+                self.active_procs.pop(issue, None)
             await stop_process(process)
         if status or error:
             if error_status in (401, 429) or re.search(
@@ -1483,7 +1580,7 @@ class Runner:
         if workflows:
             self.change(issue, phase="ci", event="Pushed to main. Waiting for GitHub Actions.",
                         supersede=True, notify=False)
-            self.job(self.watch_ci(issue))
+            self.issue_job(issue, self.watch_ci(issue))
         else:
             self.change(issue, phase="finishing")
             await self.finish(issue)
@@ -1683,9 +1780,18 @@ class Runner:
                     detail="Pod restarted while worker was running.",
                     supersede=True,
                 )
+            elif self.manual_pause() == "hard_stopped" and row["phase"] in ACTIVE_LOCK_PHASES:
+                self.change(
+                    issue,
+                    event="Stopped while Symphony was hard stopped. Parked; use /retry to re-queue.",
+                    phase="parked",
+                    pid=None,
+                    detail="Interrupted by hard stop.",
+                    supersede=True,
+                )
             elif row["phase"] == "publishing":
-                self.job(self.recover_publish(issue))
+                self.issue_job(issue, self.recover_publish(issue))
             elif row["phase"] == "ci":
-                self.job(self.watch_ci(issue))
+                self.issue_job(issue, self.watch_ci(issue))
             elif row["phase"] == "finishing":
-                self.job(self.finish(issue))
+                self.issue_job(issue, self.finish(issue))

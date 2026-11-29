@@ -150,6 +150,10 @@
         <span id="usage-alert-text"></span>
         <button id="usage-notify-enable" type="button" hidden>Enable desktop alerts</button>
       </div>
+      <div id="control-notice" class="notice" role="status" hidden>
+        <span id="control-notice-text"></span>
+        <button id="control-notice-config" type="button">Open Config</button>
+      </div>
       <div id="paused" class="notice" hidden></div>
       <div id="login" class="notice" hidden></div>
       <section id="diagram-panel" class="diagram-panel" aria-labelledby="diagram-title" hidden>
@@ -220,6 +224,19 @@
       <button id="config-close" type="button" autofocus>Close</button>
     </header>
     <div class="config-dialog-body">
+      <section class="config-section config-provider" aria-labelledby="config-control-heading">
+        <h2 id="config-control-heading">Symphony Control</h2>
+        <p id="config-control-note" class="muted config-note">Pause holds new coordinator turns and worker dispatches across all repositories while active work finishes. Manual pause and hard stop survive restarts until you resume.</p>
+        <p id="config-control-status" role="status"></p>
+        <div id="config-control-active" class="config-details muted" hidden></div>
+        <div class="config-controls">
+          <button id="config-control-pause" type="button">Pause Symphony</button>
+          <button id="config-control-resume" type="button" hidden>Resume Symphony</button>
+          <button id="config-control-hard-stop" class="button-danger" type="button">Hard Stop Symphony</button>
+        </div>
+        <div id="config-control-outcome" class="config-outcome" hidden></div>
+        <p id="config-control-feedback" class="config-feedback muted" role="status"></p>
+      </section>
       <section class="config-section config-provider" aria-labelledby="config-opencode-heading">
         <h2 id="config-opencode-heading">OpenCode Go</h2>
         <p id="config-opencode-note" class="muted config-note">Stored privately on the pod PVC. Configuring a key does not verify provider access until a worker runs.</p>
@@ -290,6 +307,15 @@
     </header>
     <div class="image-dialog-body">
       <img id="image-dialog-img" alt="">
+    </div>
+  </dialog>
+  <dialog id="hard-stop-dialog" class="confirm-dialog" aria-labelledby="hard-stop-title" aria-describedby="hard-stop-desc">
+    <h2 id="hard-stop-title">Hard Stop Symphony</h2>
+    <p id="hard-stop-desc" class="muted">Confirming blocks new dispatches and coordinator turns, pauses Symphony across restarts, and interrupts all active work below. Queued work, worktrees, and logs are kept, and interrupted tasks are marked parked for retry.</p>
+    <div id="hard-stop-work-list" class="confirm-work-list"></div>
+    <div class="confirm-dialog-actions">
+      <button id="hard-stop-cancel" type="button" autofocus>Cancel</button>
+      <button id="hard-stop-confirm" class="button-danger" type="button">Hard Stop</button>
     </div>
   </dialog>
 </body>
