@@ -171,8 +171,13 @@ opens a viewport-fitted popup preview modal within the page rather than a new
 tab. Slash commands do not accept images.
 Submitting shows an accessible Sending status immediately and displays the
 canonical server-saved message without waiting for the next poll; messages sent
-while a turn is already running appear as queued below the active stream and are
-inserted into the transcript after the prior turn finishes. Coordinator
+while a turn is already running appear as queued below the active stream, can be
+edited in place (`POST /api/chat/queued` via the **Edit** button or shortcut)
+before starting, and are inserted into the transcript after the prior turn
+finishes. **Copy summary** (in the composer bar for the active session, and on
+each collapsed previous-session header for that historical session slice)
+summarizes the transcript with the worker model (`POST /api/chat/summarize`) and
+copies it to the clipboard. Coordinator
 compaction notices expand in place to reveal the captured compaction summary.
 Assistant Markdown renders incrementally in place with raw HTML escaped and
 unsafe URL schemes blocked; user and worker messages remain plain text. Live
@@ -382,11 +387,13 @@ unreachable. The Symphony pod keeps `automountServiceAccountToken: false` and
 has no Kubernetes API egress.
 
 Each image bakes its source commit as `SYMPHONY_COMMIT`. Symphony checks GHCR
-every 60 seconds and offers **Update** in chat with a compare link and commit
-summary when a newer `:main` digest exists. Clicking **Update** drains new
-dispatches until active work finishes; draining only enables while an update is
-available and clears automatically if none remains pending (**Cancel** restores
-dispatch immediately; draining resets on restart). Browser tabs automatically
+and GitHub Actions `main` builds (`test` / `image`) every 60 seconds, showing
+the update banner with compare link and commit summary both while a newer image
+is building (`building`) and once its GHCR `:main` digest publishes (`ready`).
+Clicking **Hold work** / **Update** drains new dispatches until active work
+finishes; draining enables while an update is building or ready and clears
+automatically if the build fails or no update remains pending (**Cancel**
+restores dispatch immediately; draining resets on restart). Browser tabs automatically
 reload when a newer server `version` is detected once the composer and modals
 are idle.
 

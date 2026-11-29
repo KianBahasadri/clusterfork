@@ -258,6 +258,7 @@ const DEFAULT_SHORTCUTS = {
   "toggle-queue": "Alt+]",
   "focus-composer": "Alt+L",
   "new-session": "Alt+N",
+  "edit-queued": "Alt+E",
 };
 
 function normalizeShortcutKey(key) {

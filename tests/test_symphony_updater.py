@@ -120,6 +120,70 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state["draining"])
         self.assertEqual(state["update"], self.app.updates.release)
 
+    async def test_building_update_banner_pre_drain_and_clear_on_build_failure(self):
+        old_sha = "1" * 40
+        new_sha = "2" * 40
+        checker = updates.UpdateChecker()
+        with patch.dict(os.environ, {"SYMPHONY_COMMIT": old_sha}, clear=False), \
+             patch.object(updates, "ghcr_token", return_value="tok"), \
+             patch.object(updates, "ghcr_digest", return_value=DIGEST_OLD), \
+             patch.object(updates, "github_building_commit", return_value=new_sha), \
+             patch.object(updates, "github_compare", return_value={"commitCount": 1, "commits": ["KIAN-1214 Add building banner"]}):
+            self.assertFalse(checker.check())
+            self.assertTrue(checker.building)
+            self.assertTrue(checker.pending)
+            self.assertEqual(checker.state, "building")
+            self.assertEqual(checker.details()["commits"], ["KIAN-1214 Add building banner"])
+
+        self.app.updates = checker
+        res = await self.app.set_draining(True)
+        self.assertTrue(res["draining"])
+        state = await self.app.state(0)
+        self.assertTrue(state["updateBuilding"])
+        self.assertEqual(state["updateState"], "building")
+        self.assertTrue(state["draining"])
+
+        # When build fails (no active run and still same GHCR digest), building clears and drain resets.
+        with patch.dict(os.environ, {"SYMPHONY_COMMIT": old_sha}, clear=False), \
+             patch.object(updates, "ghcr_token", return_value="tok"), \
+             patch.object(updates, "ghcr_digest", return_value=DIGEST_OLD), \
+             patch.object(updates, "github_building_commit", return_value=""):
+            checker.check()
+        self.assertFalse(checker.building)
+        self.assertFalse(checker.pending)
+        self.assertFalse((await self.app.set_draining(True))["draining"])
+
+    async def test_edit_queued_message_and_summarize_chat_context_endpoints(self):
+        self.app.queue_for("owner/repo").append({
+            "id": 7, "repo": "owner/repo", "text": "original msg", "message": "original msg",
+            "images": [], "deferred": True,
+        })
+        edited = await self.app.edit_queued_message({"id": 7, "text": "updated msg"})
+        self.assertEqual(edited["queued"]["text"], "updated msg")
+        self.assertEqual(self.app.queue_for("owner/repo")[0]["text"], "updated msg")
+        with self.assertRaises(Exception):
+            await self.app.edit_queued_message({"id": 999, "text": "missing"})
+
+        m1 = self.runner.chat("user", "Old topic", repo="owner/repo")
+        m2 = self.runner.chat("assistant", "Old reply", repo="owner/repo")
+        self.runner.record_session_reset("owner/repo", reason="manual")
+        self.runner.chat("user", "New topic", repo="owner/repo")
+        self.runner.chat("assistant", "New reply", repo="owner/repo")
+        current_text, current_count = self.runner.chat_transcript_for_summary("owner/repo")
+        self.assertEqual(current_count, 2)
+        self.assertIn("New topic", current_text)
+        self.assertNotIn("Old topic", current_text)
+        old_text, old_count = self.runner.chat_transcript_for_summary("owner/repo", start_id=m1, end_id=m2)
+        self.assertEqual(old_count, 2)
+        self.assertIn("Old topic", old_text)
+        self.assertNotIn("New topic", old_text)
+        with patch.object(self.runner, "summarize_chat", return_value="## Goal\nSummary text") as mock_sum:
+            self.app.repos = {"owner/repo": [{"id": "p1", "name": "Repo"}]}
+            out = await self.app.summarize_chat_context({"project": "p1", "startId": m1, "endId": m2})
+        self.assertEqual(out["summary"], "## Goal\nSummary text")
+        self.assertEqual(out["messageCount"], 2)
+        self.assertIn("Old topic", mock_sum.call_args.args[0])
+
     async def test_idle_http_handler(self):
         loop = asyncio.get_running_loop()
         server = ThreadingHTTPServer(("127.0.0.1", 0), IdleHandler)

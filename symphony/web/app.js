@@ -110,6 +110,7 @@ const SHORTCUT_DEFINITIONS = [
   {id: "toggle-queue", label: "Toggle Queue panel"},
   {id: "focus-composer", label: "Focus message composer"},
   {id: "new-session", label: "New coordinator session"},
+  {id: "edit-queued", label: "Edit queued message"},
 ];
 let shortcuts = loadShortcuts();
 let spotlightItems = [];
@@ -150,6 +151,10 @@ let pendingMessageIds = new Set();
 let shownMessageIds = new Set();
 let queuedMessages = [];
 let renderedQueuedKey = "";
+let editingQueuedId = null;
+let editingQueuedText = "";
+let editingQueuedSaving = false;
+let editingQueuedError = "";
 let pendingPlanKey = "";
 let chatFrame = null;
 const chatScroll = new Map();
@@ -1299,6 +1304,10 @@ function resetChatView(repo) {
   renderedActivityKey = "";
   queuedMessages = [];
   renderedQueuedKey = "";
+  editingQueuedId = null;
+  editingQueuedText = "";
+  editingQueuedSaving = false;
+  editingQueuedError = "";
   compacting = "";
   clearDiagramPanel(false);
   messages.replaceChildren();
@@ -1781,6 +1790,72 @@ function markCollapsedPlanActions(node) {
   for (const child of node.children || []) markCollapsedPlanActions(child);
 }
 
+function copyTextToClipboard(text) {
+  if (globalThis.navigator?.clipboard?.writeText) {
+    return globalThis.navigator.clipboard.writeText(text);
+  }
+  return Promise.reject(new Error("Clipboard access is unavailable."));
+}
+
+async function summarizeAndCopyContext(button, range = null) {
+  if (!button || button.disabled) return;
+  const originalLabel = button.dataset.defaultLabel || button.textContent || "Copy summary";
+  button.dataset.defaultLabel = originalLabel;
+  button.disabled = true;
+  button.textContent = "Summarizing…";
+  button.dataset.state = "loading";
+  try {
+    const payload = {project: selected};
+    if (range && Number.isFinite(range.startId) && Number.isFinite(range.endId)) {
+      payload.startId = range.startId;
+      payload.endId = range.endId;
+    }
+    const result = await api("/api/chat/summarize", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      body: JSON.stringify(payload),
+    });
+    const summary = String(result?.summary || "").trim();
+    if (!summary) throw new Error("Empty summary returned.");
+    await copyTextToClipboard(summary);
+    button.textContent = "Copied!";
+    button.dataset.state = "copied";
+    setTimeout(() => {
+      if (button.dataset.state === "copied") {
+        button.textContent = originalLabel;
+        button.dataset.state = "";
+      }
+    }, 2000);
+  } catch (error) {
+    button.textContent = "Summary failed";
+    button.title = error?.message || "Could not summarize context.";
+    button.dataset.state = "error";
+    setTimeout(() => {
+      if (button.dataset.state === "error") {
+        button.textContent = originalLabel;
+        button.dataset.state = "";
+      }
+    }, 3000);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderSessionCollapseActions(actions, startId, endId) {
+  if (!actions) return;
+  const btn = element("button", "Copy summary", "session-copy-btn copy-context-btn");
+  btn.type = "button";
+  btn.dataset.startId = String(startId);
+  btn.dataset.endId = String(endId);
+  btn.title = "Summarize this previous session and copy to clipboard";
+  btn.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    summarizeAndCopyContext(btn, {startId, endId});
+  });
+  actions.replaceChildren(btn);
+}
+
 function buildCollapsedSession(priorNodes, meaningful, reason) {
   const ids = meaningful.map((node) => Number(node.dataset?.messageId)).filter(Number.isFinite);
   const startId = ids.length ? Math.min(...ids) : 0;
@@ -2007,18 +2082,125 @@ function flushChat() {
   }
 }
 
-function renderQueuedMessages(items) {
+function startEditingQueued(item) {
+  if (!item) return;
+  editingQueuedId = item.id;
+  editingQueuedText = item.text || "";
+  editingQueuedSaving = false;
+  editingQueuedError = "";
+  renderQueuedMessages(queuedMessages, true);
+  const field = queuedMessagesEl?.querySelector?.(".queued-edit-input");
+  if (field) {
+    field.focus?.({preventScroll: true});
+    field.setSelectionRange?.(field.value.length, field.value.length);
+  }
+}
+
+function cancelEditingQueued() {
+  editingQueuedId = null;
+  editingQueuedText = "";
+  editingQueuedSaving = false;
+  editingQueuedError = "";
+  renderQueuedMessages(queuedMessages, true);
+}
+
+async function saveEditingQueued(queuedId) {
+  if (editingQueuedSaving || editingQueuedId !== queuedId) return;
+  const nextText = editingQueuedText.trim();
+  if (!nextText) {
+    editingQueuedError = "Queued message cannot be empty.";
+    renderQueuedMessages(queuedMessages, true);
+    return;
+  }
+  editingQueuedSaving = true;
+  editingQueuedError = "";
+  renderQueuedMessages(queuedMessages, true);
+  try {
+    const result = await api("/api/chat/queued", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      body: JSON.stringify({id: queuedId, text: nextText, project: selected}),
+    });
+    if (result?.queued) {
+      queuedMessages = queuedMessages.map((entry) => (entry.id === queuedId ? result.queued : entry));
+    }
+    editingQueuedId = null;
+    editingQueuedText = "";
+    editingQueuedError = "";
+    editingQueuedSaving = false;
+    renderQueuedMessages(queuedMessages, true);
+    wakePoll();
+  } catch (error) {
+    editingQueuedSaving = false;
+    editingQueuedError = error.message || "Could not update queued message.";
+    renderQueuedMessages(queuedMessages, true);
+  }
+}
+
+function renderQueuedMessages(items, force = false) {
   const next = Array.isArray(items) ? items : [];
   queuedMessages = next;
-  const key = JSON.stringify(next);
-  if (key === renderedQueuedKey) return;
+  if (editingQueuedId !== null && !next.some((item) => item.id === editingQueuedId)) {
+    editingQueuedId = null;
+    editingQueuedText = "";
+    editingQueuedSaving = false;
+    editingQueuedError = "";
+  }
+  const key = JSON.stringify([next, editingQueuedId, editingQueuedSaving, editingQueuedError]);
+  if (!force && key === renderedQueuedKey) return;
   renderedQueuedKey = key;
   if (queuedMessagesEl) {
     const nodes = next.map((item) => {
       const entry = createMessage({...item, role: "user"});
       entry.classList.add("queued");
+      entry.dataset.queuedId = String(item.id || "");
       const heading = entry.querySelector?.("h2");
-      if (heading) heading.append(element("span", "Queued", "queued-badge"));
+      if (heading) {
+        heading.append(element("span", "Queued", "queued-badge"));
+        if (editingQueuedId !== item.id) {
+          const editBtn = element("button", "Edit", "queued-edit-button");
+          editBtn.type = "button";
+          editBtn.dataset.queuedId = String(item.id || "");
+          editBtn.addEventListener("click", () => startEditingQueued(item));
+          heading.append(editBtn);
+        }
+      }
+      if (editingQueuedId === item.id) {
+        const body = entry.querySelector?.(".message-text");
+        if (body) body.hidden = true;
+        const editor = element("div", "", "queued-editor");
+        const input = element("textarea", "", "queued-edit-input");
+        input.rows = 2;
+        input.value = editingQueuedText;
+        input.disabled = editingQueuedSaving;
+        input.addEventListener("input", () => { editingQueuedText = input.value; });
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            cancelEditingQueued();
+          } else if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            saveEditingQueued(item.id);
+          }
+        });
+        const controls = element("div", "", "queued-edit-actions");
+        const saveBtn = element("button", editingQueuedSaving ? "Saving…" : "Save", "queued-save-button");
+        saveBtn.type = "button";
+        saveBtn.disabled = editingQueuedSaving;
+        saveBtn.addEventListener("click", () => saveEditingQueued(item.id));
+        const cancelBtn = element("button", "Cancel", "queued-cancel-button");
+        cancelBtn.type = "button";
+        cancelBtn.disabled = editingQueuedSaving;
+        cancelBtn.addEventListener("click", cancelEditingQueued);
+        controls.append(saveBtn, cancelBtn);
+        editor.append(input, controls);
+        if (editingQueuedError) {
+          const err = element("p", editingQueuedError, "queued-edit-error");
+          err.setAttribute("role", "alert");
+          editor.append(err);
+        }
+        entry.append(editor);
+      }
       return entry;
     });
     queuedMessagesEl.replaceChildren(...nodes);
@@ -2181,7 +2363,7 @@ function renderUpdateNotice() {
   const details = byId("update-details");
   const action = byId("update-action");
   const error = byId("update-error");
-  const visible = updateState.draining || updateState.updateAvailable;
+  const visible = updateState.draining || updateState.updateAvailable || updateState.updateBuilding;
   notice.hidden = !visible;
   if (!visible) {
     if (details) {
@@ -2191,12 +2373,16 @@ function renderUpdateNotice() {
     error.hidden = true;
     return;
   }
-  notice.dataset.tone = updateState.draining ? "draining" : "";
+  notice.dataset.tone = updateState.draining ? "draining" : (updateState.updateBuilding ? "building" : "");
   text.textContent = updateState.draining
-    ? "New tasks are held until current work finishes."
-    : "New Symphony version available.";
+    ? (updateState.updateBuilding
+      ? "New Symphony version building… New tasks are held until it publishes and current work finishes."
+      : "New tasks are held until current work finishes.")
+    : (updateState.updateBuilding
+      ? "New Symphony version building…"
+      : "New Symphony version available.");
   if (details) {
-    const release = updateState.updateAvailable ? updateState.update : null;
+    const release = (updateState.updateAvailable || updateState.updateBuilding) ? updateState.update : null;
     const compareUrl = typeof release?.compareUrl === "string" && SAFE_COMPARE_URL.test(release.compareUrl)
       ? release.compareUrl : "";
     const commits = Array.isArray(release?.commits)
@@ -2235,7 +2421,7 @@ function renderUpdateNotice() {
       details.hidden = true;
     }
   }
-  action.textContent = updateState.draining ? "Cancel" : "Update";
+  action.textContent = updateState.draining ? "Cancel" : (updateState.updateBuilding ? "Hold work" : "Update");
   action.disabled = updatePending;
   error.textContent = updateError;
   error.hidden = !updateError;
@@ -2254,7 +2440,7 @@ async function toggleDrain() {
       body: JSON.stringify({draining}),
     });
     if (draining && result.draining !== true) {
-      updateState = {updateAvailable: false, draining: false, update: null};
+      updateState = {updateAvailable: false, updateBuilding: false, updateState: "", draining: false, update: null};
     } else {
       updateState = {...updateState, draining: result.draining === true};
     }
@@ -2526,6 +2712,8 @@ async function poll() {
     compacting = typeof state.compacting === "string" ? state.compacting : "";
     updateState = {
       updateAvailable: Boolean(state.updateAvailable),
+      updateBuilding: Boolean(state.updateBuilding),
+      updateState: typeof state.updateState === "string" ? state.updateState : "",
       draining: Boolean(state.draining),
       update: state.update || null,
     };
@@ -3303,8 +3491,14 @@ function runShortcutAction(id) {
     messageField.focus({preventScroll: true});
   } else if (id === "new-session") {
     submit("/new");
+  } else if (id === "edit-queued") {
+    if (queuedMessages.length) startEditingQueued(queuedMessages[queuedMessages.length - 1]);
   }
 }
+
+byId("copy-context-btn")?.addEventListener("click", () => {
+  summarizeAndCopyContext(byId("copy-context-btn"), null);
+});
 
 spotlightTrigger?.addEventListener("click", openSpotlight);
 spotlightInput?.addEventListener("input", renderSpotlightResults);

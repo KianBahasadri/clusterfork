@@ -369,6 +369,32 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   font: 500 11px/1.4 var(--mono);
   vertical-align: middle;
 }
+.queued-edit-button {
+  margin-left: 8px;
+  min-height: 22px;
+  padding: 1px 8px;
+  font-size: .74rem;
+}
+.queued-editor { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.queued-edit-input {
+  width: 100%;
+  min-height: 52px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--ink-strong);
+  font: inherit;
+  resize: vertical;
+}
+.queued-edit-actions { display: flex; gap: 8px; align-items: center; }
+.queued-save-button { background: var(--action-primary); border-color: transparent; font-weight: 500; }
+.queued-edit-error { color: var(--danger); font-size: .84rem; }
+.composer-meta-actions { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.copy-context-btn { min-height: 24px; padding: 2px 8px; font-size: .76rem; }
+.copy-context-btn[data-state="copied"] { border-color: #3fb950; color: #3fb950; }
+.copy-context-btn[data-state="error"] { border-color: var(--danger); color: var(--danger); }
+#update-notice[data-tone="building"] { border-color: var(--caution); }
 .message.worker, .message.system { border-left: 2px solid var(--line); padding: 0 12px; }
 .message-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .message-image {

@@ -697,13 +697,13 @@ class Symphony:
             except (OSError, RuntimeError, TimeoutError, ValueError):
                 pass
             else:
-                if self.runner.draining and not self.updates.available:
+                if self.runner.draining and not self.updates.pending:
                     self.runner.draining = False
                     self.runner.wake.set()
             await asyncio.sleep(UPDATE_CHECK_SECONDS)
 
     async def set_draining(self, draining):
-        target = bool(draining and self.updates.available)
+        target = bool(draining and self.updates.pending)
         was_draining = self.runner.draining
         self.runner.draining = target
         if not target and (not draining or was_draining):
@@ -1152,6 +1152,8 @@ class Symphony:
                 "queued" if any(entry["text"] == "/compact" for entry in repo_queue) else ""
             ),
             "updateAvailable": self.updates.available,
+            "updateBuilding": self.updates.building,
+            "updateState": self.updates.state,
             "update": self.updates.details(),
             "draining": self.runner.draining,
             "control": self.control_state(tasks=tasks),
@@ -1263,6 +1265,54 @@ class Symphony:
         })
         self.runner.wake.set()
         return {"message": self.saved_message(message_id)}
+
+    async def edit_queued_message(self, body):
+        if not isinstance(body, dict):
+            raise ValueError("Expected a queued message update.")
+        queued_id = body.get("id")
+        text = body.get("text")
+        if isinstance(queued_id, bool) or not isinstance(queued_id, int) or queued_id <= 0:
+            raise ValueError("Expected a valid queued message ID.")
+        if not isinstance(text, str):
+            raise ValueError("Enter a message.")
+        text = text.strip()
+        if not text:
+            raise ValueError("Queued message cannot be empty.")
+        if len(text) > TEXT_LIMIT:
+            raise ValueError(f"Messages must be at most {TEXT_LIMIT:,} characters.")
+        for queue in self.repo_queues.values():
+            for entry in queue:
+                if entry.get("deferred") and entry.get("id") == queued_id:
+                    if entry.get("images") and text.startswith("/"):
+                        raise ValueError("Images cannot be sent with slash commands.")
+                    entry["text"] = text
+                    entry["message"] = text
+                    return {"queued": {
+                        "id": entry["id"],
+                        "role": "user",
+                        "text": entry["message"],
+                        "images": entry["images"],
+                        "repo": entry["repo"],
+                    }}
+        raise BusyError("That queued message has already started or is no longer queued.")
+
+    async def summarize_chat_context(self, body):
+        if not isinstance(body, dict):
+            raise ValueError("Expected a summarize request.")
+        project = body.get("project")
+        if project is not None and not isinstance(project, str):
+            raise ValueError("Expected a project string.")
+        start_id = body.get("startId", body.get("afterId"))
+        end_id = body.get("endId", body.get("beforeId"))
+        for label, value in (("startId", start_id), ("endId", end_id)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                raise ValueError(f"Invalid {label}.")
+        repo = self.resolve_repo(project)
+        transcript, count = self.runner.chat_transcript_for_summary(repo, start_id=start_id, end_id=end_id)
+        if not transcript:
+            raise ValueError("No chat messages to summarize.")
+        summary = await self.runner.summarize_chat(transcript)
+        return {"summary": summary, "messageCount": count, "repo": repo}
 
     async def checkout_cwd(self, repo):
         if not repo:
@@ -1468,10 +1518,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
 
-    def run_async(self, task):
+    def run_async(self, task, timeout=55):
         future = asyncio.run_coroutine_threadsafe(task, self.server.loop)
         try:
-            return future.result(timeout=55)
+            return future.result(timeout=timeout)
         except RequestTimeout:
             future.cancel()
             raise ValueError("The request timed out.") from None
@@ -1578,7 +1628,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/internal/tool":
             self._handle_internal_tool()
             return
-        if self.path not in {"/api/chat", "/api/drain", "/api/config", "/api/approve", "/api/issue-status"}:
+        if self.path not in {
+            "/api/chat", "/api/chat/queued", "/api/chat/summarize",
+            "/api/drain", "/api/config", "/api/approve", "/api/issue-status",
+        }:
             self.json_response({"error": "Page not found."}, 404)
             return
         if (self.headers.get("X-Symphony") != "1" or self.headers.get_content_type() != "application/json"
@@ -1588,11 +1641,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers["Content-Length"])
-            limit = (APPROVE_BODY_LIMIT if self.path in {"/api/approve", "/api/issue-status"}
+            limit = (APPROVE_BODY_LIMIT if self.path in {"/api/approve", "/api/issue-status", "/api/chat/summarize"}
                      else CONFIG_BODY_LIMIT if self.path == "/api/config"
                      else DRAIN_BODY_LIMIT if self.path == "/api/drain" else BODY_LIMIT)
             if not 0 < length <= limit:
-                raise ValueError("Request is too large." if self.path != "/api/chat"
+                raise ValueError("Request is too large." if self.path not in {"/api/chat", "/api/chat/queued"}
                                  else "Message is too large.")
             raw = self.rfile.read(length)
             if len(raw) != length:
@@ -1615,6 +1668,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/issue-status":
                 self.json_response(self.run_async(self.server.app.update_issue_status(body)))
+                return
+            if self.path == "/api/chat/queued":
+                self.json_response(self.run_async(self.server.app.edit_queued_message(body)))
+                return
+            if self.path == "/api/chat/summarize":
+                self.json_response(self.run_async(self.server.app.summarize_chat_context(body), timeout=120))
                 return
             if not isinstance(body, dict):
                 raise ValueError("Expected a chat message.")

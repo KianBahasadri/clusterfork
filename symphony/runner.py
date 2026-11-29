@@ -761,6 +761,112 @@ class Runner:
         message = text or SESSION_RESET_MESSAGES.get(reason) or SESSION_RESET_MESSAGES["session_lost"]
         return self.chat("system", message, repo=clean_repo, meta={"kind": "new_session", "reason": reason})
 
+    def chat_transcript_for_summary(self, repo, *, start_id=None, end_id=None, max_chars=48000):
+        clean_repo = repo or ""
+        if start_id is not None or end_id is not None:
+            clauses = ["repo=?"]
+            params = [clean_repo]
+            if start_id is not None:
+                clauses.append("id >= ?")
+                params.append(int(start_id))
+            if end_id is not None:
+                clauses.append("id <= ?")
+                params.append(int(end_id))
+            rows = self.rows(f"SELECT * FROM chat WHERE {' AND '.join(clauses)} ORDER BY id ASC", params)
+        else:
+            all_rows = self.rows("SELECT * FROM chat WHERE repo=? ORDER BY id ASC", (clean_repo,))
+            boundary_idx = -1
+            for idx, row in enumerate(all_rows):
+                if is_session_boundary_row(row):
+                    boundary_idx = idx
+            rows = all_rows[boundary_idx + 1:]
+        entries = []
+        for row in rows:
+            if is_session_boundary_row(row):
+                continue
+            text = redact((row.get("text") or "").strip())
+            if not text:
+                continue
+            role = (row.get("role") or "system").upper()
+            entries.append(f"[{role}]\n{text}")
+        if not entries:
+            return "", 0
+        kept = []
+        total = 0
+        for entry in reversed(entries):
+            if kept and total + len(entry) + 2 > max_chars:
+                break
+            kept.append(entry)
+            total += len(entry) + 2
+        kept.reverse()
+        return "\n\n".join(kept), len(kept)
+
+    async def summarize_chat(self, transcript, *, timeout=90):
+        if not transcript or not transcript.strip():
+            raise ValueError("No chat messages to summarize.")
+        if not self.has_opencode_go_key():
+            raise RuntimeError("OpenCode Go is not configured in Config.")
+        model = os.environ.get("SYMPHONY_WORKER_MODEL", WORKER_MODEL)
+        prompt = (
+            "Summarize this Symphony chat session so the user can paste it elsewhere or carry context into a new session.\n"
+            "Do not run any tools, shell commands, or edit any files—reply with Markdown text only.\n"
+            "Include: Goal, Key Decisions & Findings, Referenced Issues/Files, Current Status, and Next Steps (omit empty sections).\n\n"
+            "Transcript:\n" + transcript
+        )
+        args = ["opencode", "run", "--standalone", "--auto", "--format", "json", "--model", model, prompt]
+        env = self.opencode_auth_env()
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"permission": {"*": "deny"}})
+        process = await asyncio.create_subprocess_exec(
+            *args, cwd=self.directory, env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+            limit=4 * 1024 * 1024,
+        )
+        chunks = []
+        plain = []
+        error = ""
+        try:
+            async with asyncio.timeout(timeout):
+                async for raw in process.stdout:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    if not line.startswith("{"):
+                        plain.append(line)
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        plain.append(line)
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("type") == "error":
+                        payload = event.get("error")
+                        if isinstance(payload, dict):
+                            error = str(payload.get("message") or payload.get("type") or "OpenCode error")
+                        else:
+                            error = str(payload or "OpenCode error")
+                    elif event.get("type") == "text":
+                        part = event.get("part")
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            chunks.append(part["text"])
+                        elif isinstance(event.get("text"), str):
+                            chunks.append(event["text"])
+                status = await process.wait()
+        except TimeoutError:
+            raise RuntimeError("Context summary timed out.") from None
+        finally:
+            await stop_process(process)
+        if status or error:
+            raise RuntimeError(error or f"Summary worker exited with status {status}.")
+        summary = "".join(chunks).strip() or "\n".join(plain).strip()
+        if not summary:
+            raise RuntimeError("Summary worker returned an empty summary.")
+        return redact(summary)
+
     def thread_repo(self, thread_id):
         row = self.db.execute(
             "SELECT repo FROM threads WHERE thread_id=?",

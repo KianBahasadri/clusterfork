@@ -133,19 +133,90 @@ def github_compare(running_commit, available_commit):
     return {"commitCount": total, "commits": subjects}
 
 
+ACTIVE_BUILD_STATUSES = {"queued", "in_progress", "waiting", "requested", "pending"}
+BUILD_WORKFLOWS = {".github/workflows/test.yml", ".github/workflows/image.yml", "test", "image"}
+
+
+def github_building_commit(running_commit):
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/actions/runs?branch={MAIN_TAG}&per_page=10"
+    request = Request(url, headers=headers)
+    with urlopen(request, timeout=TIMEOUT) as response:
+        payload = json.loads(response.read())
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub Actions runs returned a non-object JSON payload.")
+    runs = payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        return ""
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        status = str(run.get("status") or "").lower()
+        if status not in ACTIVE_BUILD_STATUSES:
+            continue
+        path = str(run.get("path") or "").strip().lower()
+        name = str(run.get("name") or "").strip().lower()
+        if path not in BUILD_WORKFLOWS and name not in BUILD_WORKFLOWS:
+            continue
+        sha = str(run.get("head_sha") or "").strip().lower()
+        if COMMIT_RE.fullmatch(sha) and sha != running_commit:
+            return sha
+    return ""
+
+
 class UpdateChecker:
     def __init__(self):
         self.running_digest = ""
         self.running_commit = ""
         self.main_digest = ""
         self.available = False
+        self.building = False
+        self.building_commit = ""
         self.release = None
         self._compare_cache = {}
 
+    @property
+    def pending(self):
+        return bool(self.available or self.building)
+
+    @property
+    def state(self):
+        if self.available:
+            return "ready"
+        if self.building:
+            return "building"
+        return ""
+
     def details(self):
-        if not self.available or not self.release:
+        if not self.pending or not self.release:
             return None
         return {**self.release, "commits": list(self.release.get("commits") or [])}
+
+    def _build_release(self, tag, target_commit):
+        if not target_commit or target_commit == tag:
+            return None
+        release = {
+            "runningCommit": tag,
+            "availableCommit": target_commit,
+            "compareUrl": f"https://github.com/{GITHUB_REPO}/compare/{tag}...{target_commit}",
+            "commitCount": None,
+            "commits": [],
+        }
+        cache_key = (tag, target_commit)
+        compared = self._compare_cache.get(cache_key)
+        if compared is None:
+            try:
+                compared = github_compare(tag, target_commit)
+                self._compare_cache[cache_key] = compared
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                compared = None
+        if compared:
+            release["commitCount"] = compared["commitCount"]
+            release["commits"] = list(compared["commits"])
+        return release
 
     def _resolve_release(self, token, tag, main_digest):
         try:
@@ -153,33 +224,14 @@ class UpdateChecker:
         except (OSError, RuntimeError, TimeoutError, ValueError):
             self.release = None
             return
-        if not available_commit or available_commit == tag:
-            self.release = None
-            return
-        release = {
-            "runningCommit": tag,
-            "availableCommit": available_commit,
-            "compareUrl": f"https://github.com/{GITHUB_REPO}/compare/{tag}...{available_commit}",
-            "commitCount": None,
-            "commits": [],
-        }
-        cache_key = (tag, available_commit)
-        compared = self._compare_cache.get(cache_key)
-        if compared is None:
-            try:
-                compared = github_compare(tag, available_commit)
-                self._compare_cache[cache_key] = compared
-            except (OSError, RuntimeError, TimeoutError, ValueError):
-                compared = None
-        if compared:
-            release["commitCount"] = compared["commitCount"]
-            release["commits"] = list(compared["commits"])
-        self.release = release
+        self.release = self._build_release(tag, available_commit)
 
     def check(self):
         tag = commit_tag()
         if not tag:
             self.available = False
+            self.building = False
+            self.building_commit = ""
             self.release = None
             self.main_digest = ""
             return False
@@ -189,10 +241,25 @@ class UpdateChecker:
             self.running_digest = ghcr_digest(token, tag)
         main_digest = ghcr_digest(token, MAIN_TAG)
         self.available = self.running_digest != main_digest
-        if not self.available:
+        if self.available:
+            self.building = False
+            self.building_commit = ""
+            if main_digest != self.main_digest:
+                self.main_digest = main_digest
+                self._resolve_release(token, tag, main_digest)
+        else:
             self.main_digest = main_digest
-            self.release = None
-        elif main_digest != self.main_digest:
-            self.main_digest = main_digest
-            self._resolve_release(token, tag, main_digest)
+            try:
+                building_sha = github_building_commit(tag)
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                building_sha = ""
+            if building_sha:
+                self.building = True
+                if building_sha != self.building_commit or self.release is None:
+                    self.building_commit = building_sha
+                    self.release = self._build_release(tag, building_sha)
+            else:
+                self.building = False
+                self.building_commit = ""
+                self.release = None
         return self.available

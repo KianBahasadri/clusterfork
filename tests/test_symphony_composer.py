@@ -1489,7 +1489,10 @@ const run = (code) => vm.runInContext(code, ctx);
         res = json.loads(run.stdout)
         self.assertFalse(res["before"]["hidden"])
         self.assertTrue(res["after"]["hidden"])
-        self.assertEqual(res["after"]["state"], {"updateAvailable": False, "draining": False, "update": None})
+        self.assertEqual(
+            res["after"]["state"],
+            {"updateAvailable": False, "updateBuilding": False, "updateState": "", "draining": False, "update": None},
+        )
         self.assertEqual(res["sent"], [{"draining": True}])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
@@ -2573,6 +2576,137 @@ console.log(JSON.stringify({
         self.assertEqual(res["secondCollapse"], {"count": "1", "start": "5", "end": "5", "reason": "tools_updated"})
         self.assertEqual(res["trailingBoundary"], "1")
         self.assertTrue(res["pendingHidden"])
+
+    def test_batch3_queued_edit_collapsed_copy_summary_and_building_banner(self):
+        web = Path(__file__).resolve().parents[1] / "symphony/web"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+class Node {
+  constructor(tag = "div", id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.childNodes = this.children;
+    this.listeners = {};
+    this.classList = {
+      _set: new Set(),
+      add(...c) { c.forEach((x) => this._set.add(x)); this.className = [...this._set].join(" "); },
+      remove(...c) { c.forEach((x) => this._set.delete(x)); this.className = [...this._set].join(" "); },
+      toggle(c, force) { if (force ?? !this._set.has(c)) this._set.add(c); else this._set.delete(c); },
+    };
+    this.style = {setProperty() {}};
+    this.dataset = {};
+    this.hidden = false;
+    this.value = "";
+    this.textContent = "";
+    this.className = "";
+    this.title = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.disabled = false;
+    this.attributes = {};
+  }
+  addEventListener(t, h) { (this.listeners[t] ||= []).push(h); }
+  append(...n) { for (const x of n) this.children.push(x); }
+  prepend(...n) { this.children.unshift(...n); }
+  replaceChildren(...n) { this.children = [...n]; this.childNodes = this.children; }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  removeAttribute(k) { delete this.attributes[k]; }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  toggleAttribute(k, f) { if (f) this.attributes[k] = ""; else delete this.attributes[k]; }
+  closest(sel) { return sel === "aside" ? new Node("aside") : null; }
+  focus() {}
+  setSelectionRange() {}
+  contains() { return false; }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if (sel.startsWith(".") && String(c.className || "").split(/\s+/).includes(sel.slice(1))) out.push(c);
+        else if (c.tagName === sel.toUpperCase()) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+const nodes = new Map();
+const get = (id, tag = "div") => { if (!nodes.has(id)) nodes.set(id, new Node(tag, id)); return nodes.get(id); };
+const doc = {
+  hidden: false, activeElement: null, title: "Symphony",
+  getElementById: (id) => get(id),
+  createElement: (tag) => new Node(tag),
+  createElementNS: (_ns, tag) => new Node(tag),
+  querySelector: (s) => (s === "main" ? get("main", "main") : null),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+const calls = [];
+const copied = [];
+const ctx = vm.createContext({
+  document: doc, console,
+  navigator: {clipboard: {writeText: async (t) => { copied.push(t); }}},
+  URL: {createObjectURL: () => "", revokeObjectURL() {}},
+  fetch: async (url, opts) => {
+    const body = opts?.body ? JSON.parse(opts.body) : null;
+    calls.push({url, body});
+    if (url === "/api/chat/queued") return {ok: true, json: async () => ({queued: {id: body.id, role: "user", text: body.text, images: [], repo: ""}})};
+    if (url === "/api/chat/summarize") return {ok: true, json: async () => ({summary: "Summary for " + (body.startId ?? "active")})};
+    return {ok: true, json: async () => ({})};
+  },
+  setInterval: () => 0, setTimeout: () => 0, clearTimeout() {},
+  preloadIssueDetails() {},
+});
+ctx.globalThis = ctx;
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+
+(async () => {
+  // 1. Building banner
+  vm.runInContext('updateState = {updateAvailable: false, updateBuilding: true, updateState: "building", draining: false, update: {runningCommit: "1111111", availableCommit: "2222222", compareUrl: "https://github.com/KianBahasadri/clusterfork/compare/1111111...2222222", commitCount: 1, commits: ["KIAN-1214"]}}; renderUpdateNotice();', ctx);
+  const buildingText = doc.getElementById("update-text").textContent;
+  const buildingBtn = doc.getElementById("update-action").textContent;
+  const buildingTone = doc.getElementById("update-notice").dataset.tone;
+
+  // 2. Edit queued message via shortcut and save
+  ctx.renderQueuedMessages([{id: 5, role: "user", text: "typo text", images: []}]);
+  ctx.runShortcutAction("edit-queued");
+  const editInput = doc.getElementById("queued-messages").querySelector(".queued-edit-input");
+  editInput.value = "fixed text";
+  editInput.listeners.input[0]();
+  const saveBtn = doc.getElementById("queued-messages").querySelector(".queued-save-button");
+  await saveBtn.listeners.click[0]();
+
+  // 3. Collapsed session Copy summary button (with stopPropagation)
+  ctx.insertMessage({id: 1, role: "user", text: "First"});
+  ctx.insertMessage({id: 2, role: "assistant", text: "Second"});
+  ctx.insertMessage({id: 3, role: "system", text: "Started a new coordinator session.", meta: {kind: "new_session", reason: "manual"}});
+  const collapseCopy = doc.getElementById("messages").querySelector(".session-copy-btn");
+  let prevented = false, stopped = false;
+  collapseCopy.listeners.click[0]({preventDefault() { prevented = true; }, stopPropagation() { stopped = true; }});
+  doc.getElementById("copy-context-btn").listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 15));
+
+  console.log(JSON.stringify({buildingText, buildingBtn, buildingTone, calls, copied, prevented, stopped}));
+})();
+"""
+        run = subprocess.run(
+            ["node", "-e", probe, str(web / "panes.js"), str(web / "app.js")],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertIn("building", res["buildingText"].lower())
+        self.assertEqual(res["buildingBtn"], "Hold work")
+        self.assertEqual(res["buildingTone"], "building")
+        self.assertTrue(res["prevented"])
+        self.assertTrue(res["stopped"])
+        self.assertEqual(res["copied"], ["Summary for 1", "Summary for active"])
+        self.assertEqual(res["calls"][0]["url"], "/api/chat/queued")
+        self.assertEqual(res["calls"][0]["body"]["text"], "fixed text")
 
 
 if __name__ == "__main__":
