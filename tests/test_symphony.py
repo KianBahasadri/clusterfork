@@ -1198,10 +1198,13 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
 
-        # 2. More than 3 workers (including multiple in the same repo) dispatch simultaneously without a cap.
+        # 2. More than 3 workers across distinct repos dispatch simultaneously without a cap,
+        # while multiple tasks in the same repo stay strictly sequential.
         for i in range(4):
-            self.runner.enqueue_adhoc(REPO, f"Task A{i}")
+            self.runner.enqueue_adhoc(f"owner/repo-{i}", f"Task R{i}")
         self.runner.enqueue_adhoc(second_repo, "Task B1")
+        self.runner.enqueue_adhoc(REPO, "Task A1")
+        self.runner.enqueue_adhoc(REPO, "Task A2")
         started_workers = []
 
         async def fake_worker(issue):
@@ -1210,9 +1213,85 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.runner, "run_worker", side_effect=fake_worker):
             dispatched = await self.runner.dispatch_queued()
-        self.assertEqual(len(dispatched), 5)
+        self.assertEqual(len(dispatched), 6)
+        self.assertEqual(self.runner.task("ADHOC-7")["phase"], "queued")
         await asyncio.gather(*list(self.runner.jobs))
-        self.assertEqual(len(started_workers), 5)
+        with patch.object(self.runner, "run_worker", side_effect=fake_worker):
+            dispatched_next = await self.runner.dispatch_queued()
+        self.assertEqual(dispatched_next, ["ADHOC-7"])
+        await asyncio.gather(*list(self.runner.jobs))
+        self.assertEqual(len(started_workers), 7)
+
+    async def test_dispatch_queued_holds_issues_with_open_linear_blockers(self):
+        self.queue_linear_todo(ISSUE)
+        blocker_state = {"name": "In Progress", "type": "started"}
+        original_issue = self.linear.issue
+
+        async def issue_with_blocker(identifier):
+            data = await original_issue(identifier)
+            data["inverseRelations"] = {
+                "nodes": [
+                    {"type": "blocks", "issue": {"id": "blk-1", "identifier": "KIAN-900", "state": dict(blocker_state)}},
+                    {"type": "related", "issue": {"id": "rel-1", "identifier": "KIAN-901", "state": {"name": "Backlog", "type": "backlog"}}},
+                ]
+            }
+            return data
+
+        with patch.object(self.linear, "issue", side_effect=issue_with_blocker):
+            self.assertEqual(await self.runner.dispatch_queued(), [])
+            self.assertEqual(self.runner.task(ISSUE)["phase"], "queued")
+            self.assertIn("KIAN-900", self.runner.task(ISSUE)["detail"] or "")
+            self.assertEqual(self.linear.state["name"], "Todo")
+
+            blocker_state["name"] = "Done"
+            blocker_state["type"] = "completed"
+            with patch.object(self.runner, "run_worker", new_callable=AsyncMock):
+                self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+            await asyncio.gather(*list(self.runner.jobs))
+            self.assertEqual(self.linear.state["name"], "In Progress")
+
+    async def test_migrate_schema_requeues_duplicate_active_repo_rows_and_enforces_lock(self):
+        with self.runner.db:
+            self.runner.db.execute("DROP INDEX IF EXISTS repo_active_lock")
+            self.runner.db.execute(
+                """INSERT INTO tasks(issue,project,repo,title,plan,phase,updated)
+                   VALUES ('ADHOC-10','',?,'First','Plan','working',1),
+                          ('ADHOC-11','',?,'Second','Plan','working',2)""",
+                (REPO, REPO),
+            )
+        self.runner._migrate_schema()
+        self.assertEqual(self.runner.task("ADHOC-10")["phase"], "working")
+        self.assertEqual(self.runner.task("ADHOC-11")["phase"], "queued")
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.runner.db:
+                self.runner.db.execute(
+                    "UPDATE tasks SET phase='working' WHERE issue='ADHOC-11'"
+                )
+
+    async def test_session_reset_boundaries_for_new_tools_hash_and_lost_conversation(self):
+        app = self.app()
+        self.runner.chat("user", "Earlier question", repo=REPO)
+        self.runner.chat("assistant", "Earlier answer", repo=REPO)
+        self.runner.save_thread(REPO, "conv-old", "stale-tools-hash")
+
+        reset = app.coordinator.reconcile_stale_threads()
+        self.assertEqual(reset, [REPO])
+        self.assertIsNone(self.runner.thread(REPO))
+        latest = self.runner.latest_chat(REPO)
+        meta = json.loads(latest["meta"])
+        self.assertEqual(meta["kind"], "new_session")
+        self.assertEqual(meta["reason"], "tools_updated")
+
+        # Calling reconcile again or on an empty repo does not duplicate reset notices.
+        self.runner.save_thread("owner/empty", "conv-empty", "stale-tools-hash")
+        app.coordinator.reconcile_stale_threads()
+        self.assertIsNone(self.runner.latest_chat("owner/empty"))
+
+        # Explicit /new records a structured manual session boundary.
+        await app.handle(REPO, "/new", "/new")
+        after_new = self.runner.latest_chat(REPO)
+        self.assertEqual(after_new["text"], "Started a new coordinator session.")
+        self.assertEqual(json.loads(after_new["meta"]), {"kind": "new_session", "reason": "manual"})
 
     async def test_antigravity_quota_response_cannot_cross_account_switches(self):
         self.seed_agy_token()
@@ -2080,21 +2159,21 @@ else:
 
     async def test_sync_todo_issues_leaves_adhoc_active_and_open_stopped_tasks_untouched(self):
         rows = [
-            ("ADHOC-1", "", "parked", {"name": "Done", "type": "completed"}),
-            ("KIAN-301", "project", "working", {"name": "Done", "type": "completed"}),
-            ("KIAN-302", "project", "ci", {"name": "Canceled", "type": "canceled"}),
-            ("KIAN-303", "project", "parked", {"name": "Backlog", "type": "backlog"}),
-            ("KIAN-304", "project", "blocked", {"name": "Todo", "type": "unstarted"}),
-            ("KIAN-305", "project", "finish_failed",
+            ("ADHOC-1", "", REPO, "parked", {"name": "Done", "type": "completed"}),
+            ("KIAN-301", "project", REPO, "working", {"name": "Done", "type": "completed"}),
+            ("KIAN-302", "project-2", "owner/other", "ci", {"name": "Canceled", "type": "canceled"}),
+            ("KIAN-303", "project", REPO, "parked", {"name": "Backlog", "type": "backlog"}),
+            ("KIAN-304", "project", REPO, "blocked", {"name": "Todo", "type": "unstarted"}),
+            ("KIAN-305", "project", REPO, "finish_failed",
              {"name": "In Progress", "type": "started"}),
         ]
         with self.runner.db:
-            for identifier, project, phase, _ in rows:
+            for identifier, project, repo_name, phase, _ in rows:
                 self.runner.db.execute(
                     """INSERT INTO tasks(issue,project,repo,title,plan,phase,branch,detail,
                                          updated,tier,escalated,trigger)
                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (identifier, project, REPO, "Fixture", "Plan", phase,
+                    (identifier, project, repo_name, "Fixture", "Plan", phase,
                      f"symphony/parked-{identifier}", "Keep me", 1.0, "agy", 1, "timeout"),
                 )
                 self.runner.db.execute(
@@ -2106,11 +2185,18 @@ else:
             "issues": [
                 {"identifier": identifier, "title": "Fixture", "plan": "Plan",
                  "priority": 2, "state": state}
-                for identifier, _, _, state in rows
+                for identifier, _, repo_name, _, state in rows if repo_name == REPO
+            ],
+        }, {
+            "id": "project-2", "repo": "owner/other",
+            "issues": [
+                {"identifier": identifier, "title": "Fixture", "plan": "Plan",
+                 "priority": 2, "state": state}
+                for identifier, _, repo_name, _, state in rows if repo_name == "owner/other"
             ],
         }]
         self.runner.sync_todo_issues(snapshot)
-        for identifier, _, phase, _ in rows:
+        for identifier, _, _, phase, _ in rows:
             with self.subTest(issue=identifier):
                 task = self.runner.task(identifier)
                 self.assertEqual(task["phase"], phase)
@@ -2688,10 +2774,11 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 
         with patch("symphony.runner.ci_runs", AsyncMock(return_value=[
                 {"path": ".github/workflows/test.yml", "status": "completed", "conclusion": "success"}])):
-            # Both ad-hoc tasks dispatch concurrently and publish cleanly via per-repo serialization.
-            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1", "ADHOC-2"])
+            # Same-repo ad-hoc tasks run strictly sequentially.
+            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1"])
             self.assertEqual(await self.runner.dispatch_queued(), [])
             await self.phase("done", issue="ADHOC-1")
+            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-2"])
             await self.phase("done", issue="ADHOC-2")
 
         self.assertEqual(self.linear.state_calls, [])
@@ -3345,15 +3432,15 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         ci_issue = "ADHOC-2"
         queued_issue = "ADHOC-3"
         with self.runner.db:
-            for task_id, phase, tier in (
-                (work_issue, "working", "flash"),
-                (ci_issue, "ci", "flash"),
-                (queued_issue, "queued", ""),
+            for task_id, repo_name, phase, tier in (
+                (work_issue, REPO, "working", "flash"),
+                (ci_issue, "owner/other", "ci", "flash"),
+                (queued_issue, REPO, "queued", ""),
             ):
                 self.runner.db.execute(
                     """INSERT INTO tasks(issue,project,repo,title,plan,phase,tier,updated)
                        VALUES (?,'',?,?,'Plan',?,?,1)""",
-                    (task_id, REPO, f"Task {task_id}", phase, tier),
+                    (task_id, repo_name, f"Task {task_id}", phase, tier),
                 )
         worktree = self.runner.worktree(work_issue)
         worktree.mkdir(parents=True, exist_ok=True)

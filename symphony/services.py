@@ -26,6 +26,14 @@ ISSUE_FIELDS = """
     id identifier title url description priority estimate updatedAt
     state { id name type color } team { id } project { id }
 """
+ISSUE_BLOCKER_FIELDS = """
+    inverseRelations(first: 50) {
+        nodes {
+            type
+            issue { id identifier state { name type } }
+        }
+    }
+"""
 HISTORY_FIELDS = """
     history(first: 100) {
         nodes {
@@ -316,7 +324,10 @@ class Linear:
     async def issue(self, identifier):
         if not ISSUE_ID.fullmatch(identifier):
             raise ValueError("Use a Linear issue ID such as KIAN-1077.")
-        data = await self.query("query($id: String!) { issue(id: $id) { " + ISSUE_FIELDS + " } }", id=identifier)
+        data = await self.query(
+            "query($id: String!) { issue(id: $id) { " + ISSUE_FIELDS + ISSUE_BLOCKER_FIELDS + " } }",
+            id=identifier,
+        )
         if data["issue"] is None:
             raise ValueError(f"Linear issue {identifier} is unavailable.")
         return data["issue"]

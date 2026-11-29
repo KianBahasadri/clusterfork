@@ -393,6 +393,44 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   background: var(--canvas);
   font-size: .88rem;
 }
+.session-collapse {
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.session-collapse-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 0;
+  padding: 8px 12px;
+  color: var(--muted);
+  font-size: .86rem;
+}
+.session-collapse-summary:hover { color: var(--ink-strong); }
+.session-collapse-reason {
+  padding: 2px 7px;
+  border: 1px solid var(--caution);
+  border-radius: 4px;
+  color: var(--caution);
+  font-size: .74rem;
+}
+.session-collapse-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-collapse-body {
+  padding: 12px 12px 0;
+  border-top: 1px solid var(--line);
+}
+.message.session-boundary {
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
 #chat-log[data-show-thinking="false"] .activity-thinking { display: none; }
 #chat-log[data-show-tools="false"] .activity-tool { display: none; }
 .turn-activity, #stream:has(.activity-item) {

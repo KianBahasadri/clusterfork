@@ -84,6 +84,8 @@ let projectDrag = null;
 let suppressProjectClick = false;
 const PROJECT_ORDER_KEY = "symphony.projectOrder";
 const SHORTCUTS_KEY = "symphony.shortcuts";
+const COMPOSER_DRAFTS_KEY = "symphony.composerDrafts";
+const SELECTED_PROJECT_KEY = "symphony.selectedProject";
 const spotlightTrigger = byId("spotlight-open");
 const spotlightTriggerKeys = byId("spotlight-trigger-keys");
 const spotlightDialog = byId("spotlight-dialog");
@@ -125,8 +127,10 @@ let diagramRequest = 0;
 let currentDiagram = null;
 const dismissedDiagrams = new Map();
 let issueRevision = "";
-let selected = "";
+let selected = loadSelectedProject();
 let selectedRepo = null;
+const composerDrafts = new Map(Object.entries(loadComposerDrafts()));
+let draftHydrated = false;
 let lastMessage = 0;
 let tasks = [];
 let workByRepo = {};
@@ -235,6 +239,73 @@ function saveProjectOrder(ids) {
   } catch {
     // Ignore storage unavailability.
   }
+}
+
+function loadComposerDrafts() {
+  try {
+    const raw = globalThis.localStorage?.getItem(COMPOSER_DRAFTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const clean = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string" && v) clean[k] = v;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveComposerDrafts() {
+  try {
+    const obj = {};
+    for (const [k, v] of composerDrafts.entries()) {
+      if (typeof v === "string" && v) obj[k] = v;
+    }
+    globalThis.localStorage?.setItem(COMPOSER_DRAFTS_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
+
+function loadSelectedProject() {
+  try {
+    const saved = globalThis.localStorage?.getItem(SELECTED_PROJECT_KEY);
+    return typeof saved === "string" ? saved : "";
+  } catch {
+    return "";
+  }
+}
+
+function saveSelectedProject(project) {
+  try {
+    globalThis.localStorage?.setItem(SELECTED_PROJECT_KEY, project || "");
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
+
+function activeDraftKey() {
+  if (typeof selectedRepo === "string") return selectedRepo;
+  return repoForProject(selected);
+}
+
+function storeRepoDraft(repo, value) {
+  const key = typeof repo === "string" ? repo : "";
+  if (value) composerDrafts.set(key, value);
+  else composerDrafts.delete(key);
+  saveComposerDrafts();
+}
+
+function restoreRepoDraft(repo) {
+  const key = typeof repo === "string" ? repo : "";
+  const draft = composerDrafts.get(key) || "";
+  messageField.value = draft;
+  messageField.setSelectionRange?.(draft.length, draft.length);
+  historyIndex = history.length;
+  dismissedDraft = null;
+  renderCommands();
 }
 
 function projectTabs() {
@@ -782,23 +853,25 @@ function planProposalState(issueId, msgId, latestByIssue, liveIssues) {
 function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
   if (!pendingPlanActionsEl) return;
   const children = [...(messages.children || [])];
-  let latestUserId = 0;
+  let latestBarrierId = 0;
   for (const node of children) {
-    if (node.dataset?.role !== "user") continue;
-    const msgId = Number(node.dataset?.messageId) || 0;
-    if (msgId > latestUserId) latestUserId = msgId;
+    if (node.dataset?.role === "user" || node.dataset?.sessionBoundary === "1" || node.dataset?.sessionCollapse === "1") {
+      const msgId = Number(node.dataset?.endId || node.dataset?.messageId) || 0;
+      if (msgId > latestBarrierId) latestBarrierId = msgId;
+    }
   }
   const lastChild = children[children.length - 1];
-  const lastId = Number(lastChild?.dataset?.messageId) || 0;
+  const lastId = Number(lastChild?.dataset?.endId || lastChild?.dataset?.messageId) || 0;
   const hasAfterChat = Boolean(renderedStream || renderedActivityKey);
   const pending = queuedMessages.length > 0
     ? []
     : containers
       .filter((box) => {
+        if (box.dataset?.collapsedSession === "1") return false;
         const issue = box.dataset.issue || "";
         const msgId = Number(box.dataset.messageId) || 0;
         if (!issue || !msgId || !box.dataset.planHash) return false;
-        if (msgId <= latestUserId) return false;
+        if (msgId <= latestBarrierId) return false;
         if (planProposalState(issue, msgId, latestByIssue, liveIssues) !== "active") return false;
         return lastId > msgId || hasAfterChat;
       })
@@ -1476,17 +1549,23 @@ function updateProjects(projects, redraw) {
 function selectProject(project) {
   capturePaneScroll();
   selected = project;
+  if (currentProjects.length) saveSelectedProject(project);
   const hasRepo = projectRepos.has(project);
   const nextRepo = hasRepo ? projectRepos.get(project) : selectedRepo;
   const switchedRepo = hasRepo && selectedRepo !== null && nextRepo !== selectedRepo;
   if (switchedRepo) {
+    storeRepoDraft(selectedRepo, messageField.value);
     chatScroll.set(selectedRepo, chatLog.scrollTop);
     selectedRepo = nextRepo;
     unreadRepos.delete(nextRepo);
     resetChatView(nextRepo);
+    restoreRepoDraft(nextRepo);
+    draftHydrated = true;
   } else if (hasRepo && selectedRepo === null) {
     selectedRepo = nextRepo;
     unreadRepos.delete(nextRepo);
+    if (!draftHydrated && !messageField.value) restoreRepoDraft(nextRepo);
+    draftHydrated = true;
   }
   if (currentProjects.some((item) => item.id === project && typeof isPausedProject === "function" && isPausedProject(item))
       && !pausedProjectsOpen) {
@@ -1682,16 +1761,97 @@ function createMessage(item) {
   return entry;
 }
 
+function isSessionBoundary(item) {
+  if (!item) return false;
+  if (item.meta?.kind === "new_session") return true;
+  return item.role === "system" && (item.text || "").trim() === "Started a new coordinator session.";
+}
+
+function sessionResetBadgeText(reason) {
+  if (reason === "tools_updated") return "Reset · tools updated";
+  if (reason === "session_lost") return "Reset · context lost";
+  return "";
+}
+
+function markCollapsedPlanActions(node) {
+  if (!node) return;
+  if (node.className && String(node.className).includes("plan-proposal-actions") && node.dataset) {
+    node.dataset.collapsedSession = "1";
+  }
+  for (const child of node.children || []) markCollapsedPlanActions(child);
+}
+
+function buildCollapsedSession(priorNodes, meaningful, reason) {
+  const ids = meaningful.map((node) => Number(node.dataset?.messageId)).filter(Number.isFinite);
+  const startId = ids.length ? Math.min(...ids) : 0;
+  const endId = ids.length ? Math.max(...ids) : 0;
+  const details = element("details", "", "session-collapse");
+  details.dataset.sessionCollapse = "1";
+  details.dataset.startId = String(startId);
+  details.dataset.endId = String(endId);
+  details.dataset.count = String(meaningful.length);
+  details.dataset.reason = reason || "manual";
+  const summary = element("summary", "", "session-collapse-summary");
+  const labelText = "Previous session (" + meaningful.length + (meaningful.length === 1 ? " message)" : " messages)");
+  summary.append(element("span", labelText, "session-collapse-label"));
+  const badge = sessionResetBadgeText(reason);
+  if (badge) summary.append(element("span", badge, "session-collapse-reason"));
+  const actions = element("span", "", "session-collapse-actions");
+  actions.dataset.startId = String(startId);
+  actions.dataset.endId = String(endId);
+  if (typeof renderSessionCollapseActions === "function") {
+    renderSessionCollapseActions(actions, startId, endId);
+  }
+  summary.append(actions);
+  const body = element("div", "", "session-collapse-body");
+  for (const node of priorNodes) {
+    markCollapsedPlanActions(node);
+    body.append(node);
+  }
+  details.append(summary, body);
+  return details;
+}
+
 function insertMessage(item) {
   const id = Number(item.id);
   if (shownMessageIds.has(id)) return;
   const entry = createMessage(item);
-  const next = [...(messages.children || [])].find((node) => {
-    const other = Number(node.dataset?.messageId);
+  const boundary = isSessionBoundary(item);
+  const reason = item.meta?.reason || "manual";
+  if (boundary) {
+    entry.classList.add("session-boundary");
+    entry.dataset.sessionBoundary = "1";
+    entry.dataset.resetReason = reason;
+  }
+  const existing = [...(messages.children || [])];
+  const nextIndex = existing.findIndex((node) => {
+    const other = Number(node.dataset?.endId || node.dataset?.messageId);
     return Number.isFinite(other) && other > id;
   });
-  if (next && typeof messages.insertBefore === "function") messages.insertBefore(entry, next);
-  else messages.append(entry);
+  if (boundary && nextIndex === -1) {
+    let lastCollapseIdx = -1;
+    for (let i = existing.length - 1; i >= 0; i -= 1) {
+      if (existing[i].dataset?.sessionCollapse === "1") {
+        lastCollapseIdx = i;
+        break;
+      }
+    }
+    const priorNodes = existing.slice(lastCollapseIdx + 1);
+    const meaningful = priorNodes.filter((node) => node.dataset?.sessionBoundary !== "1");
+    if (meaningful.length) {
+      const collapsed = buildCollapsedSession(priorNodes, meaningful, reason);
+      messages.replaceChildren(...existing.slice(0, lastCollapseIdx + 1), collapsed, entry);
+      shownMessageIds.add(id);
+      return;
+    }
+  }
+  if (nextIndex >= 0 && typeof messages.insertBefore === "function") {
+    messages.insertBefore(entry, existing[nextIndex]);
+  } else if (nextIndex >= 0) {
+    messages.replaceChildren(...existing.slice(0, nextIndex), entry, ...existing.slice(nextIndex));
+  } else {
+    messages.append(entry);
+  }
   shownMessageIds.add(id);
 }
 
@@ -2302,7 +2462,7 @@ async function poll() {
   const pollRepo = selectedRepo;
   let delay = 3000;
   try {
-    const projectQuery = issueRevision ? "&project=" + encodeURIComponent(pollProject) : "";
+    const projectQuery = (issueRevision || pollProject) ? "&project=" + encodeURIComponent(pollProject) : "";
     const state = await api(
       "/api/state?after=" + lastMessage
       + "&issues=" + encodeURIComponent(issueRevision)
@@ -2313,8 +2473,15 @@ async function poll() {
       return;
     }
     const activeRepo = typeof state.repo === "string" ? state.repo : (selectedRepo || "");
-    if (selectedRepo === null && typeof state.repo === "string") selectedRepo = state.repo;
-    for (const item of state.messages) queueMessage(item);
+    if (selectedRepo === null && typeof state.repo === "string") {
+      selectedRepo = state.repo;
+      if (!draftHydrated && !messageField.value) restoreRepoDraft(selectedRepo);
+      draftHydrated = true;
+    }
+    for (const item of state.messages) {
+      if (item.repo !== undefined && item.repo !== activeRepo) continue;
+      queueMessage(item);
+    }
     if (state.messages.length) {
       const latest = Number(state.messages[state.messages.length - 1].id);
       if (Number.isFinite(latest) && latest > lastMessage) lastMessage = latest;
@@ -2340,7 +2507,7 @@ async function poll() {
     tasks = state.tasks;
     workByRepo = state.workByRepo || {};
     if (state.projects) {
-      if (!issueRevision) selected = state.view;
+      if (!issueRevision) selected = selectableProject(state.projects, selected || state.view);
       updateProjects(state.projects, redrawIssues);
       issueRevision = state.issueRevision;
     } else if (redrawIssues) {
@@ -2575,6 +2742,7 @@ function renderCommands() {
 function writeDraft(value, suggest = false) {
   messageField.value = value;
   messageField.setSelectionRange(value.length, value.length);
+  storeRepoDraft(activeDraftKey(), value);
   dismissedDraft = suggest ? null : value;
   renderCommands();
 }
@@ -2661,6 +2829,7 @@ messageField.addEventListener("paste", (event) => {
 messageField.addEventListener("input", () => {
   historyIndex = history.length;
   dismissedDraft = null;
+  storeRepoDraft(activeDraftKey(), messageField.value);
   renderCommands();
   maybeAutoReload();
 });

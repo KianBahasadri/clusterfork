@@ -1446,6 +1446,21 @@ class Antigravity:
         else:
             self.session_accounts.pop(repo, None)
 
+    def reconcile_stale_threads(self):
+        """Proactively invalidate saved threads whose tools_hash no longer matches TOOLS_HASH."""
+        reset_repos = []
+        for row in self.runner.all_threads():
+            if row.get("tools_hash") == TOOLS_HASH:
+                continue
+            repo = row.get("repo") or ""
+            self.context_usages.pop(repo, None)
+            self.injected_rules.pop(repo, None)
+            self.compacted_repos.discard(repo)
+            self.runner.delete_thread(repo)
+            self.runner.record_session_reset(repo, reason="tools_updated")
+            reset_repos.append(repo)
+        return reset_repos
+
     def _build_prompt(self, repo, text, conv_id, attachments=()):
         parts = []
         if not conv_id:
@@ -1827,6 +1842,8 @@ class Antigravity:
                     self.turn_token_usage[repo] = {key: previous.get(key, 0) + extracted.get(key, 0)
                                                    for key in previous.keys() | extracted.keys()}
             if new_conv:
+                if conv_id and new_conv != conv_id and record_chat:
+                    self.runner.record_session_reset(repo, reason="session_lost")
                 self.runner.save_thread(
                     repo, new_conv, TOOLS_HASH, self.context_usages.get(repo), account_id=account_id,
                 )
@@ -1868,6 +1885,13 @@ class Antigravity:
 
     async def respond(self, repo, text, cwd, attachments=()):
         saved = self.runner.thread(repo)
+        if saved and saved.get("tools_hash") != TOOLS_HASH:
+            self.context_usages.pop(repo, None)
+            self.injected_rules.pop(repo, None)
+            self.compacted_repos.discard(repo)
+            self.runner.delete_thread(repo)
+            self.runner.record_session_reset(repo, reason="tools_updated")
+            saved = None
         conv_id = saved["thread_id"] if saved and saved.get("tools_hash") == TOOLS_HASH else ""
         if not conv_id and self.accounts and self.session_accounts.get(repo) not in self.accounts:
             self.session_accounts[repo] = self.next_alternating_account(self.current_model())

@@ -1345,7 +1345,7 @@ class Symphony:
             self.runner.chat("system", self.runner.stats(), repo=repo)
         elif command == "/new":
             await self.coordinator.new_session(repo)
-            self.runner.chat("system", "Started a new coordinator session.", repo=repo)
+            self.runner.record_session_reset(repo, reason="manual")
         elif command == "/compact":
             self.compacting_repos.add(repo)
             try:
@@ -1438,6 +1438,7 @@ class Symphony:
 
     async def start(self):
         self.runner.recover()
+        self.coordinator.reconcile_stale_threads()
         self.runner.job(self.poll_issues())
         self.runner.job(self.check_updates())
         try:

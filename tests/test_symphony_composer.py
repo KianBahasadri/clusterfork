@@ -2420,6 +2420,160 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertTrue(res["configOpenedByCustom"])
         self.assertEqual(res["resetBinding"], "Alt+,")
 
+    def test_composer_drafts_and_collapsed_sessions_on_context_reset(self):
+        web = Path(__file__).resolve().parents[1] / "symphony/web"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+class Node {
+  constructor(tag = "div", id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.childNodes = this.children;
+    this.listeners = {};
+    this.classList = {
+      _set: new Set(),
+      add(...c) { c.forEach((x) => this._set.add(x)); this.className = [...this._set].join(" "); },
+      remove(...c) { c.forEach((x) => this._set.delete(x)); this.className = [...this._set].join(" "); },
+      toggle(c, force) { if (force ?? !this._set.has(c)) this._set.add(c); else this._set.delete(c); },
+      contains(c) { return this._set.has(c); },
+    };
+    this.style = {setProperty() {}};
+    this.dataset = {};
+    this.hidden = false;
+    this.value = "";
+    this.textContent = "";
+    this.className = "";
+    this.title = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.disabled = false;
+    this.open = false;
+    this.attributes = {};
+  }
+  addEventListener(t, h) { (this.listeners[t] ||= []).push(h); }
+  append(...n) { for (const x of n) this.children.push(x); }
+  prepend(...n) { this.children.unshift(...n); }
+  replaceChildren(...n) { this.children = [...n]; this.childNodes = this.children; }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  removeAttribute(k) { delete this.attributes[k]; }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  toggleAttribute(k, f) { if (f) this.attributes[k] = ""; else delete this.attributes[k]; }
+  closest(sel) { return sel === "aside" ? new Node("aside") : null; }
+  focus() {}
+  setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+  contains() { return false; }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if (sel.startsWith(".") && String(c.className || "").split(/\s+/).includes(sel.slice(1))) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+const store = new Map();
+const localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+function boot() {
+  const nodes = new Map();
+  const get = (id, tag = "div") => { if (!nodes.has(id)) nodes.set(id, new Node(tag, id)); return nodes.get(id); };
+  const doc = {
+    hidden: false, activeElement: null, title: "Symphony",
+    getElementById: (id) => get(id),
+    createElement: (tag) => new Node(tag),
+    createElementNS: (_ns, tag) => new Node(tag),
+    querySelector: (s) => (s === "main" ? get("main", "main") : null),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  const ctx = vm.createContext({
+    document: doc, localStorage, console,
+    URL: {createObjectURL: () => "", revokeObjectURL() {}},
+    fetch: async () => ({ok: true, json: async () => ({})}),
+    setInterval: () => 0, setTimeout: () => 0, clearTimeout() {},
+    preloadIssueDetails() {},
+  });
+  ctx.globalThis = ctx;
+  vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+  vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+  return {ctx, doc};
+}
+const projects = [
+  {id: "p1", repo: "o/repo1", name: "Repo 1", icon: "", status: {name: "In Progress", type: "started"}, issues: [
+    {identifier: "KIAN-50", title: "Draft", labels: [], state: {name: "Backlog", type: "backlog"}, planHash: "h1", plan: "Plan"},
+  ]},
+  {id: "p2", repo: "o/repo2", name: "Repo 2", icon: "", status: {name: "In Progress", type: "started"}, issues: []},
+];
+const a = boot();
+a.ctx.updateProjects(projects, true);
+a.ctx.selectProject("p1");
+a.doc.getElementById("message").value = "draft for repo1";
+a.doc.getElementById("message").listeners.input[0]();
+a.ctx.selectProject("p2");
+const draftOnRepo2 = a.doc.getElementById("message").value;
+a.doc.getElementById("message").value = "draft for repo2";
+a.doc.getElementById("message").listeners.input[0]();
+a.ctx.selectProject("");
+const draftOnAll = a.doc.getElementById("message").value;
+a.doc.getElementById("message").value = "draft for all";
+a.doc.getElementById("message").listeners.input[0]();
+a.ctx.selectProject("p1");
+const restoredRepo1 = a.doc.getElementById("message").value;
+
+// Simulate reload with persisted localStorage
+const b = boot();
+const initialSelectedOnReload = vm.runInContext("selected", b.ctx);
+b.ctx.updateProjects(projects, true);
+const draftAfterReload = b.doc.getElementById("message").value;
+
+// Collapsed sessions on /new and tools_updated boundaries + hidden trailing plan action
+b.ctx.insertMessage({id: 1, role: "user", text: "Plan KIAN-50"});
+b.ctx.insertMessage({id: 2, role: "system", text: "Proposed plan", meta: {kind: "plan_proposal", issue: "KIAN-50", planHash: "h1"}});
+b.ctx.insertMessage({id: 3, role: "assistant", text: "Here is the plan"});
+b.ctx.insertMessage({id: 4, role: "system", text: "Started a new coordinator session.", meta: {kind: "new_session", reason: "manual"}});
+b.ctx.insertMessage({id: 5, role: "user", text: "Second session question"});
+b.ctx.insertMessage({id: 6, role: "system", text: "Coordinator session reset (Symphony tools updated).", meta: {kind: "new_session", reason: "tools_updated"}});
+b.ctx.syncApproveButtons();
+const children = b.doc.getElementById("messages").children;
+const collapses = children.filter((c) => c.dataset.sessionCollapse === "1");
+const pendingHidden = b.doc.getElementById("pending-plan-actions").hidden;
+console.log(JSON.stringify({
+  draftOnRepo2, draftOnAll, restoredRepo1, initialSelectedOnReload, draftAfterReload,
+  collapseCount: collapses.length,
+  firstCollapse: {count: collapses[0]?.dataset.count, start: collapses[0]?.dataset.startId, end: collapses[0]?.dataset.endId, reason: collapses[0]?.dataset.reason},
+  secondCollapse: {count: collapses[1]?.dataset.count, start: collapses[1]?.dataset.startId, end: collapses[1]?.dataset.endId, reason: collapses[1]?.dataset.reason},
+  trailingBoundary: children[children.length - 1]?.dataset.sessionBoundary,
+  pendingHidden,
+}));
+"""
+        run = subprocess.run(
+            ["node", "-e", probe, str(web / "panes.js"), str(web / "app.js")],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertEqual(res["draftOnRepo2"], "")
+        self.assertEqual(res["draftOnAll"], "")
+        self.assertEqual(res["restoredRepo1"], "draft for repo1")
+        self.assertEqual(res["initialSelectedOnReload"], "p1")
+        self.assertEqual(res["draftAfterReload"], "draft for repo1")
+        self.assertEqual(res["collapseCount"], 2)
+        self.assertEqual(res["firstCollapse"], {"count": "3", "start": "1", "end": "3", "reason": "manual"})
+        self.assertEqual(res["secondCollapse"], {"count": "1", "start": "5", "end": "5", "reason": "tools_updated"})
+        self.assertEqual(res["trailingBoundary"], "1")
+        self.assertTrue(res["pendingHidden"])
+
 
 if __name__ == "__main__":
     unittest.main()

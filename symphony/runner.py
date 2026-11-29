@@ -1,4 +1,4 @@
-"""One SQLite ledger, unlimited concurrent workers, and 2-tier Flash -> Antigravity auto-escalation."""
+"""One SQLite ledger, sequential per-repo workers (unlimited across repos), and 2-tier Flash -> Antigravity auto-escalation."""
 
 import asyncio
 from contextlib import suppress
@@ -287,6 +287,50 @@ def is_linear_task(row):
     return bool(row.get("project")) and bool(ISSUE_ID.fullmatch(row.get("issue") or ""))
 
 
+def open_blockers(live):
+    """Return sorted identifiers of Linear `blockedBy` issues whose state is not completed."""
+    inverse = (live or {}).get("inverseRelations")
+    nodes = inverse.get("nodes") if isinstance(inverse, dict) else (inverse if isinstance(inverse, list) else [])
+    blockers = []
+    for node in nodes or ():
+        if not isinstance(node, dict) or node.get("type") != "blocks":
+            continue
+        blocker = node.get("issue")
+        if not isinstance(blocker, dict):
+            continue
+        state = blocker.get("state") or {}
+        if state.get("type") == "completed":
+            continue
+        identifier = str(blocker.get("identifier") or blocker.get("id") or "").strip()
+        if identifier and identifier not in blockers:
+            blockers.append(identifier)
+    return sorted(blockers)
+
+
+SESSION_RESET_MESSAGES = {
+    "manual": "Started a new coordinator session.",
+    "tools_updated": "Coordinator session reset (Symphony tools updated). Previous messages are no longer in context.",
+    "session_lost": "Coordinator session reset (previous session could not be resumed). Previous messages are no longer in context.",
+}
+
+
+def is_session_boundary_row(row):
+    if not row:
+        return False
+    raw_meta = row.get("meta")
+    meta = {}
+    if isinstance(raw_meta, dict):
+        meta = raw_meta
+    elif isinstance(raw_meta, str) and raw_meta:
+        with suppress(ValueError):
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                meta = parsed
+    if meta.get("kind") == "new_session":
+        return True
+    return row.get("role") == "system" and (row.get("text") or "").strip() == SESSION_RESET_MESSAGES["manual"]
+
+
 class Runner:
     def __init__(self, directory, linear, *, escalator=None):
         self.directory = directory
@@ -354,6 +398,24 @@ class Runner:
             self.db.execute("DELETE FROM settings WHERE key IN ('effort', 'thread', 'tools_hash')")
             self.db.execute(
                 "DELETE FROM settings WHERE key='model' AND value NOT LIKE 'gemini-%' AND value NOT LIKE 'claude-%'"
+            )
+            # Re-queue any duplicate active rows per repo left by an earlier concurrent-same-repo build.
+            placeholders = ", ".join("?" for _ in ACTIVE_LOCK_PHASES)
+            seen_repos = set()
+            for active_row in self.db.execute(
+                f"SELECT issue, repo FROM tasks WHERE phase IN ({placeholders}) ORDER BY updated ASC, issue ASC",
+                ACTIVE_LOCK_PHASES,
+            ).fetchall():
+                if active_row["repo"] in seen_repos:
+                    self.db.execute(
+                        "UPDATE tasks SET phase='queued', pid=NULL WHERE issue=?",
+                        (active_row["issue"],),
+                    )
+                else:
+                    seen_repos.add(active_row["repo"])
+            self.db.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS repo_active_lock ON tasks(repo)
+                   WHERE phase IN ('working', 'publishing', 'ci', 'finishing')"""
             )
 
     def request_issue_refresh(self, projects=False):
@@ -631,6 +693,27 @@ class Runner:
             (repo,),
         ).fetchone()
         return dict(row) if row else None
+
+    def all_threads(self):
+        return self.rows(
+            "SELECT repo, thread_id, tools_hash, context_used, account_id FROM threads ORDER BY repo"
+        )
+
+    def latest_chat(self, repo):
+        row = self.db.execute(
+            "SELECT * FROM chat WHERE repo=? ORDER BY id DESC LIMIT 1",
+            (repo or "",),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def record_session_reset(self, repo, reason="manual", text=None):
+        clean_repo = repo or ""
+        latest = self.latest_chat(clean_repo)
+        if reason != "manual":
+            if latest is None or is_session_boundary_row(latest):
+                return None
+        message = text or SESSION_RESET_MESSAGES.get(reason) or SESSION_RESET_MESSAGES["session_lost"]
+        return self.chat("system", message, repo=clean_repo, meta={"kind": "new_session", "reason": reason})
 
     def thread_repo(self, thread_id):
         row = self.db.execute(
@@ -1147,7 +1230,7 @@ class Runner:
                 if row["phase"] == "queued" and row["project"] and identifier not in live_todos:
                     self.db.execute("DELETE FROM tasks WHERE issue=?", (identifier,))
         self.clear_closed_tasks(closed_issues)
-        if queued_new:
+        if queued_new or (closed_issues and self.rows("SELECT 1 FROM tasks WHERE phase='queued' LIMIT 1")):
             self.wake.set()
         return queued_new
 
@@ -1193,8 +1276,12 @@ class Runner:
             "SELECT * FROM tasks WHERE phase='queued' ORDER BY priority ASC, updated ASC, issue ASC"
         )
         dispatched = []
+        claimed_repos = set()
         for row in candidates:
             issue = row["issue"]
+            repo = row["repo"]
+            if repo in claimed_repos or self._repo_busy(repo):
+                continue
             full_plan = row["plan"]
             if is_linear_task(row):
                 try:
@@ -1210,6 +1297,14 @@ class Runner:
                     with self.db:
                         self.db.execute("DELETE FROM tasks WHERE issue=? AND phase='queued'", (issue,))
                     continue
+                blockers = open_blockers(live)
+                if blockers:
+                    waiting = f"Waiting on blockers: {', '.join(blockers)}"
+                    if row.get("detail") != waiting:
+                        self.change(issue, detail=waiting, notify=False)
+                    continue
+                if repo in claimed_repos or self._repo_busy(repo):
+                    continue
                 desc = (live.get("description") or "").strip()
                 plan_section = proposed_plan(desc)
                 full_plan = plan_section or (f"{live.get('title') or row['title']}\n\n{desc}".strip())
@@ -1221,7 +1316,7 @@ class Runner:
                     continue
             async with self.config_lock:
                 current = self.task(issue)
-                if current["phase"] != "queued":
+                if current["phase"] != "queued" or repo in claimed_repos or self._repo_busy(repo):
                     continue
                 attempt = current["attempts"] + 1
                 self.change(
@@ -1239,6 +1334,7 @@ class Runner:
                     detail=None,
                     supersede=True,
                 )
+                claimed_repos.add(repo)
             self.issue_job(issue, self.run_worker(issue))
             dispatched.append(issue)
         return dispatched
@@ -1761,6 +1857,7 @@ class Runner:
         if not self.rows("SELECT 1 FROM execution WHERE issue=? AND kind='completion'", (issue,)):
             self.record_execution(issue, "completion", started=time.time(), ended=time.time(), detail=detail)
         self.change(issue, phase="done", detail=detail, event=detail, supersede=True, notify=False)
+        self.wake.set()
 
     async def recover_publish(self, issue):
         row = self.task(issue)

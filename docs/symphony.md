@@ -11,7 +11,11 @@ Project chips select a Linear project ID, so projects that share a repository
 remain distinct in the issue panes while showing an unread dot on unselected
 repository chips when new activity arrives elsewhere. Use `/new` to start a fresh
 Antigravity conversation for the active repository without clearing the stored
-chat transcript.
+chat transcript; messages before `/new` or any automatic context reset (such as
+a `TOOLS_HASH` update detected on startup or a dropped conversation ID) collapse
+into compact disclosures with the reset reason shown. Unsent composer drafts and
+the selected project persist per repository in `localStorage` across project
+switches and reloads.
 
 ## Queue, plan, and execute
 
@@ -39,16 +43,19 @@ refreshes, and viewport changes, and resets on reload. Narrow screens stack the
 same panes.
 
 Tasks enter the worker queue with unlimited concurrent coordinators (across
-repositories) and unlimited concurrent workers (each in its own Git worktree,
-with per-repository publication serialization and auto-rebase) through three doors:
+repositories) and unlimited concurrent workers across repositories—strictly
+sequential (one active worker at a time) per repository, each in its own Git
+worktree with publication auto-rebase—through three doors:
 
-1. **Linear `Todo` (zero-ceremony auto-queue):** Any Linear issue in `Todo` is
-   automatically queued (`sync_todo_issues`) and dispatched to a Flash worker
-   with `0` Antigravity tokens—no mandatory `## Proposed Plan`, no two-step
-   approval ceremony, and no coordinator audit turn on passing runs. Moving an
-   unstarted issue out of `Todo` removes it from the queue; reopening a `Done`
-   issue into `Todo` re-queues it. Completed, Canceled, and Duplicate remain
-   terminal states across issue lists and state transitions.
+1. **Linear `Todo` (zero-ceremony auto-queue):** Any unblocked Linear issue in
+   `Todo` is automatically queued (`sync_todo_issues`) and dispatched to a Flash
+   worker with `0` Antigravity tokens—no mandatory `## Proposed Plan`, no
+   two-step approval ceremony, and no coordinator audit turn on passing runs.
+   Issues with any non-completed Linear `blockedBy` relation stay queued in
+   `Todo` until all blockers (same-repo or cross-repo) reach `completed`. Moving
+   an unstarted issue out of `Todo` removes it from the queue; reopening a
+   `Done` issue into `Todo` re-queues it. Completed, Canceled, and Duplicate
+   remain terminal states across issue lists and state transitions.
 2. **Ad-hoc via Antigravity chat (`enqueue_task`):** Ask the coordinator to
    discuss tradeoffs, verify files, or kick off ad-hoc work; it calls
    `enqueue_task(repo, prompt, title)` over MCP to queue an `ADHOC-N` task
