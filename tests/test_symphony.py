@@ -35,8 +35,8 @@ from symphony.antigravity import (
 from symphony.execution import execution_payload
 from symphony.mcp_bridge import handle_message as mcp_handle_message
 from symphony.runner import (
-    AGENTS_BYTES, BusyError, ESCALATION_MODEL as RUNNER_ESCALATION_MODEL, NOTES_LINES, Runner,
-    install_agent_instructions, shared_agents, worker_prompt,
+    AGENTS_BYTES, BusyError, CLOSED_IN_LINEAR_DETAIL, ESCALATION_MODEL as RUNNER_ESCALATION_MODEL,
+    NOTES_LINES, Runner, install_agent_instructions, shared_agents, worker_prompt,
 )
 from symphony.services import (
     CreatedIssueError, Linear, ci_workflows, estimate_scale, git as symphony_git,
@@ -2026,6 +2026,209 @@ else:
             aged = await app.state(0, first["issueRevision"])
             self.assertEqual([issue["identifier"] for issue in aged["projects"][0]["issues"]],
                              ["KIAN-100", "KIAN-101", "KIAN-102"])
+
+    async def test_sync_todo_issues_clears_stopped_tasks_closed_in_linear(self):
+        app = self.app()
+        scenarios = []
+        number = 201
+        for phase in ("parked", "blocked", "finish_failed"):
+            for name, kind in (("Done", "completed"), ("Canceled", "canceled"),
+                               ("Duplicate", "canceled"), ("Duplicate", "duplicate")):
+                scenarios.append((f"KIAN-{number}", phase, {"name": name, "type": kind}))
+                number += 1
+        with self.runner.db:
+            for identifier, phase, _ in scenarios:
+                self.runner.db.execute(
+                    """INSERT INTO tasks(issue,project,repo,title,plan,phase,attempts,branch,
+                                         detail,updated,tier,escalated,trigger)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (identifier, "project", REPO, "Fixture", "Plan", phase, 2,
+                     f"symphony/parked-{identifier}", "Old failure", 1.0, "agy", 1, "timeout"),
+                )
+                self.runner.db.execute(
+                    "INSERT INTO events(issue,detail,phase) VALUES (?,?,?)",
+                    (identifier, "Parked.", phase),
+                )
+        identifiers = {identifier for identifier, _, _ in scenarios}
+        self.assertEqual({task["issue"] for task in self.runner.status()}, identifiers)
+        self.assertEqual((await app.state(0))["workByRepo"].get(REPO), "stopped")
+        chat_count = len(self.runner.rows("SELECT id FROM chat"))
+        snapshot = [{
+            "id": "project", "repo": REPO,
+            "issues": [
+                {"identifier": identifier, "title": "Fixture", "plan": "Plan",
+                 "priority": 2, "state": state}
+                for identifier, _, state in scenarios
+            ],
+        }]
+        self.assertEqual(self.runner.sync_todo_issues(snapshot), [])
+        for identifier, _, _ in scenarios:
+            with self.subTest(issue=identifier):
+                task = self.runner.task(identifier)
+                self.assertEqual(task["phase"], "done")
+                self.assertEqual(task["branch"], "")
+                self.assertEqual(task["detail"], CLOSED_IN_LINEAR_DETAIL)
+                self.assertGreater(task["updated"], 1.0)
+                self.assertEqual(
+                    self.runner.rows(
+                        "SELECT 1 FROM events WHERE issue=? AND delivered=0", (identifier,)),
+                    [],
+                )
+        self.assertFalse({task["issue"] for task in self.runner.status()} & identifiers)
+        self.assertNotIn(REPO, (await app.state(0))["workByRepo"])
+        self.assertEqual(len(self.runner.rows("SELECT id FROM chat")), chat_count)
+
+    async def test_sync_todo_issues_leaves_adhoc_active_and_open_stopped_tasks_untouched(self):
+        rows = [
+            ("ADHOC-1", "", "parked", {"name": "Done", "type": "completed"}),
+            ("KIAN-301", "project", "working", {"name": "Done", "type": "completed"}),
+            ("KIAN-302", "project", "ci", {"name": "Canceled", "type": "canceled"}),
+            ("KIAN-303", "project", "parked", {"name": "Backlog", "type": "backlog"}),
+            ("KIAN-304", "project", "blocked", {"name": "Todo", "type": "unstarted"}),
+            ("KIAN-305", "project", "finish_failed",
+             {"name": "In Progress", "type": "started"}),
+        ]
+        with self.runner.db:
+            for identifier, project, phase, _ in rows:
+                self.runner.db.execute(
+                    """INSERT INTO tasks(issue,project,repo,title,plan,phase,branch,detail,
+                                         updated,tier,escalated,trigger)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (identifier, project, REPO, "Fixture", "Plan", phase,
+                     f"symphony/parked-{identifier}", "Keep me", 1.0, "agy", 1, "timeout"),
+                )
+                self.runner.db.execute(
+                    "INSERT INTO events(issue,detail,phase) VALUES (?,?,?)",
+                    (identifier, "Parked.", phase),
+                )
+        snapshot = [{
+            "id": "project", "repo": REPO,
+            "issues": [
+                {"identifier": identifier, "title": "Fixture", "plan": "Plan",
+                 "priority": 2, "state": state}
+                for identifier, _, _, state in rows
+            ],
+        }]
+        self.runner.sync_todo_issues(snapshot)
+        for identifier, _, phase, _ in rows:
+            with self.subTest(issue=identifier):
+                task = self.runner.task(identifier)
+                self.assertEqual(task["phase"], phase)
+                self.assertEqual(task["branch"], f"symphony/parked-{identifier}")
+                self.assertEqual(task["detail"], "Keep me")
+                self.assertEqual(task["updated"], 1.0)
+                self.assertEqual(
+                    len(self.runner.rows(
+                        "SELECT 1 FROM events WHERE issue=? AND delivered=0", (identifier,))),
+                    1,
+                )
+
+    async def test_reopened_auto_cleared_task_requeues_from_todo(self):
+        with self.runner.db:
+            self.runner.db.execute(
+                """INSERT INTO tasks(issue,project,repo,title,plan,phase,branch,detail,updated)
+                   VALUES ('KIAN-401','project',?,'Old title','Old plan','parked',?,'Old failure',1)""",
+                (REPO, "symphony/parked-KIAN-401"),
+            )
+        closed = [{
+            "id": "project", "repo": REPO,
+            "issues": [{"identifier": "KIAN-401", "title": "Old title", "plan": "Old plan",
+                        "priority": 2, "state": {"name": "Done", "type": "completed"}}],
+        }]
+        self.runner.sync_todo_issues(closed)
+        self.assertEqual(self.runner.task("KIAN-401")["phase"], "done")
+        reopened = [{
+            "id": "project", "repo": REPO,
+            "issues": [{"identifier": "KIAN-401", "title": "Reopened", "plan": "New plan",
+                        "priority": 1, "state": {"name": "Todo", "type": "unstarted"}}],
+        }]
+        self.assertEqual(self.runner.sync_todo_issues(reopened), ["KIAN-401"])
+        task = self.runner.task("KIAN-401")
+        self.assertEqual(task["phase"], "queued")
+        self.assertEqual(task["branch"], "")
+        self.assertIsNone(task["detail"])
+        self.assertEqual((task["tier"], task["escalated"], task["trigger"]), ("", 0, ""))
+        self.assertEqual((task["title"], task["plan"], task["priority"]),
+                         ("Reopened", "New plan", 1))
+
+    async def test_stats_excludes_tasks_cleared_by_linear_reconciliation(self):
+        with self.runner.db:
+            self.runner.db.execute(
+                """INSERT INTO tasks(issue,project,repo,title,plan,phase,tier,escalated,trigger,updated)
+                   VALUES ('KIAN-601','project',?,'A','P','parked','flash',0,'',1),
+                          ('KIAN-602','project',?,'B','P','parked','agy',1,'timeout',2),
+                          ('ADHOC-2','',?,'C','P','parked','flash',0,'',3),
+                          ('KIAN-603','project',?,'D','P','done','flash',0,'',4)""",
+                (REPO, REPO, REPO, REPO),
+            )
+        self.runner.clear_closed_tasks({"KIAN-601", "KIAN-602"})
+        stats = self.runner.stats()
+        self.assertIn("Last 2 finished tasks", stats)
+        self.assertIn("1 passed on Flash", stats)
+        self.assertIn("0 auto-escalated & passed on Hydrogen", stats)
+        self.assertIn("1 parked", stats)
+
+    async def test_refresh_issue_snapshot_reconciles_stopped_tasks_aged_out_of_window(self):
+        app = self.app()
+        app.repos = {REPO: [{"id": "project", "name": "Fixture", "icon": ""}]}
+        phases = {
+            "KIAN-501": ("parked", "project"),
+            "KIAN-502": ("parked", "project"),
+            "KIAN-503": ("blocked", "project"),
+            "KIAN-504": ("finish_failed", "project"),
+            "KIAN-505": ("parked", "project"),
+            "KIAN-506": ("parked", "project"),
+            "ADHOC-1": ("parked", ""),
+            "KIAN-507": ("working", "project"),
+        }
+        with self.runner.db:
+            for identifier, (phase, project) in phases.items():
+                self.runner.db.execute(
+                    """INSERT INTO tasks(issue,project,repo,title,plan,phase,branch,detail,updated)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (identifier, project, REPO, "Fixture", "Plan", phase,
+                     f"symphony/parked-{identifier}", "Old failure", 1.0),
+                )
+        snapshot_issue = {
+            "identifier": "KIAN-501", "title": "Still open",
+            "url": "https://linear.app/fixture/issue/KIAN-501",
+            "state": {"name": "Backlog", "type": "backlog"}, "description": "",
+            "project": {"id": "project", "name": "Fixture"}, "priority": 2,
+            "priorityLabel": "Normal", "estimate": None, "dueDate": None,
+            "createdAt": "2026-11-20T10:00:00Z", "updatedAt": "2026-11-20T12:00:00Z",
+            "completedAt": None, "canceledAt": None, "labels": {"nodes": []},
+        }
+        lookups = []
+
+        async def live(identifier):
+            lookups.append(identifier)
+            states = {
+                "KIAN-502": {"name": "Done", "type": "completed"},
+                "KIAN-503": {"name": "Canceled", "type": "canceled"},
+                "KIAN-504": {"name": "Duplicate", "type": "canceled"},
+                "KIAN-505": {"name": "Todo", "type": "unstarted"},
+            }
+            if identifier in states:
+                return {"state": states[identifier]}
+            raise RuntimeError("Linear is unavailable")
+
+        with patch.object(app, "refresh_projects", new_callable=AsyncMock,
+                          return_value=app.repos), \
+             patch.object(app.linear, "issues", new_callable=AsyncMock,
+                          return_value=[snapshot_issue]), \
+             patch.object(app.linear, "issue", new=AsyncMock(side_effect=live)):
+            await app.refresh_issue_snapshot()
+        for identifier in ("KIAN-502", "KIAN-503", "KIAN-504"):
+            with self.subTest(issue=identifier):
+                task = self.runner.task(identifier)
+                self.assertEqual(task["phase"], "done")
+                self.assertEqual(task["branch"], "")
+                self.assertEqual(task["detail"], CLOSED_IN_LINEAR_DETAIL)
+        for identifier in ("KIAN-501", "KIAN-505", "KIAN-506", "ADHOC-1", "KIAN-507"):
+            with self.subTest(issue=identifier):
+                self.assertEqual(self.runner.task(identifier)["phase"], phases[identifier][0])
+        self.assertEqual(sorted(lookups),
+                         ["KIAN-502", "KIAN-503", "KIAN-504", "KIAN-505", "KIAN-506"])
 
     async def test_refresh_loop_coalesces_bursts_and_keeps_requests_during_fetch(self):
         app = self.app()

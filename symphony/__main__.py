@@ -29,7 +29,10 @@ from .antigravity import Antigravity, TOOL_SPECS, is_usage_error
 from .execution import card_stage, execution_payload, history_summary
 from .issue_details import issue_details, markdown, open_asset
 from .metrics import render_metrics
-from .runner import BusyError, LAST_STOP_OUTCOME_KEY, Runner, rules_state, shared_agents
+from .runner import (
+    BusyError, LAST_STOP_OUTCOME_KEY, Runner, STOPPED_PHASES, is_linear_task, rules_state,
+    shared_agents,
+)
 from .services import (
     CLOSED_STATES, ISSUE_ID, CreatedIssueError, Linear, estimate_scale, proposed_plan, with_plan,
 )
@@ -81,7 +84,6 @@ HISTORY_CONCURRENCY = 3
 RECENT_DONE = timedelta(hours=24)
 ACTIVE_PHASES = {"working", "publishing", "ci", "finishing"}
 DRAINING_PHASES = {"finish_failed"}
-STOPPED_PHASES = {"parked", "blocked", "finish_failed"}
 
 
 def image_matches(mime, data):
@@ -375,6 +377,28 @@ class Symphony:
             self.issue_snapshot = snapshot
             self.issue_revision = uuid4().hex
         self.runner.sync_todo_issues(snapshot)
+        snapshot_issues = {
+            issue.get("identifier")
+            for project in snapshot
+            for issue in project.get("issues") or []
+        }
+        placeholders = ", ".join("?" for _ in STOPPED_PHASES)
+        stopped = [
+            row for row in self.runner.rows(
+                f"SELECT issue, project FROM tasks WHERE phase IN ({placeholders})",
+                STOPPED_PHASES,
+            )
+            if is_linear_task(row) and row["issue"] not in snapshot_issues
+        ]
+        closed_issues = set()
+        for row in stopped:
+            try:
+                live = await self.linear.issue(row["issue"])
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                continue
+            if (live.get("state") or {}).get("type") in CLOSED_STATES:
+                closed_issues.add(row["issue"])
+        self.runner.clear_closed_tasks(closed_issues)
         if self.runner.rows("SELECT 1 FROM tasks WHERE phase='queued' LIMIT 1"):
             self.runner.wake.set()
 

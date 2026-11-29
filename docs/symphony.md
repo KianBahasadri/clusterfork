@@ -292,7 +292,9 @@ or oversized shared file prevents startup or appears as a viewer error.
    `phase='parked'`, posts the concrete error and branch in chat, and
    immediately releases the repository lock so the next queued task starts.
    Use `/retry <id>` to re-queue a parked task and `/stats` to review recent
-   Flash pass rates, Hydrogen escalation triggers, and parked counts.
+   Flash pass rates, Hydrogen escalation triggers, and parked counts. Closing
+   the Linear issue (`Done`, `Canceled`, or `Duplicate`) automatically clears
+   its stopped task and repository alert badge without `/retry`.
 
 The container image installs `agy` (SHA512-verified from the official release
 manifest), pinned `@opencode/cli`, `pnpm`, `mermaid`, standard CLI utilities

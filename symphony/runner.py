@@ -21,6 +21,7 @@ from .services import (
 
 FLASH_TIMEOUT_SECONDS = 30 * 60
 ESCALATION_TIMEOUT_SECONDS = 1200
+CLOSED_IN_LINEAR_DETAIL = "Closed in Linear."
 NOTES_LINES = 120
 NOTES_BYTES = 24000
 WORKER_MODEL = "opencode-go/deepseek-v4.1-flash#max"
@@ -51,6 +52,7 @@ CI_DISCOVERY_SECONDS = 480
 AGENTS_BYTES = 32000
 SHARED_AGENTS = Path(__file__).resolve().parents[1] / "agents" / "AGENTS.md"
 ACTIVE_LOCK_PHASES = ("working", "publishing", "ci", "finishing")
+STOPPED_PHASES = ("parked", "blocked", "finish_failed")
 TASK_ID_RE = re.compile(r"(?:[A-Z][A-Z0-9]*-[0-9]+|ADHOC-[0-9]+)\Z")
 MANUAL_PAUSE_KEY = "manual_pause"
 MANUAL_PAUSE_MODES = {"", "paused", "hard_stopped"}
@@ -875,8 +877,9 @@ class Runner:
         rows = self.rows(
             """SELECT issue, phase, tier, escalated, trigger
                FROM tasks WHERE phase IN ('done', 'parked')
+                 AND COALESCE(detail, '') != ?
                ORDER BY updated DESC LIMIT ?""",
-            (limit,),
+            (CLOSED_IN_LINEAR_DETAIL, limit),
         )
         if not rows:
             return "No completed or parked tasks recorded yet."
@@ -1059,18 +1062,46 @@ class Runner:
         self.wake.set()
         return {"issue": task_id, "repo": clean_repo, "title": clean_title, "phase": "queued"}
 
+    def clear_closed_tasks(self, closed_issues):
+        """Retire stopped tasks whose Linear issues are closed without posting chat."""
+        closed_issues = set(closed_issues)
+        if not closed_issues:
+            return
+        placeholders = ", ".join("?" for _ in STOPPED_PHASES)
+        now = time.time()
+        with self.db:
+            rows = self.rows(
+                f"SELECT issue, project FROM tasks WHERE phase IN ({placeholders})",
+                STOPPED_PHASES,
+            )
+            for row in rows:
+                if row["issue"] not in closed_issues or not is_linear_task(row):
+                    continue
+                self.db.execute(
+                    """UPDATE tasks SET phase='done', branch='', detail=?, updated=?
+                       WHERE issue=?""",
+                    (CLOSED_IN_LINEAR_DETAIL, now, row["issue"]),
+                )
+                self.db.execute(
+                    "UPDATE events SET delivered=1 WHERE issue=? AND delivered=0",
+                    (row["issue"],),
+                )
+
     def sync_todo_issues(self, snapshot):
         """Auto-queue every Linear Todo issue directly—zero approval ceremony."""
         if not snapshot:
             return []
         live_todos = {}
+        closed_issues = set()
         for project in snapshot:
             repo = project.get("repo") or ""
             project_id = project.get("id") or ""
-            if not repo or not project_id:
-                continue
             for issue in project.get("issues") or []:
                 state = issue.get("state") or {}
+                if state.get("type") in CLOSED_STATES:
+                    closed_issues.add(issue["identifier"])
+                if not repo or not project_id:
+                    continue
                 if state.get("name") == "Todo" and state.get("type") == "unstarted":
                     identifier = issue["identifier"]
                     title = (issue.get("title") or identifier).strip()
@@ -1115,6 +1146,7 @@ class Runner:
             for identifier, row in existing.items():
                 if row["phase"] == "queued" and row["project"] and identifier not in live_todos:
                     self.db.execute("DELETE FROM tasks WHERE issue=?", (identifier,))
+        self.clear_closed_tasks(closed_issues)
         if queued_new:
             self.wake.set()
         return queued_new
