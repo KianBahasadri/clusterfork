@@ -346,6 +346,8 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 .plan { margin-top: 8px; padding: 12px; background: var(--canvas); font-size: .85rem; }
 .plan th, .plan td { overflow-wrap: normal; }
 .plan-proposal-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; }
+.pending-plan-actions { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.pending-plan-actions .plan-proposal-actions { margin-top: 0; }
 .plan-accept-button { background: var(--action-primary); border-color: transparent; font-weight: 500; }
 .plan-accept-button:hover:not(:disabled) { background: var(--action-primary-hover); }
 .plan-accept-button:disabled { opacity: .65; cursor: default; }

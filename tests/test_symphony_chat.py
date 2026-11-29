@@ -2212,28 +2212,46 @@ class ChatBrowserTests(unittest.TestCase):
                  meta: {kind: "plan_proposal", issue: "KIAN-50", title: "Accept card", planHash: hash1}},
                 {id: 2, role: "system", text: "Proposed plan v2", images: [], repo: "owner/a",
                  meta: {kind: "plan_proposal", issue: "KIAN-50", title: "Accept card", planHash: hash2}},
+                {id: 3, role: "assistant", text: "Follow-up after the plan.", html: "<p>Follow-up after the plan.</p>",
+                 images: [], repo: "owner/a"},
               ],
               busy: false, canInterrupt: false, stream: "", streamHtml: "", tasks: [],
               signedIn: true, login: null, paused: "", view: "proj-a", repo: "owner/a",
-              repoActivity: {"owner/a": 2}, coordinator: {}, issueError: "",
+              repoActivity: {"owner/a": 3}, coordinator: {}, issueError: "",
               updateAvailable: false, draining: false, projects, issueRevision: "rev-approve",
             })};
           };
         }""", {"hash1": hash1, "hash2": hash2})
         self.page.evaluate("async () => { await poll(); flushChat(); }")
         self.page.locator("#backlog .plan-accept-button").wait_for(state="attached", timeout=2000)
-        # Inline error retains active Accept button; clicking again succeeds and marks Approved.
-        latest_btn = self.page.locator("#messages .plan-accept-button").nth(1)
-        latest_btn.click()
+        pending_btn = self.page.locator("#pending-plan-actions .plan-accept-button")
+        pending_btn.wait_for(state="visible", timeout=2000)
+        inline_btns = self.page.locator("#messages .plan-accept-button")
+        self.assertEqual(inline_btns.nth(0).text_content(), "Superseded")
+        self.assertTrue(inline_btns.nth(0).is_disabled())
+        self.assertEqual(inline_btns.nth(1).text_content(), "Accept plan for KIAN-50")
+        self.assertEqual(self.page.locator("#backlog .plan-accept-button").text_content(), "Accept plan for KIAN-50")
+        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50")
+        # The trailing button shares errors with the inline button and retries after a failure.
+        pending_btn.click()
         self.page.wait_for_function(
             "document.querySelectorAll('#messages .plan-accept-error')[1].textContent.includes('Plan hash changed.')")
-        self.assertFalse(latest_btn.is_disabled())
-        latest_btn.click()
+        self.page.wait_for_function(
+            "document.querySelector('#pending-plan-actions .plan-accept-error').textContent.includes('Plan hash changed.')")
+        self.assertFalse(pending_btn.is_disabled())
+        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50")
+        pending_btn.click()
         self.page.wait_for_function(
             "document.querySelectorAll('#messages .plan-accept-button')[1].textContent === 'Approved'")
-        self.assertEqual(self.page.locator("#messages .plan-accept-button").nth(0).text_content(), "Approved")
+        self.assertEqual(inline_btns.nth(0).text_content(), "Approved")
         self.assertEqual(self.page.locator("#backlog .plan-accept-button").text_content(), "Approved")
         self.assertTrue(self.page.locator("#backlog .plan-accept-button").is_disabled())
+        self.assertTrue(self.page.locator("#pending-plan-actions").is_hidden())
+        self.assertEqual(self.page.locator("#pending-plan-actions .plan-accept-button").count(), 0)
+        self.assertEqual(self.page.evaluate("window.__approveCalls"), [
+            {"issue": "KIAN-50", "planHash": hash2},
+            {"issue": "KIAN-50", "planHash": hash2},
+        ])
 
     def test_repo_prompt_buttons_render_per_repo_and_prepend_on_submit(self):
         self.page.evaluate("""() => {

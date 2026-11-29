@@ -643,13 +643,246 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         res = json.loads(run.stdout)
         self.assertEqual(res["before"], [
             {"text": "Superseded", "disabled": True, "state": "superseded"},
-            {"text": "Accept", "disabled": False, "state": "active"},
+            {"text": "Accept plan for KIAN-1", "disabled": False, "state": "active"},
         ])
         self.assertEqual(res["after"], [
             {"text": "Approved", "disabled": True, "state": "approved"},
             {"text": "Approved", "disabled": True, "state": "approved"},
         ])
         self.assertEqual(res["approved"], [{"issue": "KIAN-1", "planHash": "2" * 64}])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_pending_plan_actions_follow_latest_planning_turn(self):
+        app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+const makeNode = (tag = "div", id = "") => {
+  const node = {
+    tag, id, textContent: "", innerHTML: "", value: "", hidden: false, disabled: false, open: false,
+    dataset: {}, style: {setProperty() {}}, listeners: {}, children: [],
+    classList: {add() {}, remove() {}},
+    addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, focus() {},
+    contains() { return false; },
+    closest() { return makeNode("aside"); },
+    append(...items) { this.children.push(...items); },
+    prepend(...items) { this.children.unshift(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) return c;
+        const nested = c.querySelector?.(sel);
+        if (nested) return nested;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const out = [];
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) out.push(c);
+        if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+      }
+      return out;
+    },
+  };
+  return node;
+};
+const doc = {
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  querySelector() { return this.getElementById("main"); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const fetch = async () => ({ok: true, json: async () => ({})});
+const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+const pendingSnapshot = () => {
+  const box = doc.getElementById("pending-plan-actions");
+  return {
+    hidden: box.hidden,
+    labels: box.children.map((child) => child.querySelector(".plan-accept-button")?.textContent || ""),
+  };
+};
+const inlineLabels = () => doc.getElementById("messages").querySelectorAll(".plan-accept-button")
+  .map((button) => button.textContent);
+(async () => {
+  const run = (code) => vm.runInContext(code, ctx);
+  const hash1 = "1".repeat(64);
+  const hash2 = "2".repeat(64);
+  const hash3 = "3".repeat(64);
+  run(`resetChatView("owner/a");
+    approvedPlans.clear(); approvingPlans.clear(); proposalErrors.clear(); tasks = [];
+    insertMessage({id: 1, role: "user", text: "Plan both issues."});
+    insertMessage({id: 2, role: "system", text: "Plan A", meta: {kind: "plan_proposal", issue: "KIAN-1", title: "A", planHash: "${hash1}"}});
+    syncApproveButtons();`);
+  const proposalLast = pendingSnapshot();
+  run(`insertMessage({id: 3, role: "system", text: "Plan B", meta: {kind: "plan_proposal", issue: "KIAN-2", title: "B", planHash: "${hash2}"}});
+    insertMessage({id: 4, role: "assistant", text: "Both plans ready.", html: "<p>Both plans ready.</p>"});
+    syncApproveButtons();`);
+  const sameTurn = pendingSnapshot();
+  run(`insertMessage({id: 5, role: "user", text: "Plan only KIAN-1 again."});
+    insertMessage({id: 6, role: "system", text: "Plan A v2", meta: {kind: "plan_proposal", issue: "KIAN-1", title: "A", planHash: "${hash3}"}});
+    insertMessage({id: 7, role: "assistant", text: "Updated KIAN-1.", html: "<p>Updated KIAN-1.</p>"});
+    syncApproveButtons();`);
+  const nextTurn = pendingSnapshot();
+  console.log(JSON.stringify({proposalLast, sameTurn, nextTurn, inline: inlineLabels()}));
+})();
+"""
+        panes = Path(__file__).resolve().parents[1] / "symphony/web/panes.js"
+        run = subprocess.run(["node", "-e", probe, str(panes), str(app)], text=True, capture_output=True, check=False, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertEqual(res["proposalLast"], {"hidden": True, "labels": []})
+        self.assertEqual(res["sameTurn"], {
+            "hidden": False,
+            "labels": ["Accept plan for KIAN-1", "Accept plan for KIAN-2"],
+        })
+        self.assertEqual(res["nextTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1"]})
+        self.assertEqual(res["inline"], ["Superseded", "Accept plan for KIAN-2", "Accept plan for KIAN-1"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
+    def test_pending_plan_actions_approve_shared_state_and_clear_on_reset(self):
+        app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
+        probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const nodes = new Map();
+const makeNode = (tag = "div", id = "") => {
+  const node = {
+    tag, id, textContent: "", innerHTML: "", value: "", hidden: false, disabled: false, open: false,
+    dataset: {}, style: {setProperty() {}}, listeners: {}, children: [],
+    classList: {add() {}, remove() {}},
+    addEventListener(t, h) { (this.listeners[t] ||= []).push(h); },
+    setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, focus() {},
+    contains() { return false; },
+    closest() { return makeNode("aside"); },
+    append(...items) { this.children.push(...items); },
+    prepend(...items) { this.children.unshift(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) return c;
+        const nested = c.querySelector?.(sel);
+        if (nested) return nested;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const out = [];
+      for (const c of this.children) {
+        if (!c || typeof c !== "object") continue;
+        if (cls && String(c.className || "").split(/\s+/).includes(cls)) out.push(c);
+        if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+      }
+      return out;
+    },
+  };
+  return node;
+};
+const doc = {
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, makeNode("div", id));
+    return nodes.get(id);
+  },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  querySelector() { return this.getElementById("main"); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const approved = [];
+const fetch = async (path, options = {}) => {
+  if (path === "/api/approve") {
+    approved.push(JSON.parse(options.body));
+    return {ok: true, json: async () => ({approved: "KIAN-1", repo: "owner/a"})};
+  }
+  return {ok: true, json: async () => ({})};
+};
+const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+const pendingSnapshot = () => {
+  const box = doc.getElementById("pending-plan-actions");
+  return {
+    hidden: box.hidden,
+    children: box.children.length,
+    labels: box.children.map((child) => child.querySelector(".plan-accept-button")?.textContent || ""),
+  };
+};
+const inlineLabels = () => doc.getElementById("messages").querySelectorAll(".plan-accept-button")
+  .map((button) => button.textContent);
+(async () => {
+  const run = (code) => vm.runInContext(code, ctx);
+  const hash1 = "1".repeat(64);
+  const hash2 = "2".repeat(64);
+  run(`resetChatView("owner/a");
+    approvedPlans.clear(); approvingPlans.clear(); proposalErrors.clear(); tasks = [];
+    insertMessage({id: 1, role: "user", text: "Plan please."});
+    insertMessage({id: 2, role: "system", text: "Plan v1", meta: {kind: "plan_proposal", issue: "KIAN-1", title: "One", planHash: "${hash1}"}});
+    insertMessage({id: 3, role: "system", text: "Plan v2", meta: {kind: "plan_proposal", issue: "KIAN-1", title: "One", planHash: "${hash2}"}});
+    insertMessage({id: 4, role: "assistant", text: "Here is the plan.", html: "<p>Here is the plan.</p>"});
+    syncApproveButtons();`);
+  const before = {pending: pendingSnapshot(), inline: inlineLabels()};
+  const button = doc.getElementById("pending-plan-actions").querySelector(".plan-accept-button");
+  await button.listeners.click[0]();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const after = {
+    pending: pendingSnapshot(),
+    inline: inlineLabels(),
+    approved,
+    pendingPlanKey: vm.runInContext("pendingPlanKey", ctx),
+  };
+  run(`approvedPlans.clear(); approvingPlans.clear(); proposalErrors.clear(); tasks = [];
+    resetChatView("owner/a");
+    insertMessage({id: 1, role: "user", text: "Another plan."});
+    insertMessage({id: 2, role: "system", text: "Another", meta: {kind: "plan_proposal", issue: "KIAN-7", title: "Seven", planHash: "${hash1}"}});
+    insertMessage({id: 3, role: "assistant", text: "Follow-up.", html: "<p>Follow-up.</p>"});
+    syncApproveButtons();`);
+  const beforeReset = pendingSnapshot();
+  run('resetChatView("owner/a");');
+  const afterReset = {
+    pending: pendingSnapshot(),
+    pendingPlanKey: vm.runInContext("pendingPlanKey", ctx),
+  };
+  console.log(JSON.stringify({before, after, beforeReset, afterReset}));
+})();
+"""
+        panes = Path(__file__).resolve().parents[1] / "symphony/web/panes.js"
+        run = subprocess.run(["node", "-e", probe, str(panes), str(app)], text=True, capture_output=True, check=False, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        self.assertEqual(res["before"], {
+            "pending": {"hidden": False, "children": 1, "labels": ["Accept plan for KIAN-1"]},
+            "inline": ["Superseded", "Accept plan for KIAN-1"],
+        })
+        self.assertEqual(res["after"], {
+            "pending": {"hidden": True, "children": 0, "labels": []},
+            "inline": ["Approved", "Approved"],
+            "approved": [{"issue": "KIAN-1", "planHash": "2" * 64}],
+            "pendingPlanKey": "",
+        })
+        self.assertEqual(res["beforeReset"], {
+            "hidden": False, "children": 1, "labels": ["Accept plan for KIAN-7"],
+        })
+        self.assertEqual(res["afterReset"], {
+            "pending": {"hidden": True, "children": 0, "labels": []},
+            "pendingPlanKey": "",
+        })
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_repo_prompt_buttons_attach_toggle_prepend_and_send(self):

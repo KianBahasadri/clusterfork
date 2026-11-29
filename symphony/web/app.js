@@ -13,6 +13,7 @@ let backlogCollapsed = false;
 let queueCollapsed = false;
 const messages = byId("messages");
 const queuedMessagesEl = byId("queued-messages");
+const pendingPlanActionsEl = byId("pending-plan-actions");
 const chatLog = byId("chat-log");
 const composer = byId("composer");
 const messageField = byId("message");
@@ -145,6 +146,7 @@ let pendingMessageIds = new Set();
 let shownMessageIds = new Set();
 let queuedMessages = [];
 let renderedQueuedKey = "";
+let pendingPlanKey = "";
 let chatFrame = null;
 const chatScroll = new Map();
 let pendingChatScrollRepo = null;
@@ -706,7 +708,7 @@ function renderIssue(issue, today) {
         const key = "card:" + issue.identifier + ":" + issue.planHash;
         const alreadyApproved = approvedPlans.has(issue.identifier);
         const busy = approvingPlans.has(key);
-        accept.textContent = alreadyApproved ? "Approved" : busy ? "Approving…" : "Accept";
+        accept.textContent = alreadyApproved ? "Approved" : busy ? "Approving…" : acceptPlanLabel(issue.identifier);
         accept.disabled = alreadyApproved || busy;
         accept.dataset.state = alreadyApproved ? "approved" : busy ? "pending" : "active";
         accept.addEventListener("click", () => acceptPlan(issue.identifier, issue.planHash, key));
@@ -746,9 +748,82 @@ async function acceptPlan(issueId, planHash, errorKey) {
   }
 }
 
+function acceptPlanLabel(issueId) {
+  return issueId ? "Accept plan for " + issueId : "Accept";
+}
+
+function renderPendingPlanActions(containers, latestByIssue) {
+  if (!pendingPlanActionsEl) return;
+  let latestProposalId = 0;
+  for (const box of containers) {
+    const msgId = Number(box.dataset.messageId) || 0;
+    if (msgId > latestProposalId) latestProposalId = msgId;
+  }
+  let turnStartId = 0;
+  const children = [...(messages.children || [])];
+  for (const node of children) {
+    if (node.dataset?.role !== "user") continue;
+    const msgId = Number(node.dataset?.messageId) || 0;
+    if (msgId < latestProposalId && msgId > turnStartId) turnStartId = msgId;
+  }
+  const lastChild = children[children.length - 1];
+  const lastId = Number(lastChild?.dataset?.messageId) || 0;
+  const hasAfterChat = Boolean(renderedStream || renderedActivityKey) || queuedMessages.length > 0;
+  const pending = containers
+    .filter((box) => {
+      const issue = box.dataset.issue || "";
+      const msgId = Number(box.dataset.messageId) || 0;
+      if (!issue || !msgId || !box.dataset.planHash) return false;
+      if (msgId !== latestByIssue.get(issue) || msgId <= turnStartId) return false;
+      const recorded = approvedPlans.has(issue) || tasks.some((item) => item.issue === issue);
+      if (recorded) return false;
+      return lastId > msgId || hasAfterChat;
+    })
+    .sort((a, b) => (Number(a.dataset.messageId) || 0) - (Number(b.dataset.messageId) || 0));
+  if (!pending.length) {
+    pendingPlanActionsEl.hidden = true;
+    pendingPlanActionsEl.replaceChildren?.();
+    pendingPlanKey = "";
+    return;
+  }
+  const signature = pending.map((box) => {
+    const msgId = Number(box.dataset.messageId) || 0;
+    const key = "chat:" + msgId;
+    return [
+      box.dataset.issue || "",
+      msgId,
+      box.dataset.planHash || "",
+      approvingPlans.has(key) ? 1 : 0,
+      proposalErrors.get(key) || "",
+    ];
+  });
+  const nextKey = JSON.stringify(signature);
+  pendingPlanActionsEl.hidden = false;
+  if (nextKey === pendingPlanKey) return;
+  pendingPlanKey = nextKey;
+  const nodes = pending.map((box) => {
+    const issue = box.dataset.issue || "";
+    const planHash = box.dataset.planHash || "";
+    const msgId = Number(box.dataset.messageId) || 0;
+    const key = "chat:" + msgId;
+    const busy = approvingPlans.has(key);
+    const actions = element("div", "", "plan-proposal-actions");
+    const accept = element("button", busy ? "Approving…" : acceptPlanLabel(issue), "plan-accept-button");
+    accept.type = "button";
+    accept.disabled = busy;
+    accept.dataset.state = busy ? "pending" : "active";
+    accept.addEventListener("click", () => acceptPlan(issue, planHash, key));
+    const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
+    err.setAttribute("role", "status");
+    err.hidden = !proposalErrors.has(key);
+    actions.append(accept, err);
+    return actions;
+  });
+  pendingPlanActionsEl.replaceChildren(...nodes);
+}
+
 function syncApproveButtons() {
   const containers = [...(messages.querySelectorAll?.(".plan-proposal-actions") || [])];
-  if (!containers.length) return;
   const latestByIssue = new Map();
   for (const box of containers) {
     const issue = box.dataset.issue || "";
@@ -766,7 +841,7 @@ function syncApproveButtons() {
     const recorded = approvedPlans.has(issue) || tasks.some((item) => item.issue === issue);
     const superseded = !recorded && msgId !== latestByIssue.get(issue);
     const busy = approvingPlans.has(key);
-    button.textContent = recorded ? "Approved" : superseded ? "Superseded" : busy ? "Approving…" : "Accept";
+    button.textContent = recorded ? "Approved" : superseded ? "Superseded" : busy ? "Approving…" : acceptPlanLabel(issue);
     button.disabled = recorded || superseded || busy;
     button.dataset.state = recorded ? "approved" : superseded ? "superseded" : busy ? "pending" : "active";
     if (recorded || superseded) proposalErrors.delete(key);
@@ -778,6 +853,7 @@ function syncApproveButtons() {
       button.addEventListener("click", () => acceptPlan(issue, planHash, key));
     }
   }
+  renderPendingPlanActions(containers, latestByIssue);
 }
 
 async function proposePlan(issue, button) {
@@ -1127,6 +1203,11 @@ function resetChatView(repo) {
   clearDiagramPanel(false);
   messages.replaceChildren();
   queuedMessagesEl?.replaceChildren?.();
+  if (pendingPlanActionsEl) {
+    pendingPlanActionsEl.replaceChildren?.();
+    pendingPlanActionsEl.hidden = true;
+  }
+  pendingPlanKey = "";
   updateStream("", "", []);
   byId("welcome").hidden = false;
   following = !chatScroll.has(repo);
@@ -1527,6 +1608,7 @@ function createMessage(item) {
   const role = item.role;
   const label = {user: "You", assistant: "Coordinator", system: "Symphony", worker: "Worker"};
   const entry = element("article", "", "message " + role);
+  entry.dataset.role = role;
   if (Number.isFinite(Number(item.id))) entry.dataset.messageId = String(item.id);
   const heading = element("h2", label[role] || "Symphony");
   const compaction = item.meta?.kind === "compaction"
@@ -1561,7 +1643,7 @@ function createMessage(item) {
     actions.dataset.issue = item.meta.issue;
     actions.dataset.planHash = item.meta.planHash;
     actions.dataset.messageId = String(item.id || 0);
-    const accept = element("button", "Accept", "plan-accept-button");
+    const accept = element("button", acceptPlanLabel(item.meta.issue), "plan-accept-button");
     accept.type = "button";
     const err = element("p", "", "plan-accept-error");
     err.setAttribute("role", "status");
@@ -1726,6 +1808,7 @@ function flushChat() {
     pendingStream = null;
     updateStream(next.text, next.html, next.activity);
   }
+  syncApproveButtons();
   byId("welcome").hidden = shownMessageIds.size > 0 || queuedMessages.length > 0 || streamActivity.length > 0 || Boolean(stream);
   if (pendingChatScrollRepo !== null && pendingChatScrollRepo === selectedRepo) {
     const target = pendingChatScrollRepo;
