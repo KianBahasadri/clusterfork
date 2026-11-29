@@ -401,7 +401,9 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def git(cwd, *args):
-        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE, text=True).strip()
+        prefix = (["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"]
+                  if args and args[0] == "commit" else [])
+        return subprocess.check_output(["git", *prefix, *args], cwd=cwd, stderr=subprocess.PIPE, text=True).strip()
 
     def seed_agy_token(self, home=None, *, email="kian@example.test"):
         target = (home or self.home) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
@@ -576,13 +578,16 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["repo"], "owner/second")
         self.assertEqual([item["type"] for item in saved["images"]], ["image/webp"])
 
+        app.repo_queues.clear()
         first = await app.submit({"project": "beta", "text": "Repeat"})
+        app.repo_queues.clear()
         second = await app.submit({"project": "beta", "text": "Repeat"})
         self.assertNotEqual(first["message"]["id"], second["message"]["id"])
         state = await app.state(0)
         self.assertEqual([message["id"] for message in state["messages"]],
                          [saved["id"], first["message"]["id"], second["message"]["id"]])
 
+        app.repo_queues.clear()
         image_only = await app.submit({"project": "beta", "images": [image_payload(PNG)]})
         self.assertEqual(image_only["message"]["text"], "")
         self.assertEqual([item["type"] for item in image_only["message"]["images"]], ["image/png"])
@@ -612,7 +617,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
                     image_payload(WEBP, "image/webp")]
         accepted = await app.submit({"text": "Screenshot", "images": payloads})
 
-        repo, text, message, images = app.messages.popleft()
+        entry = app.queue_for("").popleft()
+        repo, text, message, images = entry["repo"], entry["text"], entry["message"], entry["images"]
         self.assertEqual((repo, text, message), ("", "Screenshot", "Screenshot"))
         self.assertEqual([image["type"] for image in images],
                          ["image/png", "image/jpeg", "image/webp"])
@@ -675,7 +681,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.runner.save_setting("view", "project")
         await app.submit({"project": "beta", "text": "Use this mockup.",
                           "images": [image_payload(WEBP, "image/webp")]})
-        repo, text, message, images = app.messages.popleft()
+        entry = app.queue_for("owner/second").popleft()
+        repo, text, message, images = entry["repo"], entry["text"], entry["message"], entry["images"]
         self.assertEqual((repo, text, message), ("owner/second", "Use this mockup.", "Use this mockup."))
         self.assertEqual(images[0]["type"], "image/webp")
         self.assertEqual(app.runner.setting("view"), "beta")
@@ -842,7 +849,10 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("--conversation", calls[0]["args"])
         prompt_arg = calls[0]["args"][calls[0]["args"].index("--print") + 1]
         self.assertIn(str(self.runner.chat_image_path(name)), prompt_arg)
-        self.assertEqual(calls[0]["dbus"], f"unix:path={self.home}/.no-dbus")
+        self.assertEqual(
+            calls[0]["dbus"],
+            f"unix:path={app.coordinator.account_home(app.coordinator.active_account)}/.no-dbus",
+        )
         usage = self.runner.rows("SELECT * FROM token_usage WHERE source='coordinator'")
         self.assertEqual((usage[0]["input_tokens"], usage[0]["output_tokens"], usage[0]["total_tokens"]), (250, 40, 290))
 
@@ -925,15 +935,14 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         agy.rate_limits = {"5h": {"left": 0, "resetsAt": future},
                            "other5h": {"left": 80, "resetsAt": future}}
         self.assertFalse(agy.rotate_account("claude-sonnet-5-5-high"))
-        agy.account_users = 1
-        self.assertFalse(agy.rotate_account())
-        with self.assertRaises(BusyError):
-            await app.update_config({"action": "antigravity_select_account", "accountId": third})
-        with self.assertRaises(BusyError):
-            await agy.login()
+        agy._begin_account_use(first)
+        # Per-account isolation lets selecting/adding accounts proceed while active account removal waits.
         with self.assertRaises(BusyError):
             await agy.logout()
-        agy.account_users = 0
+        agy.select_account(third)
+        self.assertEqual(agy.active_account, third)
+        agy.select_account(first)
+        agy._end_account_use(first)
         self.assertTrue(agy.rotate_account())
         self.assertEqual(agy.active_account, third)
 
@@ -948,6 +957,121 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         restarted.accounts[first]["limits"]["5h"]["resetsAt"] = time.time() - 1
         self.assertTrue(restarted.rotate_account())
         self.assertEqual(restarted.active_account, first)
+
+    async def test_antigravity_account_names_persist_validate_and_alternate_new_sessions(self):
+        self.seed_agy_token()
+        app = self.app()
+        agy = app.coordinator
+        await agy.connect()
+        first = agy.active_account
+        second = await self.add_agy_account(agy, "second@example.test")
+
+        # Fallback label before custom names are set.
+        self.assertEqual(agy.account_label(first), "kian@example.test")
+        self.assertEqual(agy.account_label(second), "second@example.test")
+
+        # Rename both accounts via config endpoint; stored in SQLite settings, not credential files.
+        cfg = await app.update_config({"action": "antigravity_rename_account", "accountId": first, "name": "  Work  "})
+        self.assertEqual(next(a for a in cfg["antigravity"]["accounts"] if a["id"] == first)["label"], "Work")
+        await app.update_config({"action": "antigravity_rename_account", "accountId": second, "name": "Personal"})
+        self.assertNotIn("Work", agy.accounts_path.read_text(encoding="utf-8"))
+        self.assertNotIn("Work", agy.token_path.read_text(encoding="utf-8"))
+
+        # Validation rejects empty, too-long, control chars, and case-insensitive duplicates.
+        for bad_name, pattern in [
+            ("", "1 and 40"),
+            ("   ", "1 and 40"),
+            ("x" * 41, "1 and 40"),
+            ("bad\nname", "1 and 40"),
+            ("work", "already in use"),
+            ("kian@example.test", "already in use"),
+        ]:
+            with self.subTest(name=bad_name), self.assertRaisesRegex(ValueError, pattern):
+                await app.update_config({"action": "antigravity_rename_account", "accountId": second, "name": bad_name})
+
+        # Custom names survive restart.
+        restarted = Antigravity(self.runner, app.tool, home_dir=self.home)
+        await restarted.connect()
+        self.assertEqual(restarted.account_label(first), "Work")
+        self.assertEqual(restarted.account_label(second), "Personal")
+
+        # New sessions alternate through saved accounts and show the custom name in status().
+        restarted.select_account(first)
+        second_repo = "owner/second"
+        self.add_repo(second_repo)
+        (self.root / "agy-calls.jsonl").unlink(missing_ok=True)
+        await restarted.respond(REPO, "Hello repo 1", self.repo)
+        self.assertEqual(restarted.status(REPO)["account"], "Work")
+        await restarted.respond(second_repo, "Hello repo 2", self.runner.repo_dir(second_repo))
+        self.assertEqual(restarted.status(second_repo)["account"], "Personal")
+
+        # /new alternates the repo's session to the next account immediately.
+        await restarted.new_session(REPO)
+        self.assertEqual(restarted.status(REPO)["account"], "Work")
+        await restarted.new_session(REPO)
+        self.assertEqual(restarted.status(REPO)["account"], "Personal")
+        await restarted.respond(REPO, "Hello new session", self.repo)
+        calls = [json.loads(line) for line in (self.root / "agy-calls.jsonl").read_text().splitlines()]
+        self.assertEqual([c["account"] for c in calls], ["kian@example.test", "second@example.test", "second@example.test"])
+
+        # Removing an account cleans up its stored display name.
+        restarted.select_account(second)
+        await restarted.logout()
+        self.assertNotIn(second, restarted.account_names())
+
+    async def test_unlimited_concurrent_coordinators_and_workers(self):
+        self.seed_agy_token()
+        app = self.app()
+        await app.coordinator.connect()
+        second_repo = "owner/second"
+        self.add_repo(second_repo)
+        app.repos[REPO] = [{"id": "project", "name": "Fixture"}]
+        app.repos[second_repo] = [{"id": "beta", "name": "Beta"}]
+
+        # 1. Two repositories run coordinator turns simultaneously in parallel.
+        started = {REPO: asyncio.Event(), second_repo: asyncio.Event()}
+        release = asyncio.Event()
+
+        async def parallel_respond(repo, text, cwd, attachments=()):
+            app.coordinator.turns[repo] = f"turn-{repo}"
+            started[repo].set()
+            await asyncio.wait_for(release.wait(), 5)
+            app.coordinator.turns.pop(repo, None)
+            self.runner.chat("assistant", f"Done {repo}", repo=repo)
+            return "completed"
+
+        pump = asyncio.create_task(app.pump())
+        try:
+            with patch.object(app.coordinator, "respond", side_effect=parallel_respond):
+                await app.submit({"project": "project", "text": "Hi A"})
+                await app.submit({"project": "beta", "text": "Hi B"})
+                await asyncio.wait_for(asyncio.gather(started[REPO].wait(), started[second_repo].wait()), 5)
+                mid = await app.state(0, project="project")
+                self.assertEqual(mid["workByRepo"].get(REPO), "working")
+                self.assertEqual(mid["workByRepo"].get(second_repo), "working")
+                release.set()
+                async with asyncio.timeout(5):
+                    while app.any_busy() or app.any_queued():
+                        await asyncio.sleep(0.01)
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+
+        # 2. More than 3 workers (including multiple in the same repo) dispatch simultaneously without a cap.
+        for i in range(4):
+            self.runner.enqueue_adhoc(REPO, f"Task A{i}")
+        self.runner.enqueue_adhoc(second_repo, "Task B1")
+        started_workers = []
+
+        async def fake_worker(issue):
+            started_workers.append(issue)
+            self.runner.change(issue, phase="done")
+
+        with patch.object(self.runner, "run_worker", side_effect=fake_worker):
+            dispatched = await self.runner.dispatch_queued()
+        self.assertEqual(len(dispatched), 5)
+        await asyncio.gather(*list(self.runner.jobs))
+        self.assertEqual(len(started_workers), 5)
 
     async def test_antigravity_quota_response_cannot_cross_account_switches(self):
         self.seed_agy_token()
@@ -1048,9 +1172,10 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(agy.run_escalation_worker(issue, REPO, "Worker task", self.repo, BytesIO(), timeout=5))
             try:
                 await asyncio.wait_for(entered.wait(), 3)
-                with self.assertRaises(BusyError):
-                    agy.select_account(first)
                 self.assertTrue(agy.accounts_busy())
+                # Switching default account still works; removing the in-use account is refused.
+                agy.select_account(first)
+                self.assertEqual(agy.active_account, first)
             finally:
                 release.set()
                 await asyncio.wait_for(task, 5)
@@ -1123,7 +1248,9 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
                 poll = asyncio.create_task(agy.poll_status())
                 await asyncio.wait_for(polled.wait(), 3)
                 self.assertTrue(agy.login_pending)
-                self.assertEqual(agy._read_token_data()["email"], "second@example.test")
+                login_token = agy.login_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+                self.assertEqual(agy._read_token_data(login_token)["email"], "second@example.test")
+                self.assertEqual(agy._read_token_data()["email"], "kian@example.test")
             finally:
                 release.set()
                 await asyncio.wait_for(completing, 5)
@@ -1346,7 +1473,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
     async def test_compact_reports_queued_and_running_status(self):
         app = self.app()
         app.repos[REPO] = [{"id": "project", "name": "Fixture"}]
-        app.busy = True
+        app.busy_repos.add(REPO)
         app.coordinator.turns[REPO] = "turn-1"
 
         await app.submit({"project": "project", "text": "/compact"})
@@ -1354,8 +1481,8 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queued_state["compacting"], "queued")
         self.assertEqual([item["text"] for item in queued_state["queuedMessages"]], ["/compact"])
 
-        app.messages.clear()
-        app.busy = False
+        app.repo_queues.clear()
+        app.busy_repos.clear()
         app.coordinator.turns.clear()
         started = asyncio.Event()
         release = asyncio.Event()
@@ -2072,12 +2199,10 @@ else:
 
         with patch("symphony.runner.ci_runs", AsyncMock(return_value=[
                 {"path": ".github/workflows/test.yml", "status": "completed", "conclusion": "success"}])):
-            # Sequential per-repo lock dispatches only ADHOC-1 first.
-            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1"])
+            # Both ad-hoc tasks dispatch concurrently and publish cleanly via per-repo serialization.
+            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1", "ADHOC-2"])
             self.assertEqual(await self.runner.dispatch_queued(), [])
             await self.phase("done", issue="ADHOC-1")
-            # Now ADHOC-2 dispatches cleanly!
-            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-2"])
             await self.phase("done", issue="ADHOC-2")
 
         self.assertEqual(self.linear.state_calls, [])
@@ -2248,7 +2373,6 @@ else:
         app = self.app()
         await app.coordinator.connect()
         self.runner.enqueue_adhoc(REPO, "Failing task")
-        self.runner.enqueue_adhoc(REPO, "Next healthy task")
 
         with patch.dict(os.environ, {"FIXTURE_CHECKS_FAIL": "1", "FIXTURE_ESC_FAIL": "1"}):
             self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1"])
@@ -2260,7 +2384,8 @@ else:
         self.assertEqual(self.git(self.remote, "show", "symphony/parked-ADHOC-1:verified.txt"), "Escalated")
         self.assertFalse(self.runner.worktree("ADHOC-1").exists())
 
-        # Parked task releases the repo lock so ADHOC-2 dispatches and ships cleanly!
+        # Parked task does not block subsequent tasks from dispatching and shipping cleanly!
+        self.runner.enqueue_adhoc(REPO, "Next healthy task")
         with patch("symphony.runner.ci_runs", AsyncMock(return_value=[
                 {"path": ".github/workflows/test.yml", "status": "completed", "conclusion": "success"}])):
             self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-2"])

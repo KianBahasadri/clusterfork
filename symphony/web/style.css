@@ -554,6 +554,7 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 #coordinator-status span { white-space: nowrap; }
 #coordinator-status span + span::before { content: "·"; margin-inline: 6px; color: var(--muted); }
 #status-model { color: var(--ink-strong); font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
+#status-account { color: var(--ink); font-weight: 500; }
 #coordinator-status [data-level="caution"] { color: var(--caution); }
 #coordinator-status [data-level="danger"], #request-error { color: var(--danger); }
 #interrupt { min-height: 28px; padding: 2px 8px; }
@@ -708,6 +709,9 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   color: var(--ink);
   font: 14px/1.4 var(--mono);
 }
+.config-controls select:disabled,
+.config-controls input:disabled,
+.config-controls button:disabled { opacity: .55; cursor: not-allowed; }
 .config-details { margin-top: 4px; overflow-wrap: anywhere; }
 .config-login {
   margin-top: 8px;

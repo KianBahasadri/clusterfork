@@ -96,7 +96,11 @@ def render_metrics(app):
     _emit_family(lines, "symphony_coordinator_signed_in", "gauge",
                  "Whether the Antigravity coordinator is currently signed in (1) or signed out (0).",
                  [((), int(bool(getattr(coordinator, "account", ""))))])
-    busy = bool(app.busy or app.messages or (coordinator.any_turn() if hasattr(coordinator, "any_turn") else False))
+    busy = bool(
+        (app.any_busy() or app.any_queued()) if hasattr(app, "any_busy")
+        else (getattr(app, "busy", False) or getattr(app, "messages", False))
+        or (coordinator.any_turn() if hasattr(coordinator, "any_turn") else False)
+    )
     _emit_family(lines, "symphony_coordinator_busy", "gauge",
                  "Whether a coordinator turn or queued coordinator message is active (1) or idle (0).",
                  [((), int(busy))])

@@ -1,4 +1,4 @@
-"""One SQLite ledger, sequential per-repo queue, and 2-tier Flash -> Antigravity auto-escalation."""
+"""One SQLite ledger, unlimited concurrent workers, and 2-tier Flash -> Antigravity auto-escalation."""
 
 import asyncio
 from contextlib import suppress
@@ -19,7 +19,6 @@ from .services import (
 )
 
 
-WORKER_LIMIT = 3
 FLASH_TIMEOUT_SECONDS = 30 * 60
 ESCALATION_TIMEOUT_SECONDS = 1200
 NOTES_LINES = 120
@@ -86,7 +85,8 @@ CREATE TABLE IF NOT EXISTS chat (
 );
 CREATE TABLE IF NOT EXISTS threads (
     repo TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
-    tools_hash TEXT NOT NULL, context_used INTEGER
+    tools_hash TEXT NOT NULL, context_used INTEGER,
+    account_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS repo_buttons (
@@ -294,6 +294,7 @@ class Runner:
         self._migrate_schema()
         self.jobs = set()
         self.cloning = {}
+        self.publish_locks = {}
         self.config_lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.issue_refresh = asyncio.Event()
@@ -303,10 +304,7 @@ class Runner:
     def _migrate_schema(self):
         with self.db:
             self.db.execute("DROP INDEX IF EXISTS repository_owner")
-            self.db.execute(
-                """CREATE UNIQUE INDEX IF NOT EXISTS repo_active_lock ON tasks(repo)
-                   WHERE phase IN ('working', 'publishing', 'ci', 'finishing')"""
-            )
+            self.db.execute("DROP INDEX IF EXISTS repo_active_lock")
             task_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tasks)")}
             for col, ddl in (
                 ("tier", "TEXT NOT NULL DEFAULT ''"),
@@ -317,6 +315,8 @@ class Runner:
             ):
                 if col not in task_cols:
                     self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+            if "account_id" not in {row["name"] for row in self.db.execute("PRAGMA table_info(threads)")}:
+                self.db.execute("ALTER TABLE threads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''")
             if "phase" not in {row["name"] for row in self.db.execute("PRAGMA table_info(events)")}:
                 self.db.execute("ALTER TABLE events ADD COLUMN phase TEXT NOT NULL DEFAULT ''")
             chat_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(chat)")}
@@ -605,7 +605,7 @@ class Runner:
 
     def thread(self, repo):
         row = self.db.execute(
-            "SELECT repo, thread_id, tools_hash, context_used FROM threads WHERE repo=?",
+            "SELECT repo, thread_id, tools_hash, context_used, account_id FROM threads WHERE repo=?",
             (repo,),
         ).fetchone()
         return dict(row) if row else None
@@ -617,12 +617,15 @@ class Runner:
         ).fetchone()
         return row["repo"] if row else None
 
-    def save_thread(self, repo, thread_id, tools_hash, context_used=None):
+    def save_thread(self, repo, thread_id, tools_hash, context_used=None, account_id=None):
+        if account_id is None:
+            existing = self.thread(repo)
+            account_id = (existing or {}).get("account_id", "")
         with self.db:
             self.db.execute(
-                """INSERT OR REPLACE INTO threads(repo, thread_id, tools_hash, context_used)
-                   VALUES (?,?,?,?)""",
-                (repo, thread_id, tools_hash, context_used),
+                """INSERT OR REPLACE INTO threads(repo, thread_id, tools_hash, context_used, account_id)
+                   VALUES (?,?,?,?,?)""",
+                (repo, thread_id, tools_hash, context_used, account_id or ""),
             )
 
     def save_thread_context(self, repo, context_used):
@@ -630,6 +633,13 @@ class Runner:
             self.db.execute(
                 "UPDATE threads SET context_used=? WHERE repo=?",
                 (context_used, repo),
+            )
+
+    def save_thread_account(self, repo, account_id):
+        with self.db:
+            self.db.execute(
+                "UPDATE threads SET account_id=? WHERE repo=?",
+                (account_id or "", repo),
             )
 
     def delete_thread(self, repo):
@@ -1063,11 +1073,6 @@ class Runner:
         dispatched = []
         for row in candidates:
             issue = row["issue"]
-            repo = row["repo"]
-            if self._workers_running() >= WORKER_LIMIT:
-                break
-            if self._repo_busy(repo):
-                continue
             full_plan = row["plan"]
             if is_linear_task(row):
                 try:
@@ -1093,8 +1098,6 @@ class Runner:
                     self.change(issue, detail=f"Could not move {issue} to In Progress: {error}")
                     continue
             async with self.config_lock:
-                if self._workers_running() >= WORKER_LIMIT or self._repo_busy(repo):
-                    continue
                 current = self.task(issue)
                 if current["phase"] != "queued":
                     continue
@@ -1160,18 +1163,20 @@ class Runner:
             parts.append(f"Tail of worker.log:\n{log_tail}")
         return "\n\n".join(parts)
 
-    async def _reset_worktree_clean(self, repo_path, worktree, issue):
-        await git(repo_path, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
-        base = await git(repo_path, "rev-parse", "origin/main")
-        if not worktree.exists():
-            worktree.parent.mkdir(parents=True, exist_ok=True)
-            branch = f"symphony/{issue}"
-            if await git(repo_path, "branch", "--list", branch):
-                await git(repo_path, "branch", "-D", branch)
-            await git(repo_path, "worktree", "add", "-b", branch, str(worktree), base)
-        else:
-            await git(worktree, "reset", "--hard", base)
-            await git(worktree, "clean", "-fdx")
+    async def _reset_worktree_clean(self, repo_path, worktree, issue, repo=None):
+        lock = self.cloning.setdefault(repo or str(repo_path), asyncio.Lock())
+        async with lock:
+            await git(repo_path, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+            base = await git(repo_path, "rev-parse", "origin/main")
+            if not worktree.exists():
+                worktree.parent.mkdir(parents=True, exist_ok=True)
+                branch = f"symphony/{issue}"
+                if await git(repo_path, "branch", "--list", branch):
+                    await git(repo_path, "branch", "-D", branch)
+                await git(repo_path, "worktree", "add", "-b", branch, str(worktree), base)
+            else:
+                await git(worktree, "reset", "--hard", base)
+                await git(worktree, "clean", "-fdx")
         return base
 
     async def park(self, issue, detail, *, trigger=None):
@@ -1198,10 +1203,11 @@ class Runner:
         if pushed_branch and worktree.exists():
             with suppress(RuntimeError, OSError):
                 repo = self.repo_dir(row["repo"])
-                await git(repo, "worktree", "remove", "--force", str(worktree))
-                local_branch = f"symphony/{issue}"
-                if await git(repo, "branch", "--list", local_branch):
-                    await git(repo, "branch", "-D", local_branch)
+                async with self.cloning.setdefault(row["repo"], asyncio.Lock()):
+                    await git(repo, "worktree", "remove", "--force", str(worktree))
+                    local_branch = f"symphony/{issue}"
+                    if await git(repo, "branch", "--list", local_branch):
+                        await git(repo, "branch", "-D", local_branch)
         self.finish_open_attempt(issue)
         self.close_open_execution(issue)
         self.record_execution(issue, "failure", started=time.time(), ended=time.time(), detail=detail)
@@ -1227,7 +1233,7 @@ class Runner:
                 (artifacts / name).unlink(missing_ok=True)
             self.mark_attempt_notes_ready(issue, attempt_id)
             repo_path = await self.checkout(row["repo"])
-            base = await self._reset_worktree_clean(repo_path, worktree, issue)
+            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"])
             self.change(issue, base=base, revision=None, workflows=None)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
             await self.park(issue, str(error))
@@ -1316,7 +1322,7 @@ class Runner:
                 (artifacts / name).unlink(missing_ok=True)
             self.mark_attempt_notes_ready(issue, esc_attempt_id)
             repo_path = await self.checkout(row["repo"])
-            base = await self._reset_worktree_clean(repo_path, worktree, issue)
+            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"])
             self.change(issue, base=base)
             self.open_execution(issue, "worker", detail=f"Tier-2 escalation ({ESCALATION_MODEL}) started.",
                                 data={"attempt": esc_attempt, "attemptId": esc_attempt_id, "tier": "agy"})
@@ -1404,68 +1410,69 @@ class Runner:
         self.change(issue, phase="publishing", pid=None, supersede=True)
         publication = self.open_execution(issue, "publication", detail="Publication started.")
         try:
-            cwd = self.worktree(issue)
-            artifacts = self.artifacts(issue)
-            base = row["base"]
-            await git(cwd, "add", "-A")
-            tree = await git(cwd, "write-tree")
-            if tree == await git(cwd, "rev-parse", f"{base}^{{tree}}"):
-                self.close_execution(publication, detail="No repository changes to publish.")
-                self.change(issue, phase="finishing")
-                return await self.finish(issue)
-
-            await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
-            remote_main = await git(cwd, "rev-parse", "origin/main")
-            if remote_main != base:
-                # Auto-rebase cleanly onto updated origin/main.
-                await git(cwd, "reset", "--soft", base)
-                await git(cwd, "add", "-A")
-                await git(cwd, "commit", "-m", f"WIP {issue}")
-                try:
-                    await git(cwd, "rebase", remote_main)
-                except RuntimeError as rebase_error:
-                    unmerged = []
-                    with suppress(RuntimeError):
-                        unmerged = [
-                            path for path in (await git(cwd, "diff", "--name-only", "--diff-filter=U")).splitlines()
-                            if path.strip()
-                        ]
-                    with suppress(RuntimeError):
-                        await git(cwd, "rebase", "--abort")
-                    with suppress(RuntimeError):
-                        await git(cwd, "reset", "--mixed", base)
-                    if unmerged:
-                        files = ", ".join(unmerged[:5])
-                        raise RuntimeError(f"Auto-rebase onto origin/main hit a merge conflict ({files}).") from None
-                    detail = str(rebase_error).strip() or "git rebase failed."
-                    raise RuntimeError(f"Auto-rebase onto origin/main failed: {detail}") from None
-                base = remote_main
-                self.change(issue, base=base)
-                with (artifacts / "worker.log").open("ab") as log:
-                    status = await self._run_optional_checks(issue, cwd, artifacts, self.opencode_auth_env(), log)
-                if status != 0:
-                    raise RuntimeError(f"Checks exited {status} after auto-rebasing onto origin/main.")
+            async with self.publish_locks.setdefault(row["repo"], asyncio.Lock()):
+                cwd = self.worktree(issue)
+                artifacts = self.artifacts(issue)
+                base = row["base"]
                 await git(cwd, "add", "-A")
                 tree = await git(cwd, "write-tree")
                 if tree == await git(cwd, "rev-parse", f"{base}^{{tree}}"):
-                    self.close_execution(publication, detail="No repository changes to publish after rebasing onto origin/main.")
+                    self.close_execution(publication, detail="No repository changes to publish.")
                     self.change(issue, phase="finishing")
                     return await self.finish(issue)
 
-            revision = await git(
-                cwd, "commit-tree", tree, "-p", base, "-m", f"{issue} {row['title']}",
-            )
-            workflows = await ci_workflows(cwd, base, revision)
-            self.change(issue, revision=revision, tree=tree, workflows=json.dumps(workflows))
-            try:
-                await git(cwd, "push", "origin", f"{revision}:refs/heads/main")
-            except (RuntimeError, TimeoutError) as push_error:
+                await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+                remote_main = await git(cwd, "rev-parse", "origin/main")
+                if remote_main != base:
+                    # Auto-rebase cleanly onto updated origin/main.
+                    await git(cwd, "reset", "--soft", base)
+                    await git(cwd, "add", "-A")
+                    await git(cwd, "commit", "-m", f"WIP {issue}")
+                    try:
+                        await git(cwd, "rebase", remote_main)
+                    except RuntimeError as rebase_error:
+                        unmerged = []
+                        with suppress(RuntimeError):
+                            unmerged = [
+                                path for path in (await git(cwd, "diff", "--name-only", "--diff-filter=U")).splitlines()
+                                if path.strip()
+                            ]
+                        with suppress(RuntimeError):
+                            await git(cwd, "rebase", "--abort")
+                        with suppress(RuntimeError):
+                            await git(cwd, "reset", "--mixed", base)
+                        if unmerged:
+                            files = ", ".join(unmerged[:5])
+                            raise RuntimeError(f"Auto-rebase onto origin/main hit a merge conflict ({files}).") from None
+                        detail = str(rebase_error).strip() or "git rebase failed."
+                        raise RuntimeError(f"Auto-rebase onto origin/main failed: {detail}") from None
+                    base = remote_main
+                    self.change(issue, base=base)
+                    with (artifacts / "worker.log").open("ab") as log:
+                        status = await self._run_optional_checks(issue, cwd, artifacts, self.opencode_auth_env(), log)
+                    if status != 0:
+                        raise RuntimeError(f"Checks exited {status} after auto-rebasing onto origin/main.")
+                    await git(cwd, "add", "-A")
+                    tree = await git(cwd, "write-tree")
+                    if tree == await git(cwd, "rev-parse", f"{base}^{{tree}}"):
+                        self.close_execution(publication, detail="No repository changes to publish after rebasing onto origin/main.")
+                        self.change(issue, phase="finishing")
+                        return await self.finish(issue)
+
+                revision = await git(
+                    cwd, "commit-tree", tree, "-p", base, "-m", f"{issue} {row['title']}",
+                )
+                workflows = await ci_workflows(cwd, base, revision)
+                self.change(issue, revision=revision, tree=tree, workflows=json.dumps(workflows))
                 try:
-                    await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
-                    await git(cwd, "merge-base", "--is-ancestor", revision, "origin/main")
-                except (RuntimeError, TimeoutError):
-                    self.change(issue, revision=None)
-                    raise RuntimeError("Git push failed. " + (str(push_error) or "Timed out.")) from None
+                    await git(cwd, "push", "origin", f"{revision}:refs/heads/main")
+                except (RuntimeError, TimeoutError) as push_error:
+                    try:
+                        await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+                        await git(cwd, "merge-base", "--is-ancestor", revision, "origin/main")
+                    except (RuntimeError, TimeoutError):
+                        self.change(issue, revision=None)
+                        raise RuntimeError("Git push failed. " + (str(push_error) or "Timed out.")) from None
             self.close_execution(publication, detail=f"Pushed {revision} to main.")
             await self.after_push(issue)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
@@ -1597,11 +1604,12 @@ class Runner:
         self.discard_stale_events(issue)
         repo = self.repo_dir(row["repo"])
         path = self.worktree(issue)
-        if path.exists():
-            await git(repo, "worktree", "remove", "--force", str(path))
-        branch = f"symphony/{issue}"
-        if await git(repo, "branch", "--list", branch):
-            await git(repo, "branch", "-D", branch)
+        async with self.cloning.setdefault(row["repo"], asyncio.Lock()):
+            if path.exists():
+                await git(repo, "worktree", "remove", "--force", str(path))
+            branch = f"symphony/{issue}"
+            if await git(repo, "branch", "--list", branch):
+                await git(repo, "branch", "-D", branch)
 
     async def finish(self, issue):
         row = self.task(issue)

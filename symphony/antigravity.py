@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shutil
 from stat import S_ISREG
 import struct
 import sys
@@ -29,6 +30,9 @@ LOGIN_MODEL = "gemini-4-hydrogen-low"
 ESCALATION_QUOTA_MIN_LEFT = 20
 QUOTA_WINDOWS = ("5h", "weekly")
 PARTNER_QUOTA_WINDOWS = ("other5h", "otherWeekly")
+ACCOUNT_NAMES_KEY = "antigravity_account_names"
+ACCOUNT_NAME_LIMIT = 40
+LAST_SESSION_ACCOUNT_KEY = "antigravity_last_session_account"
 
 DEFAULT_MODELS = {
     "gemini-4-neon-high": "Gemini 4 Neon (High)",
@@ -383,14 +387,150 @@ class Antigravity:
         self.status_wake = asyncio.Event()
         self.accounts = {}
         self.active_account = ""
-        self.account_users = 0
+        self.account_in_flight = {}
+        self.session_accounts = {}
         self.accounts_loaded = False
         self.login_expires = 0
         self.account_revision = 0
 
     @property
+    def account_users(self):
+        return sum(self.account_in_flight.values())
+
+    @property
     def accounts_path(self):
         return self.home_dir / ".gemini" / "antigravity-cli" / "symphony-accounts.json"
+
+    @property
+    def login_home(self):
+        return self.home_dir / ".symphony-login"
+
+    def account_home(self, account_id):
+        return self.home_dir / ".symphony-accounts" / account_id
+
+    def _account_token_path(self, account_id):
+        return self.account_home(account_id) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+    def account_names(self):
+        raw = self.runner.setting(ACCOUNT_NAMES_KEY)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            key: value.strip()
+            for key, value in data.items()
+            if isinstance(key, str) and isinstance(value, str) and value.strip()
+        }
+
+    def _save_account_names(self, names):
+        self.runner.save_setting(ACCOUNT_NAMES_KEY, json.dumps(names, ensure_ascii=False))
+
+    def account_label(self, account_id=""):
+        names = self.account_names()
+        if account_id:
+            if names.get(account_id):
+                return names[account_id]
+            entry = self.accounts.get(account_id) or {}
+            return entry.get("email") or account_id
+        if self.active_account:
+            return self.account_label(self.active_account)
+        return self.account_info.get("email", "")
+
+    def rename_account(self, account_id, name):
+        if not isinstance(account_id, str) or account_id not in self.accounts:
+            raise ValueError("Choose a saved Antigravity account.")
+        if not isinstance(name, str):
+            raise ValueError(f"Enter an account name between 1 and {ACCOUNT_NAME_LIMIT} characters.")
+        cleaned = name.strip()
+        if not cleaned or len(cleaned) > ACCOUNT_NAME_LIMIT or any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError(f"Enter an account name between 1 and {ACCOUNT_NAME_LIMIT} characters.")
+        names = self.account_names()
+        target = cleaned.lower()
+        for other_id, entry in self.accounts.items():
+            if other_id == account_id:
+                continue
+            taken = {
+                names.get(other_id, "").lower(),
+                (entry.get("email") or "").lower(),
+                other_id.lower(),
+            }
+            if target in taken:
+                raise ValueError(f'Account name "{cleaned}" is already in use.')
+        names[account_id] = cleaned
+        self._save_account_names(names)
+        if account_id == self.active_account:
+            self.read_account()
+        self.status_wake.set()
+        return {"id": account_id, "name": cleaned, "label": cleaned}
+
+    def account_busy(self, account_id=""):
+        if account_id:
+            if self.account_in_flight.get(account_id, 0) > 0:
+                return True
+            return any(self.session_account(repo) == account_id for repo in self.turns)
+        return self.accounts_busy()
+
+    def _begin_account_use(self, account_id):
+        if account_id:
+            self.account_in_flight[account_id] = self.account_in_flight.get(account_id, 0) + 1
+
+    def _end_account_use(self, account_id):
+        if not account_id:
+            return
+        remaining = self.account_in_flight.get(account_id, 0) - 1
+        if remaining > 0:
+            self.account_in_flight[account_id] = remaining
+        else:
+            self.account_in_flight.pop(account_id, None)
+            self._sync_account_token(account_id)
+
+    @staticmethod
+    def _ensure_symlink(link, target):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            if link.resolve() == target.resolve():
+                return
+            link.unlink()
+        elif link.exists():
+            if link.is_dir():
+                shutil.rmtree(link)
+            else:
+                link.unlink()
+        link.symlink_to(target)
+
+    def _prepare_account_home(self, account_id):
+        self.install_mcp_config()
+        shared_brain = self.home_dir / ".gemini" / "antigravity-cli" / "brain"
+        shared_brain.mkdir(parents=True, exist_ok=True)
+        acct_home = self.account_home(account_id)
+        (acct_home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        (acct_home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
+        self._ensure_symlink(acct_home / ".gemini" / "antigravity-cli" / "brain", shared_brain)
+        self._ensure_symlink(acct_home / ".gemini" / "config" / "mcp_config.json", self.mcp_config_path)
+        token_path = self._account_token_path(account_id)
+        if account_id in self.accounts and (not token_path.exists() or not self.account_busy(account_id)):
+            self._write_private_json(token_path, self.accounts[account_id]["token"])
+        return acct_home
+
+    def _sync_account_token(self, account_id):
+        if account_id not in self.accounts:
+            return
+        data = self._read_token_data(self._account_token_path(account_id))
+        if not data or not _has_stored_token(data):
+            return
+        entry = self.accounts[account_id]
+        if data != entry.get("token"):
+            entry["token"] = data
+            if isinstance(data.get("email"), str) and data["email"].strip():
+                entry["email"] = data["email"].strip()
+            if account_id == self.active_account:
+                self._write_private_json(self.token_path, data)
+            self._save_accounts()
 
     def _write_private_json(self, path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -408,10 +548,11 @@ class Antigravity:
             "active": self.active_account, "accounts": self.accounts,
         })
 
-    def _remember_account(self):
-        data = self._read_token_data()
+    def _remember_account(self, data=None):
+        if data is None:
+            data = self._read_token_data()
         if not data or not _has_stored_token(data):
-            return
+            return ""
         email = str(data.get("email") or "").strip()
         token = data.get("token") if isinstance(data.get("token"), dict) else data
         identity = email.lower() or token.get("refresh_token") or _extract_access_token(data)
@@ -423,6 +564,7 @@ class Antigravity:
             entry["plan"] = self.account_info.get("plan", "")
         self.active_account = account_id
         self._save_accounts()
+        return account_id
 
     def _load_accounts(self):
         if self.accounts_loaded:
@@ -452,17 +594,25 @@ class Antigravity:
         return bool(self.account_users or self.any_turn())
 
     def saved_accounts(self):
+        names = self.account_names()
         return [{
-            "id": key, "email": entry.get("email", ""), "plan": entry.get("plan", ""),
-            "active": key == self.active_account, "rateLimits": entry.get("limits", {}),
+            "id": key,
+            "name": names.get(key, ""),
+            "label": names.get(key) or entry.get("email") or key,
+            "email": entry.get("email", ""),
+            "plan": entry.get("plan", ""),
+            "active": key == self.active_account,
+            "busy": self.account_busy(key),
+            "rateLimits": entry.get("limits", {}),
         } for key, entry in self.accounts.items()]
 
-    def select_account(self, account_id):
-        if self.accounts_busy() or self.login_pending:
-            raise BusyError("Account changes wait until Antigravity jobs and sign-in finish.")
+    def select_account(self, account_id, *, prime_round_robin=True):
+        if self.login_pending:
+            raise BusyError("Finish or cancel Antigravity sign-in before changing accounts.")
         if not isinstance(account_id, str) or account_id not in self.accounts:
             raise ValueError("Choose a saved Antigravity account.")
-        self._remember_account()  # Preserve tokens refreshed by agy.
+        if self.active_account and not self.account_busy(self.active_account):
+            self._remember_account()  # Preserve tokens refreshed by agy.
         entry = self.accounts[account_id]
         self._write_private_json(self.token_path, entry["token"])
         self.active_account = account_id
@@ -474,6 +624,14 @@ class Antigravity:
         self.clear_usage_alert()
         self.read_account()
         self._save_accounts()
+        if prime_round_robin:
+            # Prime round-robin so the next new session starts on the explicitly selected account.
+            keys = list(self.accounts)
+            if len(keys) > 1:
+                prev = keys[(keys.index(account_id) - 1) % len(keys)]
+                self.runner.save_setting(LAST_SESSION_ACCOUNT_KEY, prev)
+            elif keys:
+                self.runner.save_setting(LAST_SESSION_ACCOUNT_KEY, "")
         self.status_wake.set()
         self.runner.wake.set()
 
@@ -486,9 +644,50 @@ class Antigravity:
                    or (limit.get("resetsAt") or entry.get("checkedAt", time.time()) + 300) <= time.time()
                    for key in keys if isinstance(limit := entry.get("limits", {}).get(key), dict))
 
+    def next_alternating_account(self, model=None, *, reserve=0):
+        keys = list(self.accounts)
+        if not keys:
+            return ""
+        model = model or self.current_model()
+        last = self.runner.setting(LAST_SESSION_ACCOUNT_KEY)
+        start = (keys.index(last) + 1) % len(keys) if last in keys else 0
+        ordered = keys[start:] + keys[:start]
+        chosen = next(
+            (key for key in ordered if self.account_available(self.accounts[key], model, reserve)),
+            ordered[0],
+        )
+        self.runner.save_setting(LAST_SESSION_ACCOUNT_KEY, chosen)
+        return chosen
+
+    def session_account(self, repo):
+        acct = self.session_accounts.get(repo)
+        if acct and acct in self.accounts:
+            return acct
+        saved = self.runner.thread(repo)
+        if isinstance(saved, dict) and saved.get("account_id") in self.accounts:
+            self.session_accounts[repo] = saved["account_id"]
+            return saved["account_id"]
+        return self.active_account
+
+    def _pick_available_account(self, preferred="", model=None, *, reserve=0, tried=()):
+        if not self.accounts:
+            return ""
+        model = model or self.current_model()
+        tried_set = set(tried)
+        if preferred and preferred in self.accounts and preferred not in tried_set:
+            if self.account_available(self.accounts[preferred], model, reserve):
+                return preferred
+        keys = list(self.accounts)
+        anchor = preferred if preferred in keys else (self.active_account if self.active_account in keys else keys[0])
+        start = (keys.index(anchor) + 1) % len(keys)
+        for key in keys[start:] + keys[:start]:
+            if key not in tried_set and self.account_available(self.accounts[key], model, reserve):
+                return key
+        return ""
+
     def rotate_account(self, model=None, *, reserve=0, repo=""):
         model = model or self.current_model()
-        if self.accounts_busy() or self.login_pending or not self.active_account:
+        if self.login_pending or not self.active_account:
             return False
         current = self.accounts[self.active_account]
         current["limits"] = self.rate_limits
@@ -498,24 +697,32 @@ class Antigravity:
         start = keys.index(self.active_account)
         for key in keys[start + 1:] + keys[:start]:
             if self.account_available(self.accounts[key], model, reserve):
-                self.select_account(key)
-                label = self.account_info.get("email") or key
+                self.select_account(key, prime_round_robin=False)
+                label = self.account_label(key)
                 self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
                 return True
         return False
 
-    def prepare_account(self, model, repo="", *, reserve=0):
+    def prepare_account(self, model, repo="", *, reserve=0, preferred="", tried=()):
         if self.login_pending:
             raise BusyError("Finish or cancel Antigravity sign-in before starting a job.")
         self.read_account()
-        if not self.account:
+        if not self.account and not self.accounts:
             raise ValueError("Antigravity needs sign-in. Open Config or type /login.")
-        if self.active_account:
+        if self.active_account and self.active_account in self.accounts:
             self.accounts[self.active_account]["limits"] = self.rate_limits
-        self.rotate_account(model, reserve=reserve, repo=repo)
-        entry = self.accounts.get(self.active_account)
-        if entry and not self.account_available(entry, model, reserve):
+        if not self.accounts:
+            return ""
+        target = preferred or self.active_account
+        chosen = self._pick_available_account(target, model, reserve=reserve, tried=tried)
+        if not chosen:
             raise RuntimeError("Antigravity quota unavailable on saved accounts. Wait for running jobs or a quota reset, or add an account in Config.")
+        if chosen != target and target:
+            label = self.account_label(chosen)
+            self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
+        if chosen != self.active_account and not self.accounts_busy():
+            self.select_account(chosen, prime_round_robin=False)
+        return chosen
 
     @property
     def token_path(self):
@@ -525,11 +732,17 @@ class Antigravity:
     def mcp_config_path(self):
         return self.home_dir / ".gemini" / "config" / "mcp_config.json"
 
-    def agy_env(self, *, worker=False):
+    def agy_env(self, *, worker=False, account_id=None, home_override=None):
         strip = STRIP_WORKER_ENV if worker else STRIP_COMMON_ENV
         env = {key: value for key, value in os.environ.items() if key not in strip}
-        env["HOME"] = str(self.home_dir)
-        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={self.home_dir}/.no-dbus"
+        if home_override is not None:
+            home = Path(home_override)
+        elif account_id and account_id in self.accounts:
+            home = self._prepare_account_home(account_id)
+        else:
+            home = self.home_dir
+        env["HOME"] = str(home)
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={home}/.no-dbus"
         if not worker:
             if env.get("GITHUB_TOKEN"):
                 env["GH_TOKEN"] = env["GITHUB_TOKEN"]
@@ -565,8 +778,8 @@ class Antigravity:
         os.chmod(tmp, 0o600)
         tmp.replace(path)
 
-    def _read_token_data(self):
-        path = self.token_path
+    def _read_token_data(self, path=None):
+        path = path or self.token_path
         if path.is_symlink() or not path.exists():
             return None
         try:
@@ -589,9 +802,18 @@ class Antigravity:
             email = ""
             if isinstance(data.get("email"), str):
                 email = data["email"].strip()
+            names = self.account_names()
+            custom_name = names.get(self.active_account, "") if self.active_account else ""
             info = {"type": "antigravity"}
+            if self.active_account:
+                info["id"] = self.active_account
+            if custom_name:
+                info["name"] = custom_name
             if email:
                 info["email"] = email
+            label = custom_name or email or self.active_account
+            if label:
+                info["label"] = label
             if self.account_info.get("plan"):
                 info["plan"] = self.account_info["plan"]
             self.account_info = info
@@ -629,14 +851,17 @@ class Antigravity:
         return self.turn_token_usage.pop(repo, None)
 
     def can_auto_escalate(self):
-        self.rotate_account(ESCALATION_MODEL, reserve=ESCALATION_QUOTA_MIN_LEFT)
         if self.login_pending:
             return False, "Antigravity sign-in is in progress."
-        if not self.account:
+        if not self.account and not self.accounts:
             return False, "Antigravity is not signed in."
-        if self.active_account and not self.account_available(
-                self.accounts[self.active_account], ESCALATION_MODEL, ESCALATION_QUOTA_MIN_LEFT):
-            return False, "Saved Antigravity accounts have no Gemini allowance above the 20% reserve."
+        if self.accounts:
+            if self.active_account in self.accounts:
+                self.accounts[self.active_account]["limits"] = self.rate_limits
+            if not self._pick_available_account(self.active_account, ESCALATION_MODEL, reserve=ESCALATION_QUOTA_MIN_LEFT):
+                return False, "Saved Antigravity accounts have no Gemini allowance above the 20% reserve."
+            if len(self.accounts) > 1:
+                return True, ""
         if self.usage_error and not partner_model(self.usage_error["model"]):
             return False, self.usage_error.get("detail") or "Antigravity quota exhausted."
         for window in QUOTA_WINDOWS:
@@ -649,15 +874,21 @@ class Antigravity:
                     )
         return True, ""
 
-    def model_rate_limits(self, model):
+    def model_rate_limits(self, model, account_id=""):
         keys = PARTNER_QUOTA_WINDOWS if partner_model(model) else QUOTA_WINDOWS
-        return {window: self.rate_limits[key] for window, key in zip(QUOTA_WINDOWS, keys)
-                if key in self.rate_limits}
+        if account_id and account_id in self.accounts and account_id != self.active_account:
+            source = self.accounts[account_id].get("limits") or {}
+        else:
+            source = self.rate_limits
+        return {window: source[key] for window, key in zip(QUOTA_WINDOWS, keys)
+                if key in source}
 
     def status(self, repo=""):
-        if not self.account:
+        if not self.account and not self.accounts:
             return {
                 "model": "",
+                "account": "",
+                "accountId": "",
                 "effort": "",
                 "contextUsed": None,
                 "rateLimits": {},
@@ -667,6 +898,7 @@ class Antigravity:
             }
         name = self.current_model()
         display = self.models.get(name, name)
+        account_id = self.session_account(repo)
         context_pct = self.context_usages.get(repo)
         if context_pct is None:
             saved = self.runner.thread(repo)
@@ -676,10 +908,11 @@ class Antigravity:
             context_pct = 0
         return {
             "model": display,
-            "account": self.account_info.get("email", ""),
+            "account": self.account_label(account_id),
+            "accountId": account_id,
             "effort": "",
             "contextUsed": context_pct,
-            "rateLimits": self.model_rate_limits(name),
+            "rateLimits": self.model_rate_limits(name, account_id),
             "turnTiming": self.turn_timings.get(repo, {}),
             "models": dict(self.models),
             "efforts": [],
@@ -743,17 +976,19 @@ class Antigravity:
         self.runner.chat("system", " ".join(parts), repo=target)
         return True
 
-    def record_usage_error(self, message, repo="", model=None):
+    def record_usage_error(self, message, repo="", model=None, account_id=""):
         detail = str(message or "").strip()[:500] or "Antigravity usage limit reached."
-        self.usage_error = {"detail": detail, "model": model or self.current_model(), "at": time.time()}
-        if self.active_account:
-            group = "partner" if partner_model(self.usage_error["model"]) else "gemini"
-            limits = self.model_rate_limits(self.usage_error["model"])
+        chosen_model = model or self.current_model()
+        self.usage_error = {"detail": detail, "model": chosen_model, "at": time.time()}
+        target_account = account_id or self.active_account
+        if target_account and target_account in self.accounts:
+            group = "partner" if partner_model(chosen_model) else "gemini"
+            limits = self.model_rate_limits(chosen_model, target_account)
             resets = [limit["resetsAt"] for limit in limits.values()
                       if limit.get("left") == 0 and isinstance(limit.get("resetsAt"), (int, float))
                       and limit["resetsAt"] > time.time()]
-            self.accounts[self.active_account].setdefault("blocked", {})[group] = max(resets) if resets else time.time() + 300
-            self._remember_account()
+            self.accounts[target_account].setdefault("blocked", {})[group] = max(resets) if resets else time.time() + 300
+            self._save_accounts()
         posted = self._sync_usage_notice(repo=repo)
         self.status_wake.set()
         return posted
@@ -796,18 +1031,16 @@ class Antigravity:
 
     async def login(self):
         await self.cancel_login()
-        if self.accounts_busy():
-            raise BusyError("Account changes wait until Antigravity jobs finish.")
         self._load_accounts()
-        self._remember_account()
+        if self.active_account and not self.account_busy(self.active_account):
+            self._remember_account()
         self.login_pending = True
         self.login_expires = time.monotonic() + 60
         self.account_revision += 1
         self.status_wake.set()
         self.home_dir.mkdir(parents=True, exist_ok=True)
-        # Remove stale token so agy initiates a clean OAuth code-paste flow.
-        with suppress(OSError):
-            self.token_path.unlink(missing_ok=True)
+        shutil.rmtree(self.login_home, ignore_errors=True)
+        self.login_home.mkdir(parents=True, exist_ok=True)
         master_fd = slave_fd = None
         try:
             master_fd, slave_fd = pty.openpty()
@@ -818,7 +1051,7 @@ class Antigravity:
                 "--model", LOGIN_MODEL,
                 "--output-format", "json",
                 cwd=self.runner.directory,
-                env=self.agy_env(worker=True),
+                env=self.agy_env(worker=True, home_override=self.login_home),
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
@@ -829,6 +1062,7 @@ class Antigravity:
                 if master_fd is not None:
                     os.close(master_fd)
             self.login_pending = False
+            shutil.rmtree(self.login_home, ignore_errors=True)
             self._restore_account()
             raise
         finally:
@@ -898,17 +1132,18 @@ class Antigravity:
             self.login_pending = False
             self.login_completing = False
             self.login_url = ""
-        data = self._read_token_data()
+        login_token = self.login_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        data = self._read_token_data(login_token)
+        shutil.rmtree(self.login_home, ignore_errors=True)
         if not data or not _has_stored_token(data):
             self._restore_account()
             raise RuntimeError("Antigravity did not complete sign-in. Check the code and try again.")
-        with suppress(OSError):
-            os.chmod(self.token_path, 0o600)
+        self._write_private_json(self.token_path, data)
         self.models_fetched = False
         self.rate_limits = {}
         self.account_info = {}
-        self._remember_account()
-        self.accounts[self.active_account].update(limits={}, blocked={}, plan="")
+        account_id = self._remember_account(data)
+        self.accounts[account_id].update(limits={}, blocked={}, plan="")
         self._save_accounts()
         self.read_account()
         self.clear_usage_alert()
@@ -926,6 +1161,7 @@ class Antigravity:
         if process is not None:
             await stop_process(process)
         self.login_pending = False
+        shutil.rmtree(self.login_home, ignore_errors=True)
         if pending:
             self._restore_account()
 
@@ -938,9 +1174,10 @@ class Antigravity:
         self.status_wake.set()
 
     async def logout(self):
-        if self.accounts_busy():
-            raise BusyError("Account changes wait until Antigravity jobs finish.")
+        if self.active_account and self.account_busy(self.active_account):
+            raise BusyError("Cannot remove the active account while an Antigravity job is using it.")
         await self.cancel_login()
+        removed = self.active_account
         self.account_revision += 1
         with suppress(OSError):
             self.token_path.unlink(missing_ok=True)
@@ -950,7 +1187,16 @@ class Antigravity:
         self.models = dict(DEFAULT_MODELS)
         self.models_fetched = False
         self.clear_usage_alert()
-        self.accounts.pop(self.active_account, None)
+        self.accounts.pop(removed, None)
+        if removed:
+            shutil.rmtree(self.account_home(removed), ignore_errors=True)
+            names = self.account_names()
+            if removed in names:
+                names.pop(removed, None)
+                self._save_account_names(names)
+            for repo, acct in list(self.session_accounts.items()):
+                if acct == removed:
+                    self.session_accounts.pop(repo, None)
         self.active_account = ""
         if self.accounts:
             self.select_account(next(iter(self.accounts)))
@@ -960,12 +1206,13 @@ class Antigravity:
     async def refresh_models(self):
         if not self.account or self.login_pending:
             return
-        self.account_users += 1
+        account_id = self.active_account
+        self._begin_account_use(account_id)
         try:
             process = await asyncio.create_subprocess_exec(
                 self.agy_bin, "models",
                 cwd=self.runner.directory,
-                env=self.agy_env(worker=True),
+                env=self.agy_env(worker=True, account_id=account_id),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -978,7 +1225,7 @@ class Antigravity:
         finally:
             if "process" in locals():
                 await stop_process(process)
-            self.account_users -= 1
+            self._end_account_use(account_id)
         if process.returncode:
             return
         parsed = {}
@@ -994,34 +1241,56 @@ class Antigravity:
     async def refresh_quota(self):
         if self.login_pending:
             return
-        account_id = self.active_account
         revision = self.account_revision
-        data = self._read_token_data()
-        token = _extract_access_token(data)
-        if not token:
-            return
-        try:
-            limits, tier = await asyncio.to_thread(fetch_code_assist_quota, token)
-        except (HTTPError, URLError, OSError, RuntimeError, ValueError):
-            return
-        if revision != self.account_revision or self.login_pending:
-            return  # A response for the previous account must never overwrite the current one.
-        if limits:
-            self.rate_limits = limits
+        targets = list(self.accounts) if self.accounts else [""]
+        # Refresh the active account first so its quota updates promptly.
+        if self.active_account in targets:
+            targets.remove(self.active_account)
+            targets.insert(0, self.active_account)
+        changed = False
+        for account_id in targets:
             if account_id:
-                self.accounts[account_id]["checkedAt"] = time.time()
-            error_limits = self.model_rate_limits(self.usage_error["model"]) if self.usage_error else {}
-            if error_limits and all(limit["left"] > 0 for limit in error_limits.values()):
-                self.usage_error = None
-            self._sync_usage_notice()
-        if tier:
-            self.account_info["plan"] = tier
-        if account_id:
-            entry = self.accounts[account_id]
-            for group, keys in (("gemini", QUOTA_WINDOWS), ("partner", PARTNER_QUOTA_WINDOWS)):
-                if all(key in limits and limits[key]["left"] > 0 for key in keys):
-                    entry.setdefault("blocked", {}).pop(group, None)
-            self._remember_account()
+                entry = self.accounts.get(account_id)
+                if not entry:
+                    continue
+                if account_id == self.active_account:
+                    data = self._read_token_data() or entry.get("token")
+                else:
+                    data = entry.get("token")
+            else:
+                data = self._read_token_data()
+            token = _extract_access_token(data)
+            if not token:
+                continue
+            try:
+                limits, tier = await asyncio.to_thread(fetch_code_assist_quota, token)
+            except (HTTPError, URLError, OSError, RuntimeError, ValueError):
+                continue
+            if revision != self.account_revision or self.login_pending:
+                return  # A response for the previous account must never overwrite the current one.
+            if account_id and account_id in self.accounts:
+                entry = self.accounts[account_id]
+                if limits:
+                    entry["limits"] = limits
+                    entry["checkedAt"] = time.time()
+                    for group, keys in (("gemini", QUOTA_WINDOWS), ("partner", PARTNER_QUOTA_WINDOWS)):
+                        if all(key in limits and limits[key]["left"] > 0 for key in keys):
+                            entry.setdefault("blocked", {}).pop(group, None)
+                    changed = True
+                if tier:
+                    entry["plan"] = tier
+                    changed = True
+            if account_id == self.active_account or not account_id:
+                if limits:
+                    self.rate_limits = limits
+                    error_limits = self.model_rate_limits(self.usage_error["model"]) if self.usage_error else {}
+                    if error_limits and all(limit["left"] > 0 for limit in error_limits.values()):
+                        self.usage_error = None
+                    self._sync_usage_notice()
+                if tier:
+                    self.account_info["plan"] = tier
+        if changed and self.accounts:
+            self._save_accounts()
         self.rotate_account()
 
     async def poll_status(self):
@@ -1059,6 +1328,10 @@ class Antigravity:
         self.last_replies.pop(repo, None)
         self.compacted_repos.discard(repo)
         self.runner.delete_thread(repo)
+        if self.accounts:
+            self.session_accounts[repo] = self.next_alternating_account(self.current_model())
+        else:
+            self.session_accounts.pop(repo, None)
 
     def _build_prompt(self, repo, text, conv_id, attachments=()):
         parts = []
@@ -1074,39 +1347,54 @@ class Antigravity:
             )
         return "\n\n".join(parts)
 
-    async def _run_turn(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True):
+    async def _run_turn(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True, account_id=""):
         chosen = model or self.current_model()
         compacting = prompt == "/compact"
         self.turn_token_usage.pop(repo, None)
         deadline = time.monotonic() + 1800
         attempts = max(1, len(self.accounts))
+        tried = set()
+        preferred = account_id or self.session_account(repo)
         for attempt in range(attempts):
-            self.prepare_account(chosen, repo)
-            self.account_users += 1
+            chosen_account = self.prepare_account(chosen, repo, preferred=preferred, tried=tried)
+            if chosen_account:
+                self.session_accounts[repo] = chosen_account
+                self.runner.save_thread_account(repo, chosen_account)
+            self._begin_account_use(chosen_account)
             try:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                    return await self._run_turn_once(repo, prompt, cwd, model=chosen,
-                                                     conv_id=conv_id, record_chat=record_chat)
+                    return await self._run_turn_once(
+                        repo, prompt, cwd, model=chosen,
+                        conv_id=conv_id, record_chat=record_chat, account_id=chosen_account,
+                    )
             except UsageLimitError as error:
-                self.record_usage_error(str(error), repo=repo, model=chosen)
+                self.record_usage_error(str(error), repo=repo, model=chosen, account_id=chosen_account)
+                if chosen_account:
+                    tried.add(chosen_account)
                 # Resume a saved interrupted turn; never replay a potentially mutating prompt.
                 if not error.conversation_id:
                     raise
                 conv_id = error.conversation_id
                 failure = error
             finally:
-                self.account_users -= 1
+                self._end_account_use(chosen_account)
                 self.status_wake.set()
-            if attempt + 1 == attempts or not self.rotate_account(chosen, repo=repo):
+            next_account = self._pick_available_account(chosen_account, chosen, tried=tried)
+            if attempt + 1 == attempts or not next_account:
                 raise failure
+            preferred = next_account
+            label = self.account_label(next_account)
+            self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
+            if next_account != self.active_account and not self.accounts_busy():
+                self.select_account(next_account, prime_round_robin=False)
             prompt = "/compact" if compacting else (
                 "Continue the previous request from where the usage limit interrupted it. "
                 "Inspect the current state and do not repeat completed actions.")
         raise failure
 
-    async def _run_turn_once(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True):
+    async def _run_turn_once(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True, account_id=""):
         self.read_account()
-        if not self.account:
+        if not self.account and not self.accounts:
             raise ValueError("Antigravity needs sign-in. Open Config or type /login.")
         self.install_mcp_config()
         chosen_model = model or self.current_model()
@@ -1128,7 +1416,7 @@ class Antigravity:
             process = await asyncio.create_subprocess_exec(
                 *args,
                 cwd=cwd,
-                env=self.agy_env(worker=False),
+                env=self.agy_env(worker=False, account_id=account_id),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -1140,6 +1428,13 @@ class Antigravity:
             self.streams.pop(repo, None)
             raise
         self.active_procs[repo] = process
+        if repo in self.interrupted_repos:
+            await stop_process(process)
+            self.active_procs.pop(repo, None)
+            self.turns.pop(repo, None)
+            self.streams.pop(repo, None)
+            self.interrupted_repos.discard(repo)
+            return "interrupted"
         result_payload = None
         step_context_pct = None
         stderr_chunks = []
@@ -1218,7 +1513,9 @@ class Antigravity:
                     self.turn_token_usage[repo] = {key: previous.get(key, 0) + extracted.get(key, 0)
                                                    for key in previous.keys() | extracted.keys()}
             if new_conv:
-                self.runner.save_thread(repo, new_conv, TOOLS_HASH, self.context_usages.get(repo))
+                self.runner.save_thread(
+                    repo, new_conv, TOOLS_HASH, self.context_usages.get(repo), account_id=account_id,
+                )
             status = str(result_payload.get("status") or "").upper()
             if status and status != "SUCCESS":
                 error_msg = str(result_payload.get("error") or stderr_text or f"Antigravity turn failed ({status}).")
@@ -1250,8 +1547,11 @@ class Antigravity:
     async def respond(self, repo, text, cwd, attachments=()):
         saved = self.runner.thread(repo)
         conv_id = saved["thread_id"] if saved and saved.get("tools_hash") == TOOLS_HASH else ""
+        if not conv_id and self.accounts and self.session_accounts.get(repo) not in self.accounts:
+            self.session_accounts[repo] = self.next_alternating_account(self.current_model())
+        account_id = self.session_account(repo)
         prompt = self._build_prompt(repo, text, conv_id, attachments)
-        return await self._run_turn(repo, prompt, cwd, conv_id=conv_id, record_chat=True)
+        return await self._run_turn(repo, prompt, cwd, conv_id=conv_id, record_chat=True, account_id=account_id)
 
     async def compact(self, repo, cwd):
         saved = self.runner.thread(repo)
@@ -1275,6 +1575,9 @@ class Antigravity:
     async def interrupt(self, repo):
         process = self.active_procs.get(repo)
         if not process:
+            if repo in self.turns:
+                self.interrupted_repos.add(repo)
+                return
             raise ValueError("No active turn to interrupt.")
         self.interrupted_repos.add(repo)
         await stop_process(process)
@@ -1285,29 +1588,44 @@ class Antigravity:
         deadline = time.monotonic() + timeout
         conv_id = ""
         attempts = max(1, len(self.accounts))
+        tried = set()
+        preferred = self.next_alternating_account(chosen, reserve=ESCALATION_QUOTA_MIN_LEFT) if self.accounts else ""
         for attempt in range(attempts):
-            self.prepare_account(chosen, repo, reserve=ESCALATION_QUOTA_MIN_LEFT)
-            self.account_users += 1
+            chosen_account = self.prepare_account(
+                chosen, repo, reserve=ESCALATION_QUOTA_MIN_LEFT, preferred=preferred, tried=tried,
+            )
+            self._begin_account_use(chosen_account)
             try:
                 return await self._run_escalation_worker(
                     issue, repo, prompt, cwd, log,
                     timeout=max(0, deadline - time.monotonic()), model=chosen, conv_id=conv_id,
+                    account_id=chosen_account,
                 )
             except UsageLimitError as error:
+                if chosen_account:
+                    tried.add(chosen_account)
                 if not error.conversation_id:
                     raise
                 conv_id = error.conversation_id
                 failure = error
             finally:
-                self.account_users -= 1
+                self._end_account_use(chosen_account)
                 self.status_wake.set()
-            if attempt + 1 == attempts or not self.rotate_account(chosen, reserve=ESCALATION_QUOTA_MIN_LEFT, repo=repo):
+            next_account = self._pick_available_account(
+                chosen_account, chosen, reserve=ESCALATION_QUOTA_MIN_LEFT, tried=tried,
+            )
+            if attempt + 1 == attempts or not next_account:
                 raise failure
+            preferred = next_account
+            label = self.account_label(next_account)
+            self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
+            if next_account != self.active_account and not self.accounts_busy():
+                self.select_account(next_account, prime_round_robin=False)
             prompt = ("Continue the previous worker task from where the usage limit interrupted it. "
                       "Inspect the worktree and task artifacts; do not repeat completed actions.")
         raise failure
 
-    async def _run_escalation_worker(self, issue, repo, prompt, cwd, log, *, timeout, model, conv_id):
+    async def _run_escalation_worker(self, issue, repo, prompt, cwd, log, *, timeout, model, conv_id, account_id=""):
         chosen = model
         args = [
             self.agy_bin, "--print", prompt,
@@ -1320,7 +1638,7 @@ class Antigravity:
         process = await asyncio.create_subprocess_exec(
             *args,
             cwd=cwd,
-            env=self.agy_env(worker=True),
+            env=self.agy_env(worker=True, account_id=account_id),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -1362,7 +1680,7 @@ class Antigravity:
         if exit_code or last_error:
             msg = last_error or f"Antigravity escalation exited {exit_code}."
             if is_usage_error(msg):
-                self.record_usage_error(msg, repo=repo, model=chosen)
+                self.record_usage_error(msg, repo=repo, model=chosen, account_id=account_id)
                 raise UsageLimitError(msg[:1000], (result_payload or {}).get("conversation_id") or conv_id)
             raise RuntimeError(msg[:1000] + " See worker.log.")
         self.status_wake.set()

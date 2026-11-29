@@ -38,6 +38,9 @@ const configAntigravityCancel = byId("config-antigravity-cancel");
 const configAntigravitySignout = byId("config-antigravity-signout");
 const configAntigravityAccounts = byId("config-antigravity-accounts");
 const configAntigravityAccountsRow = byId("config-antigravity-accounts-row");
+const configAntigravityRenameForm = byId("config-antigravity-rename-form");
+const configAntigravityName = byId("config-antigravity-name");
+const configAntigravityRename = byId("config-antigravity-rename");
 const configAntigravityFeedback = byId("config-antigravity-feedback");
 const configContent = byId("config-agents-content");
 const configStatus = byId("config-agents-status");
@@ -46,6 +49,8 @@ let configDataRequest = 0;
 let configData = null;
 let configPending = false;
 let configAuthKey = "";
+let renderedAccountsKey = "";
+let renderedRenameAccountId = "";
 const pendingImages = [];
 const imageTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const imageCount = 4;
@@ -228,13 +233,19 @@ function renderConfigProviders() {
     configAntigravitySignout.hidden = true;
     configAntigravitySignin.disabled = true;
     configAntigravityAccountsRow.hidden = true;
+    if (configAntigravityRenameForm) configAntigravityRenameForm.hidden = true;
     return;
   }
   const account = agyCfg.account || {};
   const busy = Boolean(agyCfg.busy);
   configAntigravityStatus.textContent = (agyCfg.signedIn ? "Signed in." : "Signed out.")
-    + (busy ? " Antigravity job active; account changes wait until idle." : "");
-  const parts = [account.email, account.plan].filter(Boolean);
+    + (busy ? " Active account is in use; removal waits until idle." : "");
+  const accountLabel = account.label || account.name || account.email || "";
+  const parts = [
+    accountLabel,
+    account.email && account.email !== accountLabel ? account.email : "",
+    account.plan,
+  ].filter(Boolean);
   configAntigravityDetails.textContent = parts.join(" · ");
   configAntigravityDetails.hidden = !parts.length;
   if (agyCfg.login?.url) {
@@ -253,28 +264,56 @@ function renderConfigProviders() {
     configAntigravityLogin.hidden = true;
     configAntigravityCodeForm.hidden = true;
   }
-  const agyDisabled = configPending || busy;
   const accounts = agyCfg.accounts || [];
   configAntigravityAccountsRow.hidden = !accounts.length;
-  const accountOptions = accounts.map((saved) => {
+  if (configAntigravityRenameForm) configAntigravityRenameForm.hidden = !accounts.length;
+  const accountRows = accounts.map((saved) => {
     const limits = saved.rateLimits || {};
     const quota = ["5h", "weekly"].filter((key) => limits[key])
       .map((key) => key + " " + limits[key].left + "%");
-    const option = element("option", [saved.email || saved.id, saved.plan, ...quota].filter(Boolean).join(" · "));
-    option.value = saved.id;
-    option.selected = saved.active;
-    return option;
+    const display = saved.label || saved.name || saved.email || saved.id;
+    const text = [
+      display,
+      saved.email && saved.email !== display ? saved.email : "",
+      saved.plan,
+      ...quota,
+    ].filter(Boolean).join(" · ");
+    return {id: saved.id, name: saved.name || "", active: Boolean(saved.active), text};
   });
-  configAntigravityAccounts.replaceChildren(...accountOptions);
-  configAntigravityAccounts.disabled = agyDisabled || Boolean(agyCfg.login);
-  configAntigravitySignin.hidden = Boolean(agyCfg.login);
-  configAntigravityCancel.hidden = !agyCfg.login;
+  const nextAccountsKey = JSON.stringify(accountRows);
+  if (nextAccountsKey !== renderedAccountsKey) {
+    renderedAccountsKey = nextAccountsKey;
+    const accountOptions = accountRows.map((saved) => {
+      const option = element("option", saved.text);
+      option.value = saved.id;
+      option.selected = saved.active;
+      return option;
+    });
+    configAntigravityAccounts.replaceChildren(...accountOptions);
+  }
+  const activeSaved = accountRows.find((saved) => saved.active) || accountRows[0] || null;
+  if (activeSaved && configAntigravityAccounts.value !== activeSaved.id) {
+    configAntigravityAccounts.value = activeSaved.id;
+  }
+  if (configAntigravityName && activeSaved && renderedRenameAccountId !== activeSaved.id) {
+    renderedRenameAccountId = activeSaved.id;
+    configAntigravityName.value = activeSaved.name;
+  } else if (configAntigravityName && !activeSaved) {
+    renderedRenameAccountId = "";
+    configAntigravityName.value = "";
+  }
+  const loginOpen = Boolean(agyCfg.login);
+  configAntigravityAccounts.disabled = configPending || loginOpen;
+  if (configAntigravityName) configAntigravityName.disabled = configPending || loginOpen;
+  if (configAntigravityRename) configAntigravityRename.disabled = configPending || loginOpen;
+  configAntigravitySignin.hidden = loginOpen;
+  configAntigravityCancel.hidden = !loginOpen;
   configAntigravitySignout.hidden = !agyCfg.signedIn;
-  configAntigravitySignin.disabled = agyDisabled;
-  configAntigravityCancel.disabled = agyDisabled;
-  configAntigravitySignout.disabled = agyDisabled || Boolean(agyCfg.login);
-  configAntigravityCode.disabled = agyDisabled;
-  configAntigravitySubmit.disabled = agyDisabled;
+  configAntigravitySignin.disabled = configPending;
+  configAntigravityCancel.disabled = configPending;
+  configAntigravitySignout.disabled = configPending || busy || loginOpen;
+  configAntigravityCode.disabled = configPending;
+  configAntigravitySubmit.disabled = configPending;
 }
 
 async function loadConfigState() {
@@ -347,6 +386,9 @@ function openConfig() {
   configOpenCodeFeedback.textContent = "";
   configOpenCodeFeedback.dataset.error = "";
   configAntigravityCode.value = "";
+  if (configAntigravityName) configAntigravityName.value = "";
+  renderedAccountsKey = "";
+  renderedRenameAccountId = "";
   configAntigravityFeedback.textContent = "";
   configAntigravityFeedback.dataset.error = "";
   configData = null;
@@ -1905,7 +1947,12 @@ async function poll() {
     byId("paused").hidden = !state.paused;
     byId("paused").textContent = state.paused ? "Dispatch paused. " + state.paused : "";
     showLogin(state);
-    const nextAuthKey = JSON.stringify([Boolean(state.signedIn), state.login?.url || "", state.coordinator?.account || ""]);
+    const nextAuthKey = JSON.stringify([
+      Boolean(state.signedIn),
+      state.login?.url || "",
+      state.coordinator?.account || "",
+      Boolean(state.busy),
+    ]);
     if (nextAuthKey !== configAuthKey) {
       configAuthKey = nextAuthKey;
       if (configDialog.open) loadConfigState();
@@ -2259,10 +2306,24 @@ configAntigravitySignout.addEventListener("click", () => {
   mutateConfig({action: "antigravity_logout"}, configAntigravityFeedback, "Account removed.", true);
 });
 configAntigravityAccounts.addEventListener("change", () => {
+  renderedRenameAccountId = "";
   mutateConfig(
     {action: "antigravity_select_account", accountId: configAntigravityAccounts.value},
     configAntigravityFeedback,
     "Active account changed.",
+  );
+});
+configAntigravityRenameForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  renderedRenameAccountId = "";
+  mutateConfig(
+    {
+      action: "antigravity_rename_account",
+      accountId: configAntigravityAccounts.value,
+      name: configAntigravityName.value,
+    },
+    configAntigravityFeedback,
+    "Account name saved.",
   );
 });
 configDialog.addEventListener("keydown", (event) => {

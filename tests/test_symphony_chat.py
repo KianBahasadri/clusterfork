@@ -2025,7 +2025,15 @@ class ChatBrowserTests(unittest.TestCase):
                 } else if (body.action === "antigravity_select_account") {
                   window.__cfg.antigravity.accounts.forEach((account) => {
                     account.active = account.id === body.accountId;
-                    if (account.active) window.__cfg.antigravity.account = {email: account.email};
+                    if (account.active) window.__cfg.antigravity.account = {email: account.email, label: account.label || account.email};
+                  });
+                } else if (body.action === "antigravity_rename_account") {
+                  window.__cfg.antigravity.accounts.forEach((account) => {
+                    if (account.id === body.accountId) {
+                      account.name = body.name.trim();
+                      account.label = account.name || account.email;
+                      if (account.active) window.__cfg.antigravity.account = {email: account.email, name: account.name, label: account.label};
+                    }
                   });
                 } else if (body.action === "antigravity_logout") {
                   const accounts = window.__cfg.antigravity.accounts.filter((account) => !account.active);
@@ -2080,10 +2088,22 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("window.__cfgPosts.at(-1)"), {
             "action": "antigravity_select_account", "accountId": "one@example.test",
         })
+        self.page.fill("#config-antigravity-name", "Work Account", timeout=3000)
+        self.page.locator("#config-antigravity-rename").click(timeout=3000)
+        self.page.wait_for_function(
+            "document.getElementById('config-antigravity-accounts').textContent.includes('Work Account')",
+            timeout=3000,
+        )
+        self.assertEqual(self.page.evaluate("window.__cfgPosts.at(-1)"), {
+            "action": "antigravity_rename_account", "accountId": "one@example.test", "name": "Work Account",
+        })
         self.page.evaluate("window.__cfg.antigravity.busy = true; configData = window.__cfg; renderConfigProviders();")
-        self.assertTrue(self.page.locator("#config-antigravity-accounts").is_disabled())
-        self.assertTrue(self.page.locator("#config-antigravity-signin").is_disabled())
+        # Dropdown and Add account stay usable while active account removal waits for idle.
+        self.assertFalse(self.page.locator("#config-antigravity-accounts").is_disabled())
+        self.assertFalse(self.page.locator("#config-antigravity-signin").is_disabled())
+        self.assertTrue(self.page.locator("#config-antigravity-signout").is_disabled())
         self.page.evaluate("window.__cfg.antigravity.busy = false; renderConfigProviders();")
+        self.assertFalse(self.page.locator("#config-antigravity-signout").is_disabled())
         self.page.locator("#config-antigravity-signout").click(timeout=3000)
         self.page.wait_for_function("window.__cfg.antigravity.accounts.length === 1", timeout=3000)
         self.assertEqual(self.page.locator("#config-antigravity-accounts").input_value(), "two@example.test")

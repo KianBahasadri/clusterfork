@@ -262,11 +262,11 @@ class Symphony:
             internal_token=self.internal_token,
         )
         self.runner.escalator = self.coordinator
-        self.messages = deque()
+        self.repo_queues = {}
+        self.repo_workers = {}
+        self.busy_repos = set()
         self.queued_seq = 0
-        self.busy = False
-        self.turn_repo = ""
-        self.compacting_repo = ""
+        self.compacting_repos = set()
         self.pending_rules = {}
         self.auth_config_lock = asyncio.Lock()
         self.login = None
@@ -278,7 +278,7 @@ class Symphony:
         self.issue_revision = ""
         self.issue_error = ""
         self.history_cache = {}
-        self.stream_cache = ("", "", "")
+        self.stream_caches = {}
         self.webhook_secret = os.environ.get("LINEAR_WEBHOOK_SECRET", "")
         raw_path_token = os.environ.get("LINEAR_WEBHOOK_PATH_TOKEN", "").strip()
         self.webhook_path_token = raw_path_token if WEBHOOK_TOKEN_PATTERN.fullmatch(raw_path_token) else ""
@@ -755,8 +755,25 @@ class Symphony:
             return None
         return self.login
 
+    def queue_for(self, repo):
+        return self.repo_queues.setdefault(repo, deque())
+
+    def any_queued(self):
+        return any(bool(queue) for queue in self.repo_queues.values())
+
+    def any_busy(self):
+        return bool(self.busy_repos or self.repo_workers or self.coordinator.any_turn())
+
+    def repo_busy(self, repo):
+        return bool(
+            repo in self.busy_repos
+            or repo in self.repo_workers
+            or self.coordinator.turn_for(repo)
+            or self.repo_queues.get(repo)
+        )
+
     def coordinator_busy(self):
-        return bool(self.busy or self.coordinator.accounts_busy() or self.messages)
+        return bool(self.any_busy() or self.coordinator.accounts_busy() or self.any_queued())
 
     async def start_antigravity_login(self):
         current = self.active_login()
@@ -771,6 +788,7 @@ class Symphony:
 
     async def config_state(self):
         login = self.active_login()
+        active_id = self.coordinator.active_account
         return {
             "opencodeGo": {**self.runner.opencode_go_status(), "busy": self.runner.opencode_go_busy()},
             "antigravity": {
@@ -778,7 +796,7 @@ class Symphony:
                 "account": dict(self.coordinator.account_info),
                 "accounts": self.coordinator.saved_accounts(),
                 "login": {"url": login["url"]} if login else None,
-                "busy": self.coordinator_busy(),
+                "busy": bool(active_id and self.coordinator.account_busy(active_id)),
             },
         }
 
@@ -799,40 +817,35 @@ class Symphony:
             if set(body) != {"action"}:
                 raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
-                if self.coordinator_busy():
-                    raise BusyError("Cannot start Antigravity sign-in while an Antigravity job is active.")
                 await self.start_antigravity_login()
         elif action == "antigravity_complete_login":
             if set(body) != {"action", "code"}:
                 raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
-                if self.coordinator_busy():
-                    raise BusyError("Cannot complete Antigravity sign-in while a coordinator turn is active.")
                 await self.coordinator.complete_login(body["code"])
                 self.login = None
         elif action == "antigravity_cancel_login":
             if set(body) != {"action"}:
                 raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
-                if self.coordinator_busy():
-                    raise BusyError("Cannot cancel Antigravity sign-in while a coordinator turn is active.")
                 await self.coordinator.cancel_login()
                 self.login = None
         elif action == "antigravity_logout":
             if set(body) != {"action"}:
                 raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
-                if self.coordinator_busy():
-                    raise BusyError("Cannot sign out of Antigravity while a coordinator turn is active.")
                 await self.coordinator.logout()
                 self.login = None
         elif action == "antigravity_select_account":
             if set(body) != {"action", "accountId"}:
                 raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(5), self.auth_config_lock:
-                if self.coordinator_busy():
-                    raise BusyError("Account changes wait until Antigravity jobs finish.")
                 self.coordinator.select_account(body["accountId"])
+        elif action == "antigravity_rename_account":
+            if set(body) != {"action", "accountId", "name"}:
+                raise ValueError("Unsupported config fields.")
+            async with asyncio.timeout(5), self.auth_config_lock:
+                self.coordinator.rename_account(body["accountId"], body["name"])
         else:
             raise ValueError("Unsupported config action.")
         return await self.config_state()
@@ -847,8 +860,10 @@ class Symphony:
         )
         messages = [chat_message(row) for row in rows]
         text = self.coordinator.stream_for(active_repo)
-        if self.stream_cache[:2] != (active_repo, text):
-            self.stream_cache = (active_repo, text, markdown(text) if text else "")
+        cached_text, cached_html = self.stream_caches.get(active_repo, ("", ""))
+        if cached_text != text:
+            cached_html = markdown(text) if text else ""
+            self.stream_caches[active_repo] = (text, cached_html)
         raw_buttons = self.runner.repo_buttons(active_repo) if active_repo else []
         raw_diagram = self.runner.diagram(active_repo) if active_repo else None
         tasks = self.runner.status()
@@ -858,9 +873,10 @@ class Symphony:
             if task["phase"] in STOPPED_PHASES or (paused and task["phase"] == "queued")
         }
         work_by_repo.update((task["repo"], "working") for task in tasks if task["phase"] in ACTIVE_PHASES)
-        for repo in (self.coordinator.active_repo(), self.compacting_repo):
-            if repo:
-                work_by_repo[repo] = "working"
+        for working_repo in set(self.coordinator.turns) | self.compacting_repos | self.busy_repos:
+            if working_repo:
+                work_by_repo[working_repo] = "working"
+        repo_queue = self.repo_queues.get(active_repo, ())
         state = {
             "messages": messages,
             "queuedMessages": [
@@ -871,13 +887,13 @@ class Symphony:
                     "images": entry["images"],
                     "repo": entry["repo"],
                 }
-                for entry in self.messages
-                if entry["deferred"] and entry["repo"] == active_repo
+                for entry in repo_queue
+                if entry["deferred"]
             ],
-            "busy": self.busy,
+            "busy": bool(active_repo in self.busy_repos or self.coordinator.turn_for(active_repo)),
             "canInterrupt": bool(self.coordinator.turn_for(active_repo)),
             "stream": text,
-            "streamHtml": self.stream_cache[2],
+            "streamHtml": cached_html,
             "tasks": tasks,
             "workByRepo": work_by_repo,
             "signedIn": bool(self.coordinator.account),
@@ -891,9 +907,8 @@ class Symphony:
             "coordinator": self.coordinator.status(active_repo),
             "issueError": self.issue_error,
             "compacting": (
-                "running" if self.compacting_repo == active_repo else
-                "queued" if any(entry["repo"] == active_repo and entry["text"] == "/compact"
-                                for entry in self.messages) else ""
+                "running" if active_repo in self.compacting_repos else
+                "queued" if any(entry["text"] == "/compact" for entry in repo_queue) else ""
             ),
             "updateAvailable": self.updates.available,
             "update": self.updates.details(),
@@ -906,7 +921,7 @@ class Symphony:
         return state
 
     async def idle(self):
-        if self.busy or self.messages or self.coordinator.any_turn():
+        if self.any_busy() or self.any_queued():
             return False
         tasks = self.runner.status()
         if any(task["phase"] in ACTIVE_PHASES for task in tasks):
@@ -949,11 +964,12 @@ class Symphony:
             self.runner.save_setting("view", project)
         message = text
         attachments = self.save_chat_images(images)
-        deferred = bool(self.busy or self.coordinator.turn_for(repo) or self.messages)
+        queue = self.queue_for(repo)
+        deferred = self.repo_busy(repo)
         if deferred:
             self.queued_seq += 1
             queued_id = self.queued_seq
-            self.messages.append({
+            queue.append({
                 "id": queued_id,
                 "repo": repo,
                 "text": text,
@@ -974,7 +990,7 @@ class Symphony:
         except Exception:
             self.remove_chat_images(attachments)
             raise
-        self.messages.append({
+        queue.append({
             "id": None,
             "repo": repo,
             "text": text,
@@ -986,9 +1002,9 @@ class Symphony:
         return {"message": self.saved_message(message_id)}
 
     async def checkout_cwd(self, repo):
-        cwd = await self.runner.checkout(repo, refresh=repo != self.turn_repo) if repo else self.runner.directory
-        self.turn_repo = repo
-        return cwd
+        if not repo:
+            return self.runner.directory
+        return await self.runner.checkout(repo, refresh=not self.coordinator.turn_for(repo))
 
     async def context(self, repo):
         cwd = await self.checkout_cwd(repo)
@@ -1068,12 +1084,12 @@ class Symphony:
             await self.coordinator.new_session(repo)
             self.runner.chat("system", "Started a new coordinator session.", repo=repo)
         elif command == "/compact":
-            self.compacting_repo = repo
+            self.compacting_repos.add(repo)
             try:
                 cwd = await self.checkout_cwd(repo)
                 await self.coordinator.compact(repo, cwd)
             finally:
-                self.compacting_repo = ""
+                self.compacting_repos.discard(repo)
         elif command == "/status":
             status = self.coordinator.status(repo)
             usage = [status["model"] or "Antigravity (signed out)"]
@@ -1114,33 +1130,44 @@ class Symphony:
         else:
             await self.respond(repo, message, (), attachments)
 
+    async def _drain_repo(self, repo):
+        self.busy_repos.add(repo)
+        try:
+            while True:
+                queue = self.repo_queues.get(repo)
+                if not queue:
+                    self.repo_queues.pop(repo, None)
+                    break
+                entry = queue.popleft()
+                try:
+                    if entry["deferred"]:
+                        self.runner.chat("user", entry["message"], entry["images"], repo=entry["repo"])
+                    await self.handle(entry["repo"], entry["text"], entry["message"], entry["images"])
+                except (ValueError, RuntimeError, OSError, TimeoutError) as error:
+                    if is_usage_error(error):
+                        posted = self.coordinator.record_usage_error(str(error), repo=entry["repo"])
+                        if not posted:
+                            self.runner.chat("system", str(error) or "Antigravity usage limit reached.", repo=entry["repo"])
+                    else:
+                        self.runner.chat("system", str(error) or "The request timed out.", repo=entry["repo"])
+        finally:
+            self.busy_repos.discard(repo)
+            self.repo_workers.pop(repo, None)
+            if self.repo_queues.get(repo):
+                self.runner.wake.set()
+
     async def pump(self):
         while True:
             await self.runner.wake.wait()
             self.runner.wake.clear()
-            while True:
-                if self.messages:
-                    self.busy = True
-                    entry = self.messages.popleft()
-                    try:
-                        if entry["deferred"]:
-                            self.runner.chat("user", entry["message"], entry["images"], repo=entry["repo"])
-                        await self.handle(entry["repo"], entry["text"], entry["message"], entry["images"])
-                    except (ValueError, RuntimeError, OSError, TimeoutError) as error:
-                        if is_usage_error(error):
-                            posted = self.coordinator.record_usage_error(str(error), repo=entry["repo"])
-                            if not posted:
-                                self.runner.chat("system", str(error) or "Antigravity usage limit reached.", repo=entry["repo"])
-                        else:
-                            self.runner.chat("system", str(error) or "The request timed out.", repo=entry["repo"])
-                    finally:
-                        self.busy = False
-                    continue
-                if self.runner.setting("paused"):
-                    break
-                if await self.runner.dispatch_queued():
-                    continue
-                break
+            for repo, queue in list(self.repo_queues.items()):
+                if queue and repo not in self.repo_workers:
+                    task = asyncio.create_task(self._drain_repo(repo))
+                    self.repo_workers[repo] = task
+                    self.runner.jobs.add(task)
+                    task.add_done_callback(self.runner.jobs.discard)
+            if not self.runner.setting("paused"):
+                await self.runner.dispatch_queued()
 
     async def start(self):
         self.runner.recover()

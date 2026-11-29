@@ -64,13 +64,13 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_idle_checks_coordinator_and_tasks(self):
         self.assertTrue(await self.app.idle())
 
-        self.app.busy = True
+        self.app.busy_repos.add("owner/repo")
         self.assertFalse(await self.app.idle())
-        self.app.busy = False
+        self.app.busy_repos.clear()
 
-        self.app.messages.append(("owner/repo", "hi", "hi", ()))
+        self.app.queue_for("owner/repo").append({"id": 1, "repo": "owner/repo", "text": "hi", "message": "hi", "images": (), "deferred": False})
         self.assertFalse(await self.app.idle())
-        self.app.messages.clear()
+        self.app.repo_queues.clear()
 
         self.app.coordinator.turns["owner/repo"] = "turn_1"
         self.assertFalse(await self.app.idle())
@@ -139,7 +139,7 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, {"idle": True})
 
-        self.app.busy = True
+        self.app.busy_repos.add("owner/repo")
         status, body = await asyncio.to_thread(fetch, "/idle")
         self.assertEqual(status, 200)
         self.assertEqual(body, {"idle": False})
@@ -219,7 +219,7 @@ class DrainHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.app.state(0))["draining"])
         self.assertEqual(self.runner.rows("SELECT * FROM tasks"), tasks)
         self.assertEqual(self.runner.rows("SELECT * FROM chat"), chat)
-        self.assertFalse(self.app.busy)
+        self.assertFalse(self.app.any_busy())
 
         self.runner.wake.clear()
         status, body = await self.send({"draining": False})

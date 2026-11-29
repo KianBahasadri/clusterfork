@@ -240,7 +240,12 @@
           Saved accounts
           <select id="config-antigravity-accounts" aria-label="Active Antigravity account"></select>
         </label>
-        <p class="muted">Automatically switches accounts when the active allowance runs out, after running Antigravity jobs finish.</p>
+        <form id="config-antigravity-rename-form" class="config-controls" hidden>
+          <label class="sr-only" for="config-antigravity-name">Display name for selected account</label>
+          <input id="config-antigravity-name" type="text" maxlength="40" autocomplete="off" spellcheck="false" placeholder="Display name for selected account">
+          <button id="config-antigravity-rename" type="submit">Save name</button>
+        </form>
+        <p class="muted">New sessions alternate across saved accounts, and exhausted accounts switch automatically.</p>
         <div id="config-antigravity-login" class="config-login" hidden></div>
         <form id="config-antigravity-code-form" class="config-controls" hidden>
           <label class="sr-only" for="config-antigravity-code">Google authorization code</label>
