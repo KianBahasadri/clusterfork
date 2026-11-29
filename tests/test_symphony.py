@@ -788,8 +788,41 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         )
         stub.chmod(0o755)
         self.enterContext(patch("symphony.antigravity.KUBECTL_BIN_DIR", str(stub.parent)))
-        args = ["apply", "-n", "demo", "-f", "-"]
-        manifest = "kind: ConfigMap\nmetadata:\n  name: sample\ndata:\n  value: kubectl-repo-canary"
+        args = ["apply", "-f", "-"]
+        manifest = """\
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: demo
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: demo
+spec:
+  selector: {matchLabels: {app: demo}}
+  template:
+    metadata: {labels: {app: demo}}
+    spec:
+      containers:
+        - name: demo
+          image: example.test/demo:1
+          env:
+            - {name: ROLE, value: monitoring}
+            - {name: TOKEN, value: kubectl-repo-canary}
+"""
         request = asyncio.create_task(app.tool(
             "kubectl", {"args": args, "stdin": manifest, "reason": "Inspect kubectl-coordinator-canary"},
             turn_id="turn-one",
@@ -802,8 +835,10 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         card, = state["kubectlApprovals"]
         self.assertEqual(card["status"], "pending")
         self.assertEqual(card["turnId"], "turn-one")
-        self.assertEqual(card["command"], "kubectl apply -n demo -f -")
+        self.assertEqual(card["command"], "kubectl apply -f -")
         self.assertIn("[redacted]", card["manifest"])
+        self.assertIn("kubernetes.io/metadata.name: kube-system", card["manifest"])
+        self.assertIn("name: ROLE", card["manifest"])
         self.assertEqual(card["reason"], "Inspect [redacted]")
         self.assertFalse(receipt.exists())
         self.assertEqual((await app.state(0, repo="owner/other"))["kubectlApprovals"], [])
@@ -814,7 +849,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(request, 5)
         self.assertEqual(result, {"exitCode": 0, "stdout": "[redacted]\n", "stderr": "[redacted]\n"})
         self.assertEqual(json.loads(receipt.read_text()), [
-            args, manifest, {"POD_NAMESPACE": "default", "LINEAR_API_KEY": None, "SYMPHONY_INTERNAL_TOKEN": None},
+            args, manifest, {"POD_NAMESPACE": None, "LINEAR_API_KEY": None, "SYMPHONY_INTERNAL_TOKEN": None},
         ])
         completed, = (await app.state(0, repo=REPO))["kubectlApprovals"]
         self.assertEqual(completed["status"], "completed")
@@ -848,6 +883,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
                     while REPO not in agy.kubectl_active:
                         await asyncio.sleep(.01)
                 card = agy.kubectl_cards[REPO][-1]
+                self.assertEqual(card["command"], "kubectl --namespace=default get pods")
                 if action == "reject":
                     await app.approve_kubectl({"id": card["id"], "decision": "reject"})
                 elif action == "interrupt":
@@ -869,16 +905,39 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
         for args, error in (
             ([], "non-empty"), (["get", 1], "strings"), (["get", "pods", "--namespace=kube-system"], "Protected"),
             (["get", "pods", "-nkube-public"], "Protected"), (["delete", "ns/monitoring"], "Protected"),
+            (["get", "-w", "-o", "name", "namespace", "monitoring"], "Protected"),
+            (["get", "pods", "-wnkube-system"], "Protected"), (["get", "pods", "-n", ""], "strings"),
             (["get", "clusterrolebindings"], "RBAC"), (["get", "roles.rbac.authorization.k8s.io"], "RBAC"),
             (["create", "clusterrolebinding", "sample"], "RBAC"), (["get", "pods", "-A"], "all namespaces"),
+            (["api-resources", "--api-group", "rbac.authorization.k8s.io"], "RBAC"),
             (["get", "pods", "--kubeconfig=/tmp/foo"], "connection"), (["plugin", "exec"], "supported"),
             (["apply", "-f", "mutable-file.yaml"], "stdin"),
+            (["create", "configmap", "demo", "--from-file=/tmp/data"], "local files"),
+            (["create", "configmap", "demo", "--from-env-file", "/tmp/data"], "local files"),
         ):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, error):
                 await app.tool("kubectl", {"args": args}, turn_id="turn")
-        for manifest in ("kind: Namespace\nmetadata:\n  name: openebs", "kind: RoleBinding"):
-            with self.assertRaisesRegex(ValueError, "protected|RBAC"):
+        for manifest, error in (
+            ("apiVersion: v1\nkind: Namespace\nmetadata: {name: openebs}", "protected"),
+            ("apiVersion: v1\nkind: ConfigMap\nmetadata: {namespace: kube-system}", "protected"),
+            ("apiVersion: v1\nkind: RoleBinding", "RBAC"),
+            ("apiVersion: rbac.authorization.k8s.io/v1\nkind: Other", "RBAC"),
+            ("apiVersion: v1\nkind: Secret\nmetadata: {namespace: demo}\n"
+             "type: kubernetes.io/service-account-token", "service account token"),
+            ("[{kind: ConfigMap}]", "mapping"),
+            ("apiVersion: v1\nkind: [", "valid Kubernetes YAML"),
+            ("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: config}", r"metadata\.namespace"),
+            ("apiVersion: v1\nkind: ConfigMap\nmetadata: {namespace: demo}\n"
+             "---\napiVersion: v1\nkind: ConfigMap", r"metadata\.namespace"),
+        ):
+            with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, error):
                 await app.tool("kubectl", {"args": ["apply", "-f", "-"], "stdin": manifest}, turn_id="turn")
+        with self.assertRaisesRegex(ValueError, "protected"):
+            await app.tool("kubectl", {
+                "args": ["apply", "-n", "demo", "-f", "-"],
+                "stdin": ("apiVersion: v1\nkind: List\nitems:\n"
+                          "  - {apiVersion: v1, kind: Namespace, metadata: {name: openebs}}"),
+            }, turn_id="turn")
         for turn_id in ("", "wrong-turn"):
             with self.assertRaisesRegex(ValueError, "active coordinator"):
                 await app.tool("kubectl", {"args": ["get", "pods"]}, turn_id=turn_id)
@@ -895,20 +954,61 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(kube_env.keys().isdisjoint(env))
                 self.assertFalse((Path(env["HOME"]) / ".gemini/config/mcp_config.json").exists())
 
-    async def test_approved_kubectl_bounds_output_and_process_time(self):
-        from symphony.antigravity import KUBECTL_BYTES, run_approved_kubectl
+    def test_kubectl_validation_adds_default_only_when_no_namespace_or_manifest(self):
+        from symphony.antigravity import validate_kubectl
 
+        for args in (
+            ["get", "pods", "monitoring", "-l", "role"],
+            ["create", "configmap", "sample", "--from-literal=monitoring=true"],
+            ["create", "configmap", "sample", "--from-literal", "monitoring=true"],
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(validate_kubectl({"args": args}), (["--namespace=default", *args], "", ""))
+        for flag in (["-ndemo"], ["-n", "demo"], ["-n=demo"], ["--namespace", "demo"], ["--namespace=demo"]):
+            args = ["get", *flag, "pods"]
+            with self.subTest(flag=flag):
+                self.assertEqual(validate_kubectl({"args": args}), (args, "", ""))
+        for args, manifest in (
+            (["apply", "-f", "-"], "apiVersion: v1\nkind: Namespace\nmetadata: {name: demo}"),
+            (["apply", "-f", "-"], "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: sample, namespace: demo}"),
+            (["apply", "-n", "demo", "-f", "-"], "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: sample}"),
+            (["apply", "-n", "demo", "-f", "-"],
+             "apiVersion: v1\nkind: List\nitems:\n  - {apiVersion: v1, kind: ConfigMap, metadata: {name: sample}}"),
+        ):
+            with self.subTest(args=args, manifest=manifest):
+                self.assertEqual(validate_kubectl({"args": args, "stdin": manifest}), (args, manifest, ""))
+
+    async def test_approved_kubectl_bounds_output_and_process_time(self):
+        from symphony.antigravity import KUBECTL_BYTES, run_approved_kubectl, validate_kubectl
+        from symphony.execution import register_secrets
+
+        register_secrets(["kubectl-truncation-canary"])
         stub = self.root / "bin" / "kubectl"
-        stub.write_text(f"#!/usr/bin/env python3\nprint('x' * {KUBECTL_BYTES + 1})\nraise SystemExit(7)\n")
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print(' '.join(sys.argv[1:]))\n"
+            "print('kubectl-truncation-canary')\n"
+            f"print('é' * {KUBECTL_BYTES})\n"
+            f"print('Stderr prefix' + 'x' * {KUBECTL_BYTES}, file=sys.stderr)\n"
+            "raise SystemExit(7)\n"
+        )
         stub.chmod(0o755)
         self.enterContext(patch("symphony.antigravity.KUBECTL_BIN_DIR", str(stub.parent)))
-        result = await asyncio.wait_for(run_approved_kubectl(["get", "pods"], "", self.home), 5)
-        self.assertEqual(result, {"stdout": "Output exceeded 32 KiB.", "stderr": "", "exitCode": 7})
+        args, stdin, _ = validate_kubectl({"args": ["get", "pods"]})
+        result = await asyncio.wait_for(run_approved_kubectl(args, stdin, self.home), 5)
+        self.assertEqual(result["exitCode"], 7)
+        self.assertTrue(result["stdout"].startswith("--namespace=default get pods\n[redacted]\né"))
+        self.assertTrue(result["stderr"].startswith("Stderr prefix"))
+        for stream in ("stdout", "stderr"):
+            self.assertTrue(result[stream].endswith("\n[output truncated at 32 KiB]"))
+            self.assertLessEqual(len(result[stream].encode()), KUBECTL_BYTES)
+        self.assertNotIn("kubectl-truncation-canary", result["stdout"])
         stub.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
         with patch("symphony.antigravity.KUBECTL_COMMAND_SECONDS", .1):
             with self.assertRaises(TimeoutError):
                 async with asyncio.timeout(3):
-                    await run_approved_kubectl(["get", "pods"], "", self.home)
+                    await run_approved_kubectl(args, stdin, self.home)
 
     async def test_repo_env_rejects_unenrolled_tracked_and_symlink_paths(self):
         app = self.app()

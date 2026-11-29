@@ -22,6 +22,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+import yaml
+
 from .execution import ENV_NAME, redact, register_secrets, write_private_text
 from .services import stop_process
 from .runner import BusyError, ESCALATION_TIMEOUT_SECONDS, SKILL_ROOT, WORKER_SKILLS
@@ -51,10 +53,23 @@ KUBECTL_COMMANDS = {
 }
 KUBECTL_BLOCKED_FLAGS = {
     "--all-namespaces", "--as", "--as-group", "--as-uid", "--cache-dir", "--certificate-authority",
-    "--client-certificate", "--client-key", "--cluster", "--context", "--insecure-skip-tls-verify",
-    "--kuberc", "--kubeconfig", "--kustomize", "--log-file", "--password", "--patch-file",
-    "--profile", "--profile-output", "--raw", "--server", "--tls-server-name", "--token",
-    "--user", "--username",
+    "--client-certificate", "--client-key", "--cluster", "--context", "--from-env-file",
+    "--from-file", "--insecure-skip-tls-verify", "--kuberc", "--kubeconfig", "--kustomize",
+    "--log-file", "--password", "--patch-file", "--profile", "--profile-output", "--raw",
+    "--server", "--tls-server-name", "--token", "--user", "--username", "-A", "-k", "-s",
+}
+# Boolean flags can precede a resource without consuming it as their value.
+KUBECTL_BOOL_FLAGS = {
+    "--all", "--all-containers", "--all-pods", "--allow-missing-template-keys", "--append-hash",
+    "--cached", "--client", "--disable-compression", "--edit", "--follow", "--force",
+    "--force-conflicts", "--help", "--ignore-errors", "--ignore-not-found",
+    "--insecure-skip-tls-verify-backend", "--interactive", "--list", "--local",
+    "--match-server-version", "--namespaced", "--no-headers", "--now", "--openapi-patch",
+    "--output-watch-events", "--overwrite", "--prefix", "--previous", "--prune", "--recursive",
+    "--resolve", "--save-config", "--server-print", "--server-side", "--show-events",
+    "--show-kind", "--show-labels", "--show-managed-fields", "--show-secrets", "--timestamps",
+    "--wait", "--warnings-as-errors", "--watch", "--watch-only", "--windows-line-endings",
+    "-h", "-i", "-R", "-w",
 }
 SECRET_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 MCP_FIELDS = {
@@ -526,6 +541,70 @@ def expand_server(template, secrets):
     return config
 
 
+def kubectl_options(command, args):
+    boolean = KUBECTL_BOOL_FLAGS | ({"-f", "-p"} if command == "logs" else set())
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "--":
+            raise ValueError("kubectl argument separators are outside Symphony's scope.")
+        if arg == "-" or not arg.startswith("-"):
+            yield None, arg
+        elif arg.startswith("--"):
+            flag, equals, value = arg.partition("=")
+            yield flag, value if equals or flag in boolean else next(remaining, "")
+        else:
+            # kubectl accepts attached values (-napp) and grouped booleans (-wnapp).
+            short = arg[1:]
+            while short:
+                flag, short = "-" + short[0], short[1:]
+                if short.startswith("="):
+                    yield flag, short[1:]
+                    break
+                if flag not in boolean:
+                    yield flag, short or next(remaining, "")
+                    break
+                yield flag, ""
+
+
+def validate_kubectl_manifests(stdin, namespace):
+    try:
+        documents = list(yaml.safe_load_all(stdin))
+    except (yaml.YAMLError, RecursionError):
+        raise ValueError("Pass valid Kubernetes YAML in stdin.") from None
+    if not documents:
+        raise ValueError("Pass at least one Kubernetes object in stdin.")
+
+    checked_lists = set()
+    while documents:
+        document = documents.pop()
+        if not isinstance(document, dict):
+            raise ValueError("Each Kubernetes YAML document must be a mapping.")
+        kind, version = document.get("kind"), document.get("apiVersion")
+        metadata = document.get("metadata", {})
+        if (not isinstance(kind, str) or not kind or not isinstance(version, str) or not version
+                or not isinstance(metadata, dict)):
+            raise ValueError("Each Kubernetes object needs kind, apiVersion, and mapping metadata.")
+        if kind.lower() in RBAC_RESOURCES or version.partition("/")[0] == "rbac.authorization.k8s.io":
+            raise ValueError("Kubernetes RBAC resources are outside Symphony's scope.")
+        name = metadata.get("name") if kind.lower() == "namespace" else None
+        target = metadata.get("namespace")
+        if any(value is not None and not isinstance(value, str) for value in (name, target)):
+            raise ValueError("Kubernetes namespace names must be strings.")
+        if name in PROTECTED_NAMESPACES or target in PROTECTED_NAMESPACES:
+            raise ValueError("The manifest targets a protected Kubernetes namespace.")
+        if kind.lower() == "secret" and document.get("type") == "kubernetes.io/service-account-token":
+            raise ValueError("Kubernetes service account token Secrets are outside Symphony's scope.")
+        if not namespace and kind.lower() != "namespace" and not (target and target.strip()):
+            raise ValueError("Set metadata.namespace on each namespaced manifest or pass -n.")
+        if kind == "List" or (kind.endswith("List") and "items" in document):
+            items = document.get("items")
+            if not isinstance(items, list):
+                raise ValueError("Kubernetes List objects need an items sequence.")
+            if id(document) not in checked_lists:
+                checked_lists.add(id(document))
+                documents.extend(items)
+
+
 def validate_kubectl(arguments):
     if not isinstance(arguments, dict) or arguments.keys() - {"args", "stdin", "reason"}:
         raise ValueError("Expected kubectl args and optional stdin and reason.")
@@ -540,36 +619,48 @@ def validate_kubectl(arguments):
     if args[0] not in KUBECTL_COMMANDS:
         raise ValueError("Start with a supported kubectl workload command (such as get, apply or logs).")
 
+    command = args[0]
     manifest_from_stdin = False
-    for index, arg in enumerate(args[1:], 1):
-        flag, equals, value = arg.partition("=")
-        if arg == "--" or flag in KUBECTL_BLOCKED_FLAGS or re.match(r"^-[Ask]", arg):
+    namespace = ""
+    positionals = []
+    for flag, value in kubectl_options(command, args[1:]):
+        if flag in KUBECTL_BLOCKED_FLAGS:
             raise ValueError("kubectl cannot override its connection or use all namespaces or local files.")
-        if flag in {"-f", "--filename"} or arg.startswith("-f"):
-            filename = value if equals else arg[2:] if flag not in {"-f", "--filename"} else (
-                args[index + 1] if index + 1 < len(args) else "")
-            if filename != "-":
+        if flag is None:
+            positionals.append(value)
+        elif flag in {"-n", "--namespace"}:
+            if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", value):
+                raise ValueError("Pass a valid Kubernetes namespace after -n or --namespace.")
+            if value in PROTECTED_NAMESPACES:
+                raise ValueError(f"Protected Kubernetes namespace: {value}.")
+            namespace = value
+        elif flag == "--filename" or (flag == "-f" and command != "logs"):
+            if value != "-":
                 raise ValueError("Pass the manifest in stdin with -f -.")
             manifest_from_stdin = True
-        # Check namespace forms including -nNAME, --namespace=NAME, NAME and namespace/NAME.
-        target = arg[2:] if arg.startswith("-n") else arg
-        namespaces = PROTECTED_NAMESPACES.intersection(re.findall(r"[a-z0-9_-]+", target.lower()))
-        if namespaces:
-            raise ValueError(f"Protected Kubernetes namespace: {sorted(namespaces)[0]}.")
-        resource = value if flag == "--api-group" and equals else arg
-        if not resource.startswith("-") and any(
-            token in RBAC_RESOURCES or token.partition(".")[0] in RBAC_RESOURCES
-            or token.endswith(".rbac.authorization.k8s.io")
-            for token in re.split("[,/]", resource.lower())
-        ):
+        elif flag == "--api-group" and value == "rbac.authorization.k8s.io":
             raise ValueError("Kubernetes RBAC resources are outside Symphony's scope.")
+
+    if command in {"rollout", "set"}:
+        positionals = positionals[1:]
+    if positionals:
+        first, *names = positionals
+        targets = ",".join(positionals if "/" in first else [first]).split(",")
+        for target in targets:
+            resource, slash, name = target.lower().partition("/")
+            kind = resource.partition(".")[0]
+            if kind in RBAC_RESOURCES or resource.endswith(".rbac.authorization.k8s.io"):
+                raise ValueError("Kubernetes RBAC resources are outside Symphony's scope.")
+            if kind in {"namespace", "namespaces", "ns"}:
+                protected = PROTECTED_NAMESPACES.intersection([name] if slash else names)
+                if protected:
+                    raise ValueError(f"Protected Kubernetes namespace: {min(protected)}.")
     if bool(stdin) != manifest_from_stdin:
         raise ValueError("Supply stdin together with -f - to review the exact manifest.")
-    manifest_tokens = set(re.findall(r"[a-z0-9_.-]+", stdin.lower()))
-    if PROTECTED_NAMESPACES & manifest_tokens:
-        raise ValueError("The manifest references a protected Kubernetes namespace.")
-    if RBAC_RESOURCES & manifest_tokens:
-        raise ValueError("Kubernetes RBAC resources are outside Symphony's scope.")
+    if stdin:
+        validate_kubectl_manifests(stdin, namespace)
+    elif not namespace:
+        args = ["--namespace=default", *args]
     return args, stdin, reason
 
 
@@ -578,19 +669,22 @@ async def run_approved_kubectl(args, stdin, home):
            if key in os.environ}
     env.update(
         HOME=str(home), PATH=KUBECTL_BIN_DIR + os.pathsep + os.environ.get("PATH", os.defpath),
-        KUBECONFIG="/dev/null", KUBECTL_KUBERC="false", POD_NAMESPACE="default",
+        KUBECONFIG="/dev/null", KUBECTL_KUBERC="false",
     )
     process = None
 
     async def read_output(stream):
         data = bytearray()
-        truncated = False
+        # Read past the display limit so secrets crossing that limit can still be masked.
+        capture_limit = KUBECTL_BYTES + 4096
         while chunk := await stream.read(4096):
-            if len(data) + len(chunk) <= KUBECTL_BYTES and not truncated:
-                data.extend(chunk)
-            else:
-                truncated = True
-        return ("Output exceeded 32 KiB." if truncated else redact(data.decode(errors="replace")))[:KUBECTL_BYTES]
+            data.extend(chunk[:capture_limit - len(data)])
+        redacted = redact(data.decode(errors="replace")).encode()
+        if len(data) <= KUBECTL_BYTES and len(redacted) <= KUBECTL_BYTES:
+            return redacted.decode()
+        marker = "\n[output truncated at 32 KiB]"
+        prefix = redacted[:KUBECTL_BYTES - len(marker)]
+        return prefix.decode(errors="ignore") + marker
 
     async def send_input(writer):
         with suppress(BrokenPipeError, ConnectionResetError):

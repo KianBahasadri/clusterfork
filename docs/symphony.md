@@ -217,12 +217,17 @@ multiline values.
 The coordinator's `kubectl` MCP tool takes `args` and optional `stdin` and
 `reason`. Pass inline manifests with `-f -`. Each request, including a read,
 opens an **Approve** / **Reject** card in the originating chat. The tool uses
-the in-cluster Symphony identity and defaults to namespace `default`. It
-rejects all-namespace flags, explicit protected namespace targets, RBAC
-resources, credential overrides, and file or URL manifest references.
+the in-cluster Symphony identity. Commands without stdin or a namespace flag
+receive `--namespace=default` before approval. With stdin, set
+`metadata.namespace` on each object or pass `-n`. Namespace
+objects are cluster-scoped. Validation checks the manifest's resource type
+and target fields. The tool rejects protected namespace targets, RBAC resources,
+service account token Secrets, all-namespace flags, credential overrides, and
+file inputs including `--from-file` and `--from-env-file`.
 Approvals expire after five minutes. Rejection or interruption releases the
 waiter. Approved commands have a 60-second limit, and the card records the exit
-code and bounded, redacted output. Cards are retained in memory for the last
+code and redacted output, with each stream capped at 32 KiB and marked when
+truncated. Cards are retained in memory for the last
 eight commands per chat until Symphony restarts.
 
 The composer status line shows the active Antigravity model, the session's
