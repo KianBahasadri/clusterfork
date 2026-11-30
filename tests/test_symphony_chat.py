@@ -2692,27 +2692,27 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(button.text_content(), "Copy summary")
         self.assertTrue(button.is_enabled())
 
-    def test_previous_summary_shows_pending_and_unavailable_without_an_active_request(self):
+    def test_previous_summary_shows_progress_and_reports_unavailable(self):
         page = self.page
         page.evaluate("""() => {
-          window.lookupSummary = "pending";
           window.summaryPayloads = [];
           window.fetch = async (_path, options) => {
             summaryPayloads.push(JSON.parse(options.body));
-            return {ok: true, json: async () => ({status: lookupSummary})};
+            return new Promise(resolve => {
+              window.finishSummary = () => resolve({ok: true, json: async () => ({status: "unavailable"})});
+            });
           };
           insertMessage({id: 5, role: "user", text: "Old question"});
           insertMessage({id: 6, role: "system", text: "Context compacted", meta: {kind: "new_session", reason: "compaction"}});
         }""")
         button = page.locator(".session-copy-btn")
         button.click(timeout=3000)
-        page.get_by_role("button", name="Summary pending").wait_for(timeout=2000)
-        self.assertTrue(button.is_enabled())
-        page.evaluate('window.lookupSummary = "unavailable"')
-        button.click(timeout=3000)
+        page.get_by_role("button", name="Summarizing…").wait_for(timeout=2000)
+        self.assertTrue(button.is_disabled())
+        page.evaluate("finishSummary()")
         page.get_by_role("button", name="Summary unavailable").wait_for(timeout=2000)
         self.assertTrue(button.is_enabled())
-        self.assertEqual(page.evaluate("window.summaryPayloads"), [{"project": "", "startId": 5, "endId": 5}] * 2)
+        self.assertEqual(page.evaluate("window.summaryPayloads"), [{"project": "", "startId": 5, "endId": 5}])
         self.assertFalse(page.locator(".session-collapse").evaluate("node => node.open"))
 
     def test_composer_summary_clipboard_retry_expires_when_a_new_message_arrives(self):

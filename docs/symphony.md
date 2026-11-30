@@ -200,9 +200,10 @@ in the composer bar requests a Tier-1 worker summary for the active chat and
 copies it to the clipboard. SQLite caches each result by repository and exact
 message range. New messages give the active chat a new range. A new session,
 context reset, or successful `/compact` moves the prior messages into a
-disclosure and starts a bounded background summary. **Copy summary** there
-copies the saved result or reports that it is pending or unavailable. Older
-sessions without a saved result remain unavailable. If the browser requires
+disclosure and queues a background summary. The 95-second execution deadline
+starts when a summary worker slot opens. **Copy summary** there copies the
+saved result, waits for an existing job or generates the summary on demand
+from that session's messages. If the browser requires
 a second click for clipboard access, **Copy generated summary** copies the
 result already on hand. Expand the compaction notice to see Antigravity's
 captured checkpoint text.

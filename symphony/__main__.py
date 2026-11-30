@@ -1499,8 +1499,11 @@ class Symphony:
                 raise ValueError("Expected a valid previous session range.")
             key = repo, start_id, end_id
             summary = self.runner.cached_chat_summary(key)
-            status = "pending" if key in self.runner.summary_jobs else "unavailable"
-            return {**(summary or {"status": status}), "repo": repo}
+            if summary is None:
+                if not self.runner.valid_chat_summary_range(key):
+                    raise ValueError("The range must contain messages from one session in this repository.")
+                summary = await asyncio.shield(self.runner.start_chat_summary(key))
+            return {**summary, "repo": repo, "endId": end_id}
         key = self.runner.chat_summary_range(repo)
         if not key:
             raise ValueError("No chat messages to summarize.")

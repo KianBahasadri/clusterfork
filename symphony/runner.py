@@ -988,6 +988,21 @@ class Runner:
         kept.reverse()
         return "\n\n".join(kept), len(kept)
 
+    def valid_chat_summary_range(self, key):
+        _, start_id, end_id = key
+        first = last = None
+        has_text = False
+        for row in self.db.execute(
+            "SELECT id, role, text, meta FROM chat WHERE repo=? AND id BETWEEN ? AND ? ORDER BY id", key,
+        ):
+            if is_session_boundary_row(dict(row)):
+                return False
+            if first is None:
+                first = row["id"]
+            last = row["id"]
+            has_text |= bool(row["text"].strip())
+        return first == start_id and last == end_id and has_text
+
     def cached_chat_summary(self, key):
         row = self.db.execute(
             "SELECT summary, message_count FROM chat_summaries WHERE repo=? AND start_id=? AND end_id=?", key,
@@ -1006,7 +1021,7 @@ class Runner:
 
     async def generate_chat_summary(self, key):
         try:
-            async with asyncio.timeout(95), self.summary_slots:
+            async with self.summary_slots, asyncio.timeout(95):
                 transcript, count = self.chat_transcript_for_summary(key)
                 summary = await self.summarize_chat(transcript)
                 with self.db:

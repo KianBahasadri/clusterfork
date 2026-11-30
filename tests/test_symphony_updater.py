@@ -226,33 +226,65 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reloaded.cached_chat_summary((repo, first, last))["summary"], "Second summary")
         self.assertIsNone(reloaded.cached_chat_summary(("other/repo", first, last)))
 
-    async def test_previous_chat_summary_lookup_never_starts_a_worker(self):
+    async def test_previous_chat_summary_starts_once_on_cache_miss_and_joins_running_job(self):
         repo = "owner/repo"
         self.app.repos = {repo: [{"id": "p1", "name": "Repo"}]}
         first = self.runner.chat("user", "Old topic", repo=repo)
         last = self.runner.chat("assistant", "Old reply", repo=repo)
         previous = {"project": "p1", "startId": first, "endId": last}
         release = asyncio.Event()
+        started = asyncio.Event()
 
         async def summarize(transcript):
             self.assertEqual(transcript, "[USER]\nOld topic\n\n[ASSISTANT]\nOld reply")
+            started.set()
             await asyncio.wait_for(release.wait(), 3)
             return "Background summary"
 
+        self.runner.chat("system", "Started a new coordinator session.", repo=repo)
+        self.runner.chat("user", "New topic", repo=repo)
         with patch.object(self.runner, "summarize_chat", side_effect=summarize) as worker:
-            self.assertEqual((await self.app.summarize_chat_context(previous))["status"], "unavailable")
-            worker.assert_not_awaited()
-            self.runner.record_session_reset(repo, reason="tools_updated")
-            self.runner.chat("user", "New topic", repo=repo)
-            self.assertEqual((await self.app.summarize_chat_context(previous))["status"], "pending")
+            first_request = asyncio.create_task(self.app.summarize_chat_context(previous))
+            await asyncio.wait_for(started.wait(), 3)
+            second_request = asyncio.create_task(self.app.summarize_chat_context(previous))
+            await asyncio.sleep(0)
+            self.assertFalse(second_request.done())
             self.assertTrue(await self.app.idle())
             release.set()
-            await asyncio.wait_for(self.runner.summary_jobs[(repo, first, last)], 3)
             out = await self.app.summarize_chat_context(previous)
+            self.assertEqual(await asyncio.wait_for(asyncio.gather(first_request, second_request), 3), [out, out])
+            self.assertEqual(await self.app.summarize_chat_context(previous), out)
             self.assertEqual((out["status"], out["summary"], out["messageCount"]), ("ready", "Background summary", 2))
             worker.assert_awaited_once()
 
-    async def test_failed_or_canceled_pregeneration_stays_unavailable(self):
+    async def test_previous_chat_summary_rejects_cross_session_and_cross_repo_ranges(self):
+        repo = "owner/repo"
+        self.app.repos = {repo: [{"id": "p1", "name": "Repo"}]}
+        first = self.runner.chat("user", "Old topic", repo=repo)
+        foreign = self.runner.chat("user", "Other repo", repo="owner/other")
+        marker = self.runner.chat("system", "Started a new coordinator session.", repo=repo)
+        last = self.runner.chat("user", "New topic", repo=repo)
+        with patch.object(self.runner, "start_chat_summary") as worker:
+            for start, end in ((first, last), (first, foreign), (foreign, foreign), (marker, marker)):
+                with self.assertRaisesRegex(ValueError, "one session"):
+                    await self.app.summarize_chat_context({"project": "p1", "startId": start, "endId": end})
+            worker.assert_not_called()
+
+    async def test_summary_execution_timeout_starts_after_acquiring_slot(self):
+        repo = "owner/repo"
+        message = self.runner.chat("user", "A topic", repo=repo)
+        self.runner.summary_slots = asyncio.Semaphore(0)
+        real_timeout = asyncio.timeout
+        with (patch("symphony.runner.asyncio.timeout", wraps=real_timeout) as execution_timeout,
+              patch.object(self.runner, "summarize_chat", return_value="A summary")):
+            job = self.runner.start_chat_summary((repo, message, message))
+            await asyncio.sleep(0)
+            execution_timeout.assert_not_called()
+            self.runner.summary_slots.release()
+            self.assertEqual((await asyncio.wait_for(job, 3))["summary"], "A summary")
+            execution_timeout.assert_called_once_with(95)
+
+    async def test_failed_pregeneration_retries_and_canceled_job_cleans_up(self):
         repo = "owner/repo"
         self.app.repos = {repo: [{"id": "p1", "name": "Repo"}]}
         first = self.runner.chat("user", "First topic", repo=repo)
@@ -260,8 +292,9 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.runner, "summarize_chat", side_effect=RuntimeError("Unavailable")) as worker:
             self.runner.record_session_reset(repo)
             await asyncio.wait_for(self.runner.summary_jobs[(repo, first, first)], 3)
-            self.assertEqual((await self.app.summarize_chat_context(request))["status"], "unavailable")
             worker.assert_awaited_once()
+        with patch.object(self.runner, "summarize_chat", return_value="Retried summary"):
+            self.assertEqual((await self.app.summarize_chat_context(request))["summary"], "Retried summary")
 
         next_id = self.runner.chat("user", "Next topic", repo=repo)
         started = asyncio.Event()
@@ -283,8 +316,7 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(task, 3)
         self.assertTrue(cleaned_up.is_set())
         self.assertFalse(self.runner.summary_jobs)
-        self.assertEqual((await self.app.summarize_chat_context(
-            {"project": "p1", "startId": next_id, "endId": next_id}))["status"], "unavailable")
+        self.assertIsNone(self.runner.cached_chat_summary((repo, next_id, next_id)))
 
     async def test_idle_http_handler(self):
         loop = asyncio.get_running_loop()

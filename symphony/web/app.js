@@ -3094,9 +3094,8 @@ async function summarizeAndCopyContext(button, range = null) {
   };
   button.disabled = true;
   button.setAttribute("aria-busy", "true");
-  button.textContent = range ? "Checking summary…" : "Summarizing…";
+  button.textContent = "Summarizing…";
   button.dataset.state = "loading";
-  let summaryStatus = "";
   try {
     let summary = copy.summary;
     let clipboardWrite;
@@ -3106,10 +3105,9 @@ async function summarizeAndCopyContext(button, range = null) {
       const request = api("/api/chat/summarize", {
         method: "POST",
         headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-        signal: globalThis.AbortSignal?.timeout(range ? 10000 : 110000),
+        signal: globalThis.AbortSignal?.timeout(110000),
         body: JSON.stringify(payload),
       }).then((result) => {
-        summaryStatus = result?.status;
         if (Number.isFinite(result?.endId)) copy.endId = result.endId;
         const text = String(result?.summary || "").trim();
         if (!text) throw new Error(result?.error || "No summary is available for this session.");
@@ -3152,13 +3150,8 @@ async function summarizeAndCopyContext(button, range = null) {
     showResult("Copied!", "copied", 2000);
   } catch (error) {
     if (!isCurrent()) return;
-    if (range && summaryStatus === "pending") {
-      button.title = "The previous session’s summary is still being generated. Try again in a moment.";
-      showResult("Summary pending", "pending", 3000);
-    } else {
-      button.title = error?.message || "Could not summarize context.";
-      showResult(range ? "Summary unavailable" : "Summary failed", "error", 3000);
-    }
+    button.title = error?.message || "Could not summarize context.";
+    showResult(range ? "Summary unavailable" : "Summary failed", "error", 3000);
   } finally {
     if (isCurrent()) {
       button.disabled = false;
