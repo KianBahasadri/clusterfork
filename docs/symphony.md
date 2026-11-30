@@ -38,6 +38,10 @@ and **Alt+ArrowLeft/ArrowRight** (rebindable) switches to the previous/next
 visible project in the current chip bar order. Idle projects are grouped under
 **Sleeping**. The selected project stays visible when Sleeping is collapsed,
 and new work, unread activity, and errors bring projects out of the group.
+A traveling light outlines each chip with an active worker. Inactive tabs
+flash for unseen errors, queued approvals, ready previews and finished
+coordinator turns. Selecting a tab acknowledges those events and leaves
+its status indicator visible. Reduced motion uses steady highlights.
 **Paused** stays in its own dimmed group at the end. Both disclosures show a
 label with a count when closed and a chevron when open. **All
 repositories** uses the global cross-repository session (`repo=""`), combines

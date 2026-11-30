@@ -158,7 +158,10 @@ let lastMessage = 0;
 let tasks = [];
 let workByRepo = {};
 let repoWorkDetail = {};
+let repoAttention = {};
+let initialCoordinatorAttention = null;
 const acknowledgedChipAttention = new Map();
+const unseenAttentionRepos = new Set();
 const lastProjectStatuses = new Map();
 let projectStatusesInitialized = false;
 let appearanceState = loadCachedAppearance();
@@ -2057,31 +2060,28 @@ function chipAttentionState(project, tab) {
   return {status: "idle", workKind: "", errored: false};
 }
 
-function acknowledgeProjectAttention(projectId) {
-  const project = projectCache.get(projectId);
-  if (!project) return;
-  const tab = projectTabs().find((chip) => chip.dataset.project === projectId);
-  const info = chipAttentionState(project, tab);
-  if (info.status === "waiting" || info.errored) {
-    acknowledgedChipAttention.set(projectId, info.status + ":" + (info.errored ? "err" : "ok"));
-  }
-}
-
 function renderProjectIndicators() {
   let pausedHasUnread = false;
+  unseenAttentionRepos.clear();
   for (const tab of projectTabs()) {
     const repo = tab.dataset.repo || "";
     const project = projectCache.get(tab.dataset.project);
+    let needsAttention = false;
     if (project) {
       const info = chipAttentionState(project, tab);
       const {status, workKind, errored} = info;
-      const attnKey = status + ":" + (errored ? "err" : "ok");
-      if (status !== "waiting" && !errored) {
-        acknowledgedChipAttention.delete(project.id);
-      }
-      const acknowledged = acknowledgedChipAttention.get(project.id) === attnKey;
-      const blinkIcon = (status === "waiting" || errored) && !acknowledged;
-      const blinkChip = errored && !acknowledged;
+      const events = [...(repoAttention[repo] || [])];
+      if (status === "waiting" || errored) events.push(`status:${status}`);
+      const seen = acknowledgedChipAttention.get(project.id);
+      const observed = events.filter((token) => project.id === selected || seen?.has(token)
+        || initialCoordinatorAttention?.has(token));
+      if (observed.length) acknowledgedChipAttention.set(project.id, new Set(observed));
+      else acknowledgedChipAttention.delete(project.id);
+      needsAttention = observed.length < events.length;
+      if (needsAttention && repo) unseenAttentionRepos.add(repo);
+      if (needsAttention) tab.dataset.attention = errored ? "error" : "waiting";
+      else delete tab.dataset.attention;
+      tab.toggleAttribute("data-worker-outline", workKind === "worker" || workKind === "both");
       const indicator = tab.querySelector(".project-status");
       if (indicator.dataset.status !== status || (indicator.dataset.workKind || "") !== workKind) {
         indicator.dataset.status = status;
@@ -2095,13 +2095,11 @@ function renderProjectIndicators() {
           : ({waiting: "Waiting for attention", idle: "Idle", stopped: "Work stopped"}[status]);
         tab.title = [...new Set([project.name, project.status?.name, description].filter(Boolean))].join(" · ");
       }
-      indicator.dataset.blink = blinkIcon ? "true" : "false";
-      tab.dataset.errorBlink = blinkChip ? "true" : "false";
     }
     const unread = Boolean(repo && repo !== selectedRepo && unreadRepos.has(repo));
     tab.toggleAttribute("data-unread", unread);
-    tab.setAttribute("aria-label", unread ? tab.title + " (unread activity)" : tab.title);
-    if (unread && tab.dataset.paused === "true") pausedHasUnread = true;
+    tab.setAttribute("aria-label", tab.title + (needsAttention ? " (needs attention)" : unread ? " (unread activity)" : ""));
+    if ((unread || needsAttention) && tab.dataset.paused === "true") pausedHasUnread = true;
   }
   const toggle = byId("paused-projects-toggle");
   if (toggle) toggle.toggleAttribute("data-unread", !projectGroupsOpen.paused && pausedHasUnread);
@@ -2675,6 +2673,7 @@ function orderedProjects() {
   const sleeping = [];
   for (const project of ordered.active) {
     const group = chipAttentionState(project).status === "idle" && !unreadRepos.has(project.repo)
+      && !unseenAttentionRepos.has(project.repo)
       ? sleeping : active;
     group.push(project);
   }
@@ -2692,7 +2691,7 @@ function projectChipOrderKey(ordered) {
 function syncProjectChipOrder() {
   if (projectDrag || !currentProjects.length) return;
   if (typeof projectChipStatusBucket === "function" && typeof applyProjectStatusTriggers === "function") {
-    const attention = {workByRepo, unreadRepos};
+    const attention = {workByRepo, unreadRepos: new Set([...unreadRepos, ...unseenAttentionRepos])};
     const nextStatuses = new Map();
     for (const project of currentProjects) {
       nextStatuses.set(project.id, projectChipStatusBucket(project, attention));
@@ -2828,7 +2827,6 @@ function selectProject(project, {animate = true} = {}) {
   capturePaneScroll();
   if (project !== selected) resetComposerSummary();
   selected = project;
-  if (project) acknowledgeProjectAttention(project);
   if (currentProjects.length) saveSelectedProject(project);
   const hasRepo = projectRepos.has(project);
   const nextRepo = hasRepo ? projectRepos.get(project) : selectedRepo;
@@ -4116,6 +4114,10 @@ async function poll() {
     if (tasksChanged) syncChatPreviews();
     workByRepo = state.workByRepo || {};
     repoWorkDetail = state.repoWorkDetail || {};
+    repoAttention = state.repoAttention || {};
+    if (initialCoordinatorAttention === null) {
+      initialCoordinatorAttention = new Set(Object.values(repoAttention).flat().filter((token) => token.startsWith("turn:")));
+    }
     if (state.appearance) applyAppearance(state.appearance);
     if (state.projects) {
       if (!issueRevision) selected = selectableProject(state.projects, selected || state.view);

@@ -2352,8 +2352,9 @@ EMPTY= # comment
         self.assertIn(REPO, global_state["repoActivity"])
 
         with patch.object(self.runner, "status", return_value=[
-            {"repo": REPO, "phase": "parked"}, {"repo": REPO, "phase": "ci"},
-            {"repo": "owner/stopped", "phase": "finish_failed"}, {"repo": "owner/waiting", "phase": "queued"},
+            {"repo": REPO, "phase": "parked", "issue": "KIAN-1"}, {"repo": REPO, "phase": "ci", "issue": "KIAN-2"},
+            {"repo": "owner/stopped", "phase": "finish_failed", "issue": "KIAN-3"},
+            {"repo": "owner/waiting", "phase": "queued", "issue": "KIAN-4"},
         ]):
             app.coordinator.turns["owner/chat"] = "turn"
             state = await app.state(0, project="")

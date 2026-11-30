@@ -1310,6 +1310,17 @@ class Symphony:
         waiting_repos.update(task["repo"] for task in tasks if task["repo"] and task["phase"] == "preview")
         waiting_repos.update(repo for repo, (card, *_) in self.coordinator.kubectl_active.items()
                              if repo and card["status"] == "pending")
+        repo_attention = {}
+        for row in self.runner.rows("""SELECT repo, MAX(id) AS id FROM coordinator_turns
+                                      WHERE repo<>'' AND status<>'cancelled' GROUP BY repo"""):
+            repo_attention[row["repo"]] = [f"turn:{row['id']}"]
+        for task in tasks:
+            if task["repo"] and task["phase"] in (*STOPPED_PHASES, "preview"):
+                repo_attention.setdefault(task["repo"], []).append(
+                    f"{task['phase']}:{task['issue']}:{task.get('attempts', 0)}:{task.get('preview_revision', '')}")
+        for repo, (card, *_) in self.coordinator.kubectl_active.items():
+            if repo and card["status"] == "pending":
+                repo_attention.setdefault(repo, []).append(f"approval:{card['id']}")
         all_status_repos = stopped_repos | worker_repos | coord_repos | waiting_repos
         work_by_repo = {}
         repo_work_detail = {}
@@ -1356,6 +1367,7 @@ class Symphony:
             "heldIssues": self.runner.held_plans(),
             "workByRepo": work_by_repo,
             "repoWorkDetail": repo_work_detail,
+            "repoAttention": repo_attention,
             "appearance": self.appearance_state(),
             "signedIn": bool(self.coordinator.account),
             "login": login,

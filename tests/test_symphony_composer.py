@@ -2855,23 +2855,22 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
   vm.runInContext('saveProjectOrder(["p1", "p2", "p3"]); renderProjectChips(); syncProjectTabSelection(); renderProjectIndicators(); syncProjectChipOrder();', ctx);
   const orderAfterManual = doc.getElementById("repos").querySelectorAll('button[role="tab"]').map((t) => t.dataset.project);
 
-  // KIAN-1211: waiting blinks icon only, error blinks icon + chip, clicking chip acknowledges and stops blinking while keeping status
+  // Viewed events stay acknowledged until a new attention event arrives.
+  ctx.selectProject("p1");
   vm.runInContext('workByRepo = {"o/r1": "waiting", "o/r2": "stopped", "o/r3": "working"}; repoWorkDetail = {"o/r1": {waiting: true}, "o/r2": {stopped: true}, "o/r3": {worker: true, coordinator: true}}; renderProjectIndicators();', ctx);
   const tab1 = doc.getElementById("repos").querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "p1");
   const tab2 = doc.getElementById("repos").querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "p2");
   const tab3 = doc.getElementById("repos").querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "p3");
   const beforeAck = {
     p1Status: tab1.querySelector(".project-status").dataset.status,
-    p1Blink: tab1.querySelector(".project-status").dataset.blink,
-    p2Blink: tab2.querySelector(".project-status").dataset.blink,
-    p2ChipBlink: tab2.dataset.errorBlink,
+    p1Attention: tab1.dataset.attention ?? null,
+    p2Attention: tab2.dataset.attention ?? null,
     p3WorkKind: tab3.querySelector(".project-status").dataset.workKind,
   };
   ctx.selectProject("p2");
   const afterAckP2 = {
     p2Status: tab2.querySelector(".project-status").dataset.status,
-    p2Blink: tab2.querySelector(".project-status").dataset.blink,
-    p2ChipBlink: tab2.dataset.errorBlink,
+    p2Attention: tab2.dataset.attention ?? null,
   };
 
   // KIAN-1207: next/prev project follows current visible chip bar order
@@ -2882,6 +2881,11 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
   const afterNext = vm.runInContext("selected", ctx);
   ctx.runShortcutAction("prev-project");
   const afterPrev = vm.runInContext("selected", ctx);
+  ctx.selectProject("p1");
+  const currentTab2 = doc.getElementById("repos").querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "p2");
+  const stillAcknowledged = currentTab2.dataset.attention ?? null;
+  vm.runInContext('repoAttention = {"o/r2": ["turn:22"]}; renderProjectIndicators();', ctx);
+  const newEvent = currentTab2.dataset.attention ?? null;
 
   // KIAN-1216: Appearance timestamps + theme
   doc.getElementById("config-appearance-timestamps").checked = true;
@@ -2894,7 +2898,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 
   console.log(JSON.stringify({
     shortcutIds, orderAfterTrigger, orderAfterManual, beforeAck, afterAckP2,
-    expectedNext, afterNext, afterPrev, themeAttr: docEl.dataset.theme,
+    expectedNext, afterNext, afterPrev, stillAcknowledged, newEvent, themeAttr: docEl.dataset.theme,
     showTsAttr: doc.getElementById("chat-log").dataset.showTimestamps,
     msgHasTime, configPosts,
   }));
@@ -2912,11 +2916,13 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(res["orderAfterTrigger"], ["", "p2", "p1", "p3"])
         self.assertEqual(res["orderAfterManual"], ["", "p1", "p2", "p3"])
         self.assertEqual(res["beforeAck"], {
-            "p1Status": "waiting", "p1Blink": "true",
-            "p2Blink": "true", "p2ChipBlink": "true",
+            "p1Status": "waiting", "p1Attention": None,
+            "p2Attention": "error",
             "p3WorkKind": "both",
         })
-        self.assertEqual(res["afterAckP2"], {"p2Status": "stopped", "p2Blink": "false", "p2ChipBlink": "false"})
+        self.assertEqual(res["afterAckP2"], {"p2Status": "stopped", "p2Attention": None})
+        self.assertIsNone(res["stillAcknowledged"])
+        self.assertEqual(res["newEvent"], "error")
         self.assertEqual(res["afterNext"], res["expectedNext"])
         self.assertEqual(res["afterPrev"], "p2")
         self.assertEqual(res["themeAttr"], "light")

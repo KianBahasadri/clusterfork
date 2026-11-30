@@ -2854,10 +2854,14 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(indicator.text_content(), "Zzz")
         self.page.evaluate('async () => { window.chipWork = {"owner/a": "working"}; await poll(); }')
         self.assertEqual(indicator.get_attribute("data-status"), "working")
-        self.assertEqual(indicator.evaluate('el => getComputedStyle(el, "::before").animationName'),
-                         "symphony-turn-spin")
+        chip = self.page.locator('[data-project="proj-a"]')
+        self.assertEqual(chip.evaluate('el => getComputedStyle(el, "::before").animationName'),
+                         "symphony-chip-outline")
+        chip.evaluate('el => cancelElementMotion(el)')
+        self.assertEqual(chip.evaluate('el => getComputedStyle(el, "::before").animationName'),
+                         "symphony-chip-outline")
         self.page.emulate_media(reduced_motion="reduce")
-        self.assertEqual(indicator.evaluate('el => getComputedStyle(el, "::before").animationName'), "none")
+        self.assertEqual(chip.evaluate('el => getComputedStyle(el, "::before").animationName'), "none")
         self.assertTrue(self.page.locator("#paused-projects-list").is_hidden())
         self.page.locator("#paused-projects-toggle").click()
         self.assertFalse(self.page.locator("#paused-projects-list").is_hidden())

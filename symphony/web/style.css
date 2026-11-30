@@ -246,6 +246,7 @@ main[data-backlog-collapsed] #backlog-toggle .icon { transform: rotate(180deg); 
 main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
 #repos { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #repos .project-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -262,6 +263,20 @@ main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
   user-select: none;
 }
 #repos .project-chip[data-chip-group] { touch-action: none; }
+#repos .project-chip[data-worker-outline]::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 14px;
+  height: 2px;
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--focus));
+  box-shadow: 0 0 5px var(--focus);
+  offset-path: inset(0 round 999px);
+  animation: symphony-chip-outline 1.7s linear infinite;
+}
+@keyframes symphony-chip-outline { to { offset-distance: 100%; } }
 #repos .project-chip:hover:not(:disabled):not([aria-selected="true"]) {
   background: var(--surface-raised);
   border-color: var(--line-strong);
@@ -315,15 +330,7 @@ main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
 .project-status[data-status="working"]::after {
   grid-area: 1 / 1;
 }
-.project-status[data-status="working"]:not([data-work-kind="coordinator"])::before {
-  content: "";
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid var(--line-strong);
-  border-top-color: var(--ink-strong);
-  border-radius: 50%;
-  animation: symphony-turn-spin .9s linear infinite;
-}
+.project-status[data-work-kind="worker"] { display: none; }
 .project-status[data-status="working"][data-work-kind="coordinator"]::after,
 .project-status[data-status="working"][data-work-kind="both"]::after {
   content: "";
@@ -348,29 +355,28 @@ main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
   box-shadow: 0 0 0 2px var(--caution-soft);
 }
 .project-status[data-status="stopped"] { color: var(--danger); }
-.project-status[data-blink="true"] { animation: symphony-attention-blink 1.1s ease-in-out infinite; }
-#repos .project-chip[data-error-blink="true"] {
-  border-color: var(--danger);
-  animation: symphony-chip-error-blink 1.1s ease-in-out infinite;
+#repos .project-chip[data-attention] {
+  --chip-attention: var(--caution);
+  border-color: var(--chip-attention);
+  background: color-mix(in srgb, var(--chip-attention) 18%, var(--surface-raised));
+  animation: symphony-chip-attention 1.1s ease-in-out infinite;
 }
+#repos .project-chip[data-attention="error"] { --chip-attention: var(--danger); }
 .project-status .icon { width: 14px; height: 14px; }
 @keyframes symphony-coord-pulse {
   0%, 100% { transform: scale(.82); opacity: .7; }
   50% { transform: scale(1.15); opacity: 1; }
 }
-@keyframes symphony-attention-blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: .28; }
-}
-@keyframes symphony-chip-error-blink {
-  0%, 100% { background: color-mix(in srgb, var(--danger) 18%, var(--surface-raised)); border-color: var(--danger); }
-  50% { background: var(--surface); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
+@keyframes symphony-chip-attention {
+  0%, 100% { background: color-mix(in srgb, var(--chip-attention) 26%, var(--surface-raised)); }
+  50% { background: var(--surface); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .project-status[data-status="working"]:not([data-work-kind="coordinator"])::before,
+  #repos .project-chip[data-worker-outline] { outline: 1px solid var(--focus); }
+  #repos .project-chip[data-worker-outline]::before { display: none; }
+  #repos .project-chip[data-worker-outline]::before,
   .project-status[data-status="working"][data-work-kind]::after,
-  .project-status[data-blink="true"],
-  #repos .project-chip[data-error-blink="true"] { animation: none; }
+  #repos .project-chip[data-attention] { animation: none; }
 }
 .project-group-section { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: 100%; }
 .project-group-toggle {
