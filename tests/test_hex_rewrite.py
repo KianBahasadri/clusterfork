@@ -118,6 +118,17 @@ class RecentDictationTests(unittest.TestCase):
         self.assertEqual(data["recent_dictations"], history)
         self.assertEqual(data["vocabulary"], [{"term": "Kobo"}])
 
+    def test_shipped_prompt_preserves_intended_values_without_freezing_number_format(self):
+        profile = (Path(rewrite.__file__).with_name("prompt.md")).read_text()
+        settings = {"dictation_processing": {"default_mode": {"post_processing": {"prompt": profile}}}}
+        prompt = rewrite.build_prompt("Use 2000 total. Actually, reduce it to 1500.", {}, [], settings)
+        instructions = prompt.split("JSON data to edit:\n", 1)[0]
+        self.assertIn("Keep the intended numbers, dates, amounts, units", instructions)
+        self.assertIn("remove the superseded wording", instructions)
+        for rigid_instruction in ("written in digits exactly", "Do not insert thousands separators",
+                                  "Do not change retained decimals or units", "omit a superseded value only"):
+            self.assertNotIn(rigid_instruction, instructions)
+
     def test_history_failure_still_allows_current_text_to_be_rewritten(self):
         with patch.object(rewrite, "HISTORY_PATH") as history_file:
             history_file.read_text.side_effect = OSError("unavailable")
