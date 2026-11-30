@@ -383,6 +383,21 @@
       <h2 id="issue-dialog-title">Issue details</h2>
     </div>
   </dialog>
+  <dialog id="repo-file-dialog" aria-labelledby="repo-file-title">
+    <header class="repo-file-header">
+      <h2 id="repo-file-title">Repository file</h2>
+      <div class="repo-file-actions">
+        <button id="repo-file-copy-path" type="button" disabled>Copy path</button>
+        <button id="repo-file-copy-content" type="button" disabled>Copy content</button>
+        <button id="repo-file-close" type="button" autofocus>Close</button>
+      </div>
+    </header>
+    <p id="repo-file-status" role="status" class="muted" hidden></p>
+    <div class="repo-file-body">
+      <div id="repo-file-content" tabindex="0" aria-labelledby="repo-file-title"></div>
+      <nav id="repo-file-outline" aria-label="File outline" hidden></nav>
+    </div>
+  </dialog>
   <dialog id="image-dialog" class="image-dialog" aria-labelledby="image-dialog-caption">
     <header class="image-dialog-header">
       <p id="image-dialog-caption" class="muted"></p>

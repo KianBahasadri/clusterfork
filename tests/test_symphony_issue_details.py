@@ -2,19 +2,74 @@
 
 from copy import deepcopy
 from io import BytesIO
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request
 
-from symphony.__main__ import Handler
+from symphony.__main__ import Handler, Symphony
 from symphony.issue_details import (
-    AssetRedirect, CONNECTIONS, asset_url, issue_details, markdown, open_asset,
+    AssetRedirect, CONNECTIONS, asset_url, coordinator_markdown, issue_details, markdown, open_asset, read_repo_file,
 )
 
 
 UPLOAD = "https://uploads.linear.app/workspace/file/screenshot.png"
+
+
+class RepoFileTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "checkout"
+        self.root.mkdir()
+        for path, data in {
+            "app.py": b"class Service:\n    def run(self):\n        return 42\n",
+            "Guide.md": b"# Getting started\n\n## Run it\n\n<script>unsafe</script>\n",
+            ".env": b"KEY=fixture-untracked-or-committed-secret",
+            "private-key.pem": b"fixture key",
+            "manifest.yaml": b"kind: Secret\ndata:\n  token: fixture\n",
+            "binary": b"ascii\x00data",
+            "large": b"a" * (128 * 1024 + 1),
+        }.items():
+            (self.root / path).write_bytes(data)
+        (self.root.parent / "outside.txt").write_text("outside")
+        (self.root / "symlink.txt").symlink_to(self.root.parent / "outside.txt")
+        for args in (("init", "--quiet"), ("add", "-A"), ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                     "commit", "--quiet", "-m", "Fixture")):
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, timeout=5)
+        (self.root / "untracked.txt").write_text("Untracked")
+
+    def test_coordinator_renders_only_safe_enrolled_links_with_valid_anchors(self):
+        root = self.root.as_uri()
+        source = (f"[code]({root}/app.py#L2-L3) [outside]({root}/../outside.txt) "
+                  f"[secret]({root}/.env) [wrong]({root}/Guide.md#L3-L2) "
+                  "[unmapped](file:///tmp/another-repo/README.md) [web](https://example.test)")
+        result = coordinator_markdown(source, {"owner/repo": self.root})
+        self.assertIn('data-repo-file="app.py" data-file-repo="owner/repo" data-line-start="2" data-line-end="3"', result)
+        self.assertEqual(result.count("data-repo-file="), 1)
+        self.assertEqual(result.count('href="#harmful-link"'), 4)
+        self.assertIn('href="https://example.test"', result)
+
+    async def test_endpoint_rejects_unenrolled_paths_secrets_symlinks_and_untracked_files(self):
+        app = SimpleNamespace(repos={"owner/repo": []}, runner=SimpleNamespace(repo_dir=lambda repo: self.root))
+        with self.assertRaisesRegex(ValueError, "enrolled repository"):
+            await Symphony.repo_file(app, "unknown/repo", "app.py")
+        for path in ("../outside.txt", str(self.root / "app.py"), ".env", ".git/config", "symlink.txt", "untracked.txt",
+                     "private-key.pem", "manifest.yaml", "binary", "large"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                await Symphony.repo_file(app, "owner/repo", path)
+        (self.root / "app.py").write_text("Uncommitted contents")
+        code = await Symphony.repo_file(app, "owner/repo", "app.py")
+        self.assertEqual(code["text"], "class Service:\n    def run(self):\n        return 42\n")
+        self.assertEqual(code["outline"], [{"label": "Service", "line": 1}, {"label": "run", "line": 2}])
+        document = read_repo_file(self.root, "Guide.md")
+        self.assertEqual([item["label"] for item in document["outline"]], ["Getting started", "Run it"])
+        self.assertIn('id="repo-file-heading-2"', document["html"])
+        self.assertNotIn("<script>", document["html"])
 
 
 class IssueDetailsTests(unittest.IsolatedAsyncioTestCase):

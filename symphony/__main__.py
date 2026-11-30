@@ -27,7 +27,7 @@ from uuid import uuid4
 
 from .antigravity import Antigravity, KUBECTL_BRIDGE_SECONDS, TOOL_SPECS, is_usage_error
 from .execution import card_stage, execution_payload, history_summary
-from .issue_details import issue_details, markdown, open_asset
+from .issue_details import coordinator_markdown, issue_details, markdown, open_asset, read_repo_file
 from .metrics import render_metrics
 from .preview import TASK_ID_RE, byte_range, open_video
 from .runner import (
@@ -218,7 +218,7 @@ def _render_activity_items(items):
     return rendered
 
 
-def chat_message(row):
+def chat_message(row, repo_roots=None):
     message = dict(row)
     created_at = message.pop("created_at", None)
     if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
@@ -234,12 +234,12 @@ def chat_message(row):
         meta = {}
     if isinstance(meta, dict) and meta:
         if isinstance(meta.get("compactionText"), str) and meta["compactionText"].strip():
-            meta = {**meta, "compactionHtml": markdown(meta["compactionText"])}
+            meta = {**meta, "compactionHtml": coordinator_markdown(meta["compactionText"], repo_roots)}
         if isinstance(meta.get("activity"), list):
             meta = {**meta, "activity": _render_activity_items(meta["activity"])}
         message["meta"] = meta
     if message["role"] == "assistant":
-        message["html"] = markdown(message["text"])
+        message["html"] = coordinator_markdown(message["text"], repo_roots)
     return message
 
 
@@ -1272,11 +1272,12 @@ class Symphony:
             "SELECT * FROM chat WHERE id > ? AND repo = ? ORDER BY id LIMIT 200",
             (after, active_repo),
         )
-        messages = [chat_message(row) for row in rows]
+        repo_roots = {repo: self.runner.repo_dir(repo) for repo in self.repos}
+        messages = [chat_message(row, repo_roots) for row in rows]
         text = self.coordinator.stream_for(active_repo)
         cached_text, cached_html = self.stream_caches.get(active_repo, ("", ""))
         if cached_text != text:
-            cached_html = markdown(text) if text else ""
+            cached_html = coordinator_markdown(text, repo_roots) if text else ""
             self.stream_caches[active_repo] = (text, cached_html)
         stream_activity = self.stream_activity_for(active_repo)
         raw_buttons = self.runner.repo_buttons(active_repo) if active_repo else []
@@ -1405,6 +1406,11 @@ class Symphony:
         if self.runner.draining and any(task["phase"] in DRAINING_PHASES for task in tasks):
             return False
         return True
+
+    async def repo_file(self, repo, path):
+        if repo not in self.repos:
+            raise ValueError("Select an enrolled repository.")
+        return await asyncio.to_thread(read_repo_file, self.runner.repo_dir(repo), path)
 
     async def metrics(self):
         return render_metrics(self)
@@ -1899,6 +1905,16 @@ class Handler(BaseHTTPRequestHandler):
                     self.json_response(self.run_async(app.repo_env(repo[0])))
                 except (OSError, RuntimeError, ValueError) as error:
                     self.json_response({"error": str(error) or "Could not read .env."}, 400)
+            elif url.path == "/api/repo-file":
+                if not self.valid_origin() or self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}:
+                    self.json_response({"error": "Use the same Symphony origin."}, 403)
+                    return
+                try:
+                    repo, = params.get("repo", [])
+                    path, = params.get("path", [])
+                    self.json_response(self.run_async(app.repo_file(repo, path), timeout=10))
+                except (ValueError, RuntimeError, OSError) as error:
+                    self.json_response({"error": str(error) or "Could not preview this file."}, 400)
             elif url.path == "/api/linear-asset":
                 self.linear_asset(params.get("url", [""])[0])
             elif url.path == "/api/chat-image":

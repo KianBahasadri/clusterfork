@@ -216,9 +216,14 @@ from that session's messages. If the browser requires
 a second click for clipboard access, **Copy generated summary** copies the
 result already on hand. Expand the compaction notice to see Antigravity's
 captured checkpoint text.
-Assistant Markdown renders incrementally in place with raw HTML escaped and
-unsafe URL schemes blocked; user and worker messages remain plain text. Live
-Antigravity CLI activity (tool starts/inputs/outputs, retries, warnings, errors,
+Assistant Markdown renders incrementally with raw HTML escaped and unsafe URL
+schemes blocked. User and worker messages remain plain text.
+Coordinator file links into enrolled checkouts show a short snippet on hover
+or focus. Click to open committed UTF-8 files with line highlights, an outline,
+and copy controls. Markdown files use formatted headings and a table of contents.
+File previews exclude credentials, Git internals, symlinks and files over
+128 KiB or 4,000 lines.
+Live Antigravity CLI activity (tool starts/inputs/outputs, retries, warnings, errors,
 thinking, and reply text) streams in chronological order and is retained on
 completed coordinator turns; tools are visible by default and thinking is hidden
 by default. `/thinking` and `/show-thinking` toggle thinking visibility

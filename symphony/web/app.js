@@ -1435,11 +1435,7 @@ function bindPlanCardPopup(button, identifiers) {
     popup.showPopover({source: button});
     button.setAttribute("aria-controls", popup.id);
     button.setAttribute("aria-expanded", "true");
-    const anchor = button.getBoundingClientRect();
-    const {width, height} = popup.getBoundingClientRect();
-    popup.style.left = Math.max(12, Math.min(anchor.left, window.innerWidth - width - 12)) + "px";
-    popup.style.top = Math.max(12, Math.min(anchor.top >= height + 16 ? anchor.top - height - 4 : anchor.bottom + 4,
-      window.innerHeight - height - 12)) + "px";
+    positionPopover(button, popup);
     springAnimate(popup, [
       {opacity: 0, transform: "translateY(6px) scale(0.95)"},
       {opacity: 1, transform: "translateY(-1.5px) scale(1.015)", offset: 0.62},
@@ -1489,6 +1485,14 @@ function bindPlanCardPopup(button, identifiers) {
 
 function acceptPlanLabel(issueId) {
   return issueId ? `Accept plan for ${issueId} · Tier 1` : "Accept & dispatch · Tier 1";
+}
+
+function positionPopover(trigger, popup) {
+  const anchor = trigger.getBoundingClientRect();
+  const {width, height} = popup.getBoundingClientRect();
+  popup.style.left = Math.max(12, Math.min(anchor.left, window.innerWidth - width - 12)) + "px";
+  popup.style.top = Math.max(12, Math.min(anchor.top >= height + 16 ? anchor.top - height - 4 : anchor.bottom + 4,
+    window.innerHeight - height - 12)) + "px";
 }
 
 function liveIssueIndex() {
@@ -2869,6 +2873,167 @@ function selectProject(project, {animate = true} = {}) {
 function imageUrl(name) {
   return "/api/chat-image?name=" + encodeURIComponent(name);
 }
+
+const repoFileDialog = byId("repo-file-dialog");
+const repoFileContent = byId("repo-file-content");
+const repoFileOutline = byId("repo-file-outline");
+const repoFileStatus = byId("repo-file-status");
+const repoFileCopyPath = byId("repo-file-copy-path");
+const repoFileCopyContent = byId("repo-file-copy-content");
+let repoFilePopup = null;
+let repoFileTrigger = null;
+let openRepoFile = null;
+
+function fetchRepoFile(link, signal) {
+  const query = new URLSearchParams({repo: link.dataset.fileRepo, path: link.dataset.repoFile});
+  return api(`/api/repo-file?${query}`, {signal: AbortSignal.any([signal, AbortSignal.timeout(10000)])});
+}
+
+function closeRepoFilePopup() {
+  if (!repoFilePopup) return;
+  const {node, request} = repoFilePopup;
+  repoFilePopup = null;
+  request.abort();
+  node.remove();
+}
+
+async function previewRepoFile(link) {
+  if (!link || repoFileDialog?.open || !globalThis.HTMLElement?.prototype.showPopover || repoFilePopup?.link === link) return;
+  closeRepoFilePopup();
+  const node = element("div", "", "plan-card-popup repo-file-popover");
+  const snippet = element("pre", "Loading file…");
+  node.setAttribute("popover", "manual");
+  node.append(element("strong", link.dataset.repoFile), snippet);
+  document.body.append(node);
+  node.showPopover();
+  positionPopover(link, node);
+  const popup = {node, link, request: new AbortController()};
+  repoFilePopup = popup;
+  try {
+    const file = await fetchRepoFile(link, popup.request.signal);
+    if (repoFilePopup !== popup || !link.isConnected) {
+      if (repoFilePopup === popup) closeRepoFilePopup();
+      return;
+    }
+    const lines = file.text.split(/\r?\n/);
+    const start = Math.max(0, Math.min(lines.length - 1, Number(link.dataset.lineStart || 1) - 1) - 2);
+    snippet.textContent = lines.slice(start, start + 7).map((line, index) => `${start + index + 1}  ${line.slice(0, 200)}`).join("\n");
+    positionPopover(link, node);
+  } catch (error) {
+    if (repoFilePopup === popup) snippet.textContent = error.message || "File unavailable.";
+  }
+}
+
+function showRepoFileStatus(message) {
+  repoFileStatus.textContent = message;
+  repoFileStatus.hidden = !message;
+}
+
+function scrollRepoFileTo(id, center = false) {
+  const row = byId(id);
+  if (!row) return;
+  const top = repoFileContent.scrollTop + row.getBoundingClientRect().top - repoFileContent.getBoundingClientRect().top;
+  repoFileContent.scrollTo({top: top - (center ? repoFileContent.clientHeight / 2 : 0),
+    behavior: center || prefersReducedMotion() ? "instant" : "smooth"});
+}
+
+async function showRepoFile(link) {
+  closeRepoFilePopup();
+  openRepoFile?.request.abort();
+  repoFileTrigger = link;
+  const view = {request: new AbortController(), file: null};
+  openRepoFile = view;
+  repoFileContent.replaceChildren();
+  repoFileOutline.replaceChildren();
+  repoFileOutline.hidden = true;
+  repoFileCopyPath.disabled = repoFileCopyContent.disabled = true;
+  byId("repo-file-title").textContent = link.dataset.repoFile;
+  showRepoFileStatus("Loading file…");
+  openModal(repoFileDialog);
+  try {
+    const file = await fetchRepoFile(link, view.request.signal);
+    if (openRepoFile !== view) return;
+    view.file = file;
+    byId("repo-file-title").textContent = file.path;
+    const isMarkdown = file.kind === "markdown";
+    repoFileContent.className = isMarkdown ? "repo-file-markdown issue-markdown" : "repo-file-code";
+    const first = Number(link.dataset.lineStart || 0);
+    const last = Number(link.dataset.lineEnd || first);
+    if (isMarkdown) {
+      repoFileContent.innerHTML = file.html;
+    } else {
+      const lines = file.text.split(/\r?\n/);
+      if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+      const fragment = document.createDocumentFragment();
+      for (const [index, line] of lines.entries()) {
+        const number = index + 1;
+        const row = element("div", "", "repo-file-line");
+        row.id = `repo-file-line-${number}`;
+        row.toggleAttribute("data-selected-line", number >= first && number <= last);
+        const label = element("span", String(number), "repo-file-line-number");
+        label.setAttribute("aria-hidden", "true");
+        row.append(label, element("code", line || " "));
+        fragment.append(row);
+      }
+      repoFileContent.append(fragment);
+    }
+    if (file.outline.length) {
+      repoFileOutline.append(element("h3", isMarkdown ? "Contents" : "Outline"));
+      for (const item of file.outline) {
+        const button = element("button", item.label, "repo-file-outline-link");
+        button.type = "button";
+        if (item.level > 2) button.style.paddingInlineStart = `${8 + 10 * (item.level - 2)}px`;
+        const id = item.id || `repo-file-line-${item.line}`;
+        button.addEventListener("click", () => scrollRepoFileTo(id));
+        repoFileOutline.append(button);
+      }
+      repoFileOutline.hidden = false;
+    }
+    repoFileContent.scrollTop = 0;
+    if (first && !isMarkdown) scrollRepoFileTo(`repo-file-line-${first}`, true);
+    repoFileCopyPath.disabled = repoFileCopyContent.disabled = false;
+    showRepoFileStatus("");
+  } catch (error) {
+    if (openRepoFile === view) showRepoFileStatus(error.message || "File unavailable.");
+  }
+}
+
+bindAnimatedDialog(repoFileDialog, {backdropClose: true});
+byId("repo-file-close")?.addEventListener("click", () => closeModal(repoFileDialog));
+repoFileDialog?.addEventListener("close", () => {
+  openRepoFile?.request.abort();
+  openRepoFile = null;
+  if (repoFileTrigger?.isConnected) repoFileTrigger.focus({preventScroll: true});
+  repoFileTrigger = null;
+});
+for (const [button, field] of [[repoFileCopyPath, "path"], [repoFileCopyContent, "text"]]) {
+  button?.addEventListener("click", async () => {
+    const view = openRepoFile;
+    if (!view?.file) return;
+    let status = "Copied.";
+    try {
+      await copyTextToClipboard(view.file[field]);
+    } catch (error) {
+      status = error.message || "Could not copy the file.";
+    }
+    if (openRepoFile === view) showRepoFileStatus(status);
+  });
+}
+for (const [enter, leave] of [["pointerover", "pointerout"], ["focusin", "focusout"]]) {
+  chatLog.addEventListener(enter, (event) => previewRepoFile(event.target.closest?.("a[data-repo-file]")));
+  chatLog.addEventListener(leave, (event) => {
+    const link = event.target.closest?.("a[data-repo-file]");
+    if (link && repoFilePopup?.link === link && !link.contains(event.relatedTarget)) closeRepoFilePopup();
+  });
+}
+chatLog.addEventListener("click", (event) => {
+  const link = event.target.closest?.("a[data-repo-file]");
+  if (!link) return;
+  event.preventDefault();
+  showRepoFile(link);
+});
+chatLog.addEventListener("scroll", closeRepoFilePopup, {passive: true});
+globalThis.addEventListener?.("resize", closeRepoFilePopup);
 
 let imageTrigger = null;
 

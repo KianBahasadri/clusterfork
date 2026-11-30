@@ -1,13 +1,18 @@
 """Read-only Linear issue context and authenticated file access for the web UI."""
 
 import asyncio
-from urllib.parse import urlencode, urlsplit
+from html import escape, unescape
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from emoji import emojize, is_emoji
 import mistune
 
 from .services import ISSUE_ID
+from .execution import redact
 
 
 USER = "name displayName avatarUrl url"
@@ -61,12 +66,72 @@ def asset_url(url):
     return url
 
 
+REPO_FILE_LIMIT = 128 * 1024
+REPO_FILE_LINE_LIMIT = 4000
+LINE_ANCHOR = re.compile(r"L([1-9][0-9]{0,5})(?:-L([1-9][0-9]{0,5}))?")
+FILE_SYMBOL = re.compile(r"^\s*(?:(?:export|default|public|pub|async)\s+)*(?:def|class|function|func|fn|"
+                         r"interface|struct|enum|type)\s+([A-Za-z_$][\w$]*)\b")
+
+
+def safe_repo_path(value):
+    if (not isinstance(value, str) or not 0 < len(value) <= 1024 or "\\" in value
+            or any(ord(character) < 32 for character in value)):
+        raise ValueError("Enter a valid repository file path.")
+    path = PurePosixPath(value)
+    if path.is_absolute() or any(part in {"", ".", ".."} for part in value.split("/")):
+        raise ValueError("Enter a path inside the enrolled checkout.")
+    for part in path.parts:
+        name = part.lower()
+        if (name.startswith(".env") or name in {".git", ".ssh", ".gnupg", ".kube", ".aws", ".npmrc", ".netrc", ".pgpass"}
+                or re.search(r"(?:^|[._-])(?:secrets?|credentials?|id_rsa|id_ed25519)(?:[._-]|$)", name)
+                or name.endswith((".pem", ".key", ".p12", ".pfx", ".keystore"))):
+            raise ValueError("Credential, secret and Git-internal paths are unavailable.")
+    return path
+
+
 class IssueMarkdown(mistune.HTMLRenderer):
+    def __init__(self, *, repo_roots=None, outline=None):
+        super().__init__(escape=True)
+        self.repo_roots = repo_roots or {}
+        self.outline = outline
+
     def image(self, text, url, title=None):
         return super().image(text, asset_url(url), title)
 
     def link(self, text, url, title=None):
+        if self.repo_roots and url.lower().startswith("file:"):
+            try:
+                parsed = urlsplit(url)
+                if parsed.netloc or parsed.query:
+                    raise ValueError("Expected a local checkout path.")
+                path = Path(unquote(parsed.path, errors="strict"))
+                repo, root = next((item for item in self.repo_roots.items() if path.is_relative_to(item[1])), (None, None))
+                if repo is None:
+                    raise ValueError("Expected an enrolled checkout path.")
+                relative = safe_repo_path(path.relative_to(root).as_posix())
+                anchor = LINE_ANCHOR.fullmatch(parsed.fragment)
+                if parsed.fragment and not anchor:
+                    raise ValueError("Invalid line anchor.")
+                lines = ""
+                if anchor:
+                    first, last = anchor.groups()
+                    if last and int(last) < int(first):
+                        raise ValueError("Invalid line range.")
+                    lines = f' data-line-start="{first}" data-line-end="{last or first}"'
+                label = f' title="{escape(title, quote=True)}"' if title else ""
+                return (f'<a href="#" data-repo-file="{escape(str(relative), quote=True)}" '
+                        f'data-file-repo="{escape(repo, quote=True)}"{lines}{label}>{text}</a>')
+            except ValueError:
+                pass
         return super().link(text, asset_url(url), title)
+
+    def heading(self, text, level, **attrs):
+        if self.outline is not None:
+            identifier = f"repo-file-heading-{len(self.outline) + 1}"
+            label = unescape(re.sub(r"<[^>]*>", "", text)).strip()
+            self.outline.append({"label": label, "id": identifier, "level": level})
+            attrs["id"] = identifier
+        return super().heading(text, level, **attrs)
 
     def table_cell(self, text, align=None, head=False):
         tag = "th" if head else "td"
@@ -74,9 +139,56 @@ class IssueMarkdown(mistune.HTMLRenderer):
         return f"<{tag}{attrs}>{text}</{tag}>\n"
 
 
-markdown = mistune.create_markdown(
-    renderer=IssueMarkdown(escape=True), plugins=["table", "strikethrough", "task_lists", "url"],
-)
+def markdown_renderer(**kwargs):
+    return mistune.create_markdown(renderer=IssueMarkdown(**kwargs), plugins=["table", "strikethrough", "task_lists", "url"])
+
+
+markdown = markdown_renderer()
+
+
+def coordinator_markdown(text, repo_roots=None):
+    if repo_roots and "file:" in text.lower():
+        return markdown_renderer(repo_roots=repo_roots)(text)
+    return markdown(text)
+
+
+def read_repo_file(repo_root, raw_path):
+    relative = safe_repo_path(raw_path)
+    try:
+        root = repo_root.resolve(strict=True)
+        path = root / relative
+        if root != repo_root.absolute() or path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("Only regular repository files are available.")
+
+        def git_read(*args):
+            return subprocess.run(["git", *args], cwd=root, capture_output=True, check=True, timeout=3).stdout
+
+        blob = git_read("rev-parse", "--verify", "HEAD:" + str(relative)).decode("ascii").strip()
+        if int(git_read("cat-file", "-s", blob)) > REPO_FILE_LIMIT:
+            raise ValueError("This file exceeds the 128 KiB preview limit.")
+        text = git_read("cat-file", "blob", blob).decode("utf-8")
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise ValueError("The file is unavailable in the committed checkout.") from None
+    except UnicodeError:
+        raise ValueError("Only UTF-8 text files can be previewed.") from None
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
+        raise ValueError("Only text files can be previewed.")
+    if (redact(text) != text or " PRIVATE KEY-----" in text
+            or re.search(r"(?im)^\s*kind:\s*Secret\s*$", text)):
+        raise ValueError("This file contains credential or secret material.")
+    lines = text.splitlines()
+    if len(lines) > REPO_FILE_LINE_LIMIT:
+        raise ValueError("This file exceeds the 4,000-line preview limit.")
+    language = relative.suffix.lstrip(".").lower() or "text"
+    outline = []
+    result = {"path": str(relative), "text": text, "language": language, "outline": outline, "kind": "code"}
+    if language in {"md", "markdown"}:
+        result.update(kind="markdown", html=markdown_renderer(outline=outline)(text))
+    else:
+        for number, line in enumerate(lines, 1):
+            if match := FILE_SYMBOL.match(line):
+                outline.append({"label": match[1], "line": number})
+    return result
 
 
 async def issue_details(linear, identifier):

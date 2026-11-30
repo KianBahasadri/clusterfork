@@ -596,7 +596,7 @@ class SymphonyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_live_markdown_renders_only_when_the_stream_changes(self):
         app = self.app()
-        with patch("symphony.__main__.markdown", return_value="<p>cached</p>") as render:
+        with patch("symphony.__main__.coordinator_markdown", return_value="<p>cached</p>") as render:
             app.coordinator.streams[""] = "Draft one"
             first = await app.state(0)
             second = await app.state(0)
