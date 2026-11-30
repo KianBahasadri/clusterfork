@@ -1,0 +1,102 @@
+"""Exercise the real GTK project entry against a disposable Broadway display."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SYSTEM_PYTHON = "/usr/bin/python3"
+
+
+class LinearDialogTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("gtk4-broadwayd") and Path(SYSTEM_PYTHON).is_file(),
+                         "GTK 4 Broadway and system Python are required.")
+    def test_project_suggestion_accept_skip_and_linear_window_dimensions(self):
+        probe = subprocess.run([SYSTEM_PYTHON, "-c", "import gi, PIL"],
+                               capture_output=True, text=True, timeout=3)
+        if probe.returncode:
+            self.skipTest("GTK GI and Pillow are required in system Python.")
+
+        script = r'''
+import time
+from unittest.mock import patch
+import linear_reply as reply
+from gi.repository import Gdk, GLib, Gtk
+
+projects = [{"name": name} for name in ("Clusterfork Tools", "Hex", "Clusterfork")]
+assert reply.best_project([item["name"] for item in projects], "clu") == "Clusterfork"
+assert reply.best_project([item["name"] for item in projects], "CLUSTERFORK T") == "Clusterfork Tools"
+assert reply.best_project([item["name"] for item in projects], "missing") is None
+
+def walk(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from walk(child)
+        child = child.get_next_sibling()
+
+def wait_until(condition):
+    ctx = GLib.MainContext.default()
+    end = time.monotonic() + 1.5
+    while not condition():
+        assert time.monotonic() < end, "GTK state did not update in time"
+        if ctx.pending():
+            ctx.iteration(False)
+        else:
+            time.sleep(.01)
+
+with patch.object(reply, "load_cached_projects", return_value=projects), \
+     patch.object(reply, "fetch_linear_projects", return_value=projects):
+    submitted = []
+    present = reply.open_request("linear", None, lambda *args: submitted.append(args), lambda: None)
+    window = Gtk.Window.list_toplevels()[0]
+    assert tuple(window.get_default_size()) == (640, 480), window.get_default_size()
+    entry = next(widget for widget in walk(window) if widget.get_name() == "hex-project-name")
+    editor = next(widget for widget in walk(window) if isinstance(widget, Gtk.TextView))
+    assert isinstance(entry.get_parent(), Gtk.Overlay)
+    assert entry.get_parent() == editor.get_parent().get_parent()
+    keys = next(ctl for ctl in window.observe_controllers() if isinstance(ctl, Gtk.EventControllerKey))
+    for key, prefix in ((Gdk.KEY_Tab, "Clu"), (Gdk.KEY_Return, "clu")):
+        present("linear")
+        assert window.get_focus().is_ancestor(entry)
+        entry.set_text("")
+        assert keys.emit("key-pressed", key, 0, Gdk.ModifierType(0))
+        assert not entry.get_text() and window.get_focus() == editor
+
+        present("linear")
+        entry.set_text(prefix)
+        wait_until(lambda: entry.get_text().casefold() == "clusterfork" and entry.get_selection_bounds() == (3, 11))
+        assert keys.emit("key-pressed", key, 0, Gdk.ModifierType(0))
+        assert entry.get_text() == "Clusterfork" and window.get_focus() == editor
+
+    assert not keys.emit("key-pressed", Gdk.KEY_Return, 0, Gdk.ModifierType(0))
+    editor.get_buffer().set_text("File this issue")
+    assert keys.emit("key-pressed", Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
+    assert submitted == [("linear", "File this issue", (), "Clusterfork")], submitted
+'''
+        with TemporaryDirectory() as directory:
+            env = {**os.environ, "XDG_RUNTIME_DIR": directory, "GDK_BACKEND": "broadway",
+                   "BROADWAY_DISPLAY": ":31", "GTK_A11Y": "none", "PYTHONPATH": str(ROOT / "hex")}
+            with subprocess.Popen(["gtk4-broadwayd", ":31"], env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as display:
+                try:
+                    deadline = time.monotonic() + 3
+                    while not list(Path(directory).glob("broadway*.socket")):
+                        self.assertTrue(display.poll() is None and time.monotonic() < deadline,
+                                        "Could not start disposable Broadway display")
+                        time.sleep(.02)
+                    result = subprocess.run([SYSTEM_PYTHON, "-c", script], env=env,
+                                            capture_output=True, text=True, timeout=9)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                finally:
+                    display.terminate()
+                    try:
+                        display.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        display.kill()
+                        display.wait(timeout=2)
