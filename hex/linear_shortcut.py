@@ -140,8 +140,7 @@ def progress_excerpt(text, prefix):
     summary = " ".join(text.split())
     if not summary:
         return prefix
-    full = f"{prefix}: {summary}"
-    return full if len(full) <= 46 else full[:43].rstrip() + "..."
+    return f"{prefix}: {summary}"[:120]
 
 
 def request_from_text(transcript, title, request_id, images=(), suggested_project=None):

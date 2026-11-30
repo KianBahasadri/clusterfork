@@ -96,9 +96,11 @@ The shared dialog and training work as soon as the worker starts. The Typing
 tab explains when the destination is unavailable and keeps the draft editable.
 The extension identifies and restores the destination window and guards key
 delivery inside Mutter. It also renders one translucent progress panel in
-the bottom-right corner. New requests appear above older ones, and the panel
-scrolls when it fills. After a request completes, its messages and clickable
-Linear links stay in the same panel until dismissed. The panel hides on the
+the bottom-right corner. Each request has a single-line title and a continuous
+progress bar with dividers for the four stages. New requests appear above older
+ones, and the panel scrolls when it fills. Completed results and their Linear
+links fade after about six seconds. Errors stay visible for about twenty seconds.
+The panel hides on the
 lock screen and clears when the worker exits. All extension D-Bus methods
 (`Get`, `Activate`, `Ready`, `Key`, `End`,
 `Progress`, `ProgressClear`) accept calls only from the main process of

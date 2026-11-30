@@ -199,7 +199,8 @@ const globalObj = {
     get_pointer: () => [0, 0, 0],
     create_app_launch_context: () => ({}),
 };
-const Clutter = {Orientation: {VERTICAL: 1, HORIZONTAL: 0}, ActorAlign: {START: 1, END: 2}, InputDeviceType: {KEYBOARD_DEVICE: 0}, ModifierType: {}, KeyState: {PRESSED: 1, RELEASED: 0}, CURRENT_TIME: 0};
+const Clutter = {Orientation: {VERTICAL: 1, HORIZONTAL: 0}, ActorAlign: {START: 1, END: 2}, InputDeviceType: {KEYBOARD_DEVICE: 0}, ModifierType: {}, KeyState: {PRESSED: 1, RELEASED: 0}, AnimationMode: {EASE_OUT_QUAD: 0}, CURRENT_TIME: 0};
+const Pango = {EllipsizeMode: {END: 1}};
 const launchedUrls = [];
 const Gio = {
     DBus: {session: {register_object: () => 1, unregister_object() {}}},
@@ -222,6 +223,7 @@ const GLib = {
     VariantType: class {},
     PRIORITY_DEFAULT: 0,
     SOURCE_REMOVE: false,
+    get_monotonic_time: () => 0,
     timeout_add: (_prio, _ms, cb) => { const id = nextTimer++; timers.set(id, cb); return id; },
     timeout_add_seconds: (_prio, _sec, cb) => { const id = nextTimer++; timers.set(id, cb); return id; },
     Source: {remove: (id) => timers.delete(id)},
@@ -239,7 +241,9 @@ class FakeActor {
     insert_child_at_index(child, index) { child.parent = this; this.children.splice(index, 0, child); }
     set_child(child) { this.add_child(child); }
     set_policy() {}
-    destroy_all_children() { this.children = []; }
+    queue_repaint() {}
+    remove_transition() {}
+    ease({opacity, onComplete}) { this.opacity = opacity; onComplete(); }
     get_preferred_height() { return [48, 48 * this.children.length]; }
     set_width(width) { this.width = width; }
     set_height(height) { this.height = height; }
@@ -250,7 +254,7 @@ class FakeActor {
             this.parent.children = this.parent.children.filter(item => item !== this);
     }
 }
-const St = {BoxLayout: FakeActor, Label: FakeActor, Widget: FakeActor, ScrollView: FakeActor,
+const St = {BoxLayout: FakeActor, Label: FakeActor, DrawingArea: FakeActor, ScrollView: FakeActor,
     Button: FakeActor, PolicyType: {NEVER: 0, AUTOMATIC: 1}};
 const chromeCalls = [];
 const Main = {
@@ -267,8 +271,8 @@ const Main = {
 const source = readFileSync(process.argv[2], 'utf8')
     .replace(/^import .*;\n/gm, '')
     .replace('export default class', 'return class');
-const Extension = new Function('Clutter', 'Gio', 'GLib', 'St', 'Extension', 'Main', 'global', source)(
-    Clutter, Gio, GLib, St, class {}, Main, globalObj);
+const Extension = new Function('Clutter', 'Gio', 'GLib', 'Pango', 'St', 'Extension', 'Main', 'global', source)(
+    Clutter, Gio, GLib, Pango, St, class {}, Main, globalObj);
 const focus = new Extension();
 focus._registration = 1;
 focus._windowInfo = () => [5, 6, 7, 'Editor'];
@@ -318,11 +322,13 @@ await progress('req-1', 1, 4, 'Queued:\n<script>\x07first', 'active', []);
 const mainBox = focus._toastBox;
 const rows = focus._toastList;
 const first = focus._toasts.get('req-1');
-assert.equal(chromeCalls[0].opts.affectsInputRegion, true);
+assert.equal(chromeCalls[0].actor, mainBox);
 assert.match(mainBox.style, /background-color: rgba\(21, 29, 33, 0\.72\)/);
 assert.equal(mainBox.children[0], rows);
 assert.equal(first.textLabel.text, 'Queued: <script> first');
-assert.equal(first.bar.children.length, 4);
+assert.equal(first.textLabel.clutter_text.ellipsize, Pango.EllipsizeMode.END);
+assert.equal(first.total, 4);
+assert.ok(timers.has(first.progressId));
 
 await progress('req-2', 2, 4, 'Connecting', 'active', []);
 assert.equal(chromeCalls.length, 1);
@@ -344,7 +350,8 @@ const url = 'https://linear.app/fixture/issue/KIAN-1';
 await progress('req-1', 4, 4, 'Created KIAN-1', 'done', [
     ['KIAN-1', 'Created the first issue', url], ['Invalid', 'Skip this', 'file:///tmp/secret'],
 ]);
-assert.equal(first.ttlId, 0);
+assert.equal(first.progressId, 0);
+assert.ok(timers.has(first.ttlId));
 assert.equal(first.bar.visible, false);
 assert.equal(first.statusLabel.text, 'Created KIAN-1');
 assert.equal(first.links.children[0].text, 'Created the first issue');
@@ -352,7 +359,9 @@ assert.equal(first.links.children.length, 2);
 first.links.children[1].signals.clicked[0]();
 await Promise.resolve();
 assert.deepEqual(launchedUrls, [url]);
-first.dismiss.signals.clicked[0]();
+const fade = timers.get(first.ttlId);
+timers.delete(first.ttlId);
+assert.equal(fade(), GLib.SOURCE_REMOVE);
 assert.equal(focus._toasts.has('req-1'), false);
 assert.equal(rows.children.length, 1);
 

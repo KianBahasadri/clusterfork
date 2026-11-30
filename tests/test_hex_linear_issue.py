@@ -80,7 +80,7 @@ class LinearDictationTests(unittest.TestCase):
         with patch.object(issue.subprocess, "run", side_effect=complete) as run, redirect_stderr(logs):
             attempt = issue.start_attempt_log(dictation)
             result = issue.run_opencode(dictation, attempt, progress=lambda *args: stages.append(args))
-        self.assertEqual(stages, [(2, 4, "Connecting to Linear"), (3, 4, "Creating Linear issue")])
+        self.assertEqual(stages, [(2, 4, "Connecting to Linear"), (3, 4, "Agents processing request")])
         self.assertEqual(result.notifications, (NOTICE,))
         self.assertEqual(result.text, "Created the issue.")
         self.assertIsNone(result.error)

@@ -613,7 +613,7 @@ def run_opencode(dictation, attempt, *, dry_run=False, progress=None):
                 if startup_error:
                     return AgentResult("", None, (), error=startup_error)
                 if progress:
-                    progress(3, 4, "Creating Linear issue")
+                    progress(3, 4, "Agents processing request")
                 environment["OPENCODE_PASSWORD"] = server.password
                 command = command[:2] + ["--server", server.url] + command[2:]
                 result = subprocess.run(command, input=prompt, cwd=WORKSPACE, env=environment,

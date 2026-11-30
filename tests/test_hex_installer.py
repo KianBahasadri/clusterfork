@@ -19,6 +19,18 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 
+class HexProgressExtensionTests(unittest.TestCase):
+    def test_single_line_progress_and_timed_results(self):
+        source = (ROOT / "hex/gnome/hex-focus@clusterfork/extension.js").read_text()
+        subprocess.run(["node", "--input-type=module", "--check"], input=source,
+                       text=True, check=True, timeout=10)
+        self.assertIn("Pango.EllipsizeMode.END", source)
+        self.assertIn("new St.DrawingArea", source)
+        self.assertIn("GLib.Source.remove(entry.progressId)", source)
+        self.assertIn("onComplete: () => this._removeToast(id)", source)
+        self.assertNotIn("'Dismiss'", source)
+
+
 class HexInstallerTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

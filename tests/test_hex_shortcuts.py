@@ -385,7 +385,8 @@ class TypedRequestTests(unittest.TestCase):
         self.assertEqual(request.suggested_project, "Clusterfork")
         self.assertEqual(UUID(request.issue_id).version, 4)
         self.assertIsNone(request.session_id)
-        progress.assert_called_once_with(request.issue_id, 1, 4, "Queued: Create two independent issues. Keep...", "active")
+        progress.assert_called_once_with(request.issue_id, 1, 4,
+                                         "Queued: Create two independent issues. Keep the café details.", "active")
         hex_command.assert_not_called()
         self.assertTrue(jobs.empty())
 
