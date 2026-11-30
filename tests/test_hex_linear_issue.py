@@ -623,6 +623,13 @@ class LinearInstructionsTests(unittest.TestCase):
         self.assertIn("Never pull project-wide rules, constraints, background, or historical context", instructions)
         self.assertNotIn("how the work fits into the system", instructions)
 
+    def test_instructions_split_multiple_or_distinct_due_date_requests_into_separate_issues(self):
+        instructions = (ROOT / "hex/linear-agent.md").read_text()
+        self.assertIn("never\nmerge distinct requested issues into one:", instructions)
+        self.assertIn("different due\n  dates, projects, statuses, or priorities, split them into separate issues", instructions)
+        self.assertIn("create both\n  issues and link them with `blocks` / `blockedBy` rather than collapsing them", instructions)
+        self.assertIn("verify that every distinct issue, update, and due date requested", instructions)
+
 
 if __name__ == "__main__":
     unittest.main()

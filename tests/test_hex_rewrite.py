@@ -129,6 +129,14 @@ class RecentDictationTests(unittest.TestCase):
                                   "Do not change retained decimals or units", "omit a superseded value only"):
             self.assertNotIn(rigid_instruction, instructions)
 
+    def test_shipped_prompt_preserves_explicit_work_item_splitting_wording(self):
+        profile = (Path(rewrite.__file__).with_name("prompt.md")).read_text()
+        settings = {"dictation_processing": {"default_mode": {"post_processing": {"prompt": profile}}}}
+        prompt = rewrite.build_prompt("Task A due Dec 8 and one other issue about task B due today.", {}, [], settings)
+        instructions = prompt.split("JSON data to edit:\n", 1)[0]
+        self.assertIn("separate issues, tasks, tickets, or items", instructions)
+        self.assertIn("Never treat item-splitting wording as filler", instructions)
+
     def test_history_failure_still_allows_current_text_to_be_rewritten(self):
         with patch.object(rewrite, "HISTORY_PATH") as history_file:
             history_file.read_text.side_effect = OSError("unavailable")

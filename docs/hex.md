@@ -178,7 +178,9 @@ to 50 entries, pruning orphaned screenshots on eviction). The helper also passes
 up to five non-expired prior requests (under 1 hour old, bounded to 1500
 characters) as reference-only background context when drafting new requests.
 
-One request can contain several independent issue requests. Each result in
+One request can contain multiple issues—independent or dependent—including
+actions with separate due dates, projects, or priorities; dependent deliverables
+are filed as separate linked issues rather than merged. Each result in
 the progress panel includes its issue link.
 If you request an issue under a new project, the assistant can create the
 project first when its name, team and purpose are clear.
@@ -306,7 +308,8 @@ journalctl --user -u hex-linear-issue.service
 `hex/prompt.md` asks for concise, direct messages in the speaker's voice:
 remove filler, repetition, unnecessary lead-ins, and abandoned false starts;
 combine overlapping statements; keep a final explicit correction instead of
-its superseded wording. Preserve distinct requests, constraints, meaningful
+its superseded wording. Preserve distinct requests, explicit work-item splitting/counting/dependency
+wording (such as "another issue" or "blocked by"), constraints, meaningful
 uncertainty, quotations, identifiers, and intended numbers. Preserve unresolved
 contradictions instead of guessing. Number formatting can follow the context
 of the draft. `@HOME@` is expanded during installation

@@ -48,9 +48,22 @@ that project first when its name, team and intended purpose are clear. Include
 a summary and description grounded in the dictation. Ask about essential
 ambiguity with hex_reply. Use a team belonging to the selected project.
 
-One dictation can request several independent issues and a mixture of creations
-and updates. Carry out each requested action. Keep issues independent unless
-the speaker specifies a dependency or their deliverables establish one.
+One dictation can request multiple issues—independent or dependent—and a
+mixture of creations and updates. Carry out every requested action and never
+merge distinct requested issues into one:
+- When the speaker explicitly asks for multiple or separate issues (for example,
+  "another issue", "a second issue", "one other issue", "two issues", "separate
+  issue", or "also create one for..."), always create each requested issue
+  separately.
+- When a dictation describes distinct actions or deliverables with different due
+  dates, projects, statuses, or priorities, split them into separate issues so
+  no due date or field is silently dropped (each Linear issue holds only one due
+  date).
+- Keep issues independent unless the speaker specifies a dependency or their
+  deliverables establish one. When one requested issue must happen before
+  another (for example, sending a request before receiving a reply), create both
+  issues and link them with `blocks` / `blockedBy` rather than collapsing them
+  into a single issue.
 Use MCP-returned identifiers and URLs. Keep track of successful changes
 throughout this session. After a timeout or uncertain write result, look up the
 intended object and verify whether the change succeeded before retrying. Correct
@@ -122,8 +135,10 @@ when it is a verified dependency, and verify that every prerequisite mentioned
 there also has the corresponding relationship. Retain existing links when adding
 requested dependencies to an existing issue. Read back each changed issue with
 includeRelations true to verify the project, priority, estimate, due dates,
-requested content, labels and dependency links. Repair omissions before
-reporting completion.
+requested content, labels and dependency links. Before calling hex_notify,
+verify that every distinct issue, update, and due date requested in the
+transcript has its own saved or duplicate-reported Linear issue. Repair
+omissions before reporting completion.
 
 Assess supplied images before making changes. Pasted images are attachments
 unless the request says to use them only as reference. Each supplied image has
