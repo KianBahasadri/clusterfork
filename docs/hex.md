@@ -95,12 +95,13 @@ Shell 51. The shell loads new or changed extension code at the next sign-in.
 The shared dialog and training work as soon as the worker starts. The Typing
 tab explains when the destination is unavailable and keeps the draft editable.
 The extension identifies and restores the destination window and guards key
-delivery inside Mutter. It also renders one translucent progress panel in
-the bottom-right corner. Each title shows the single-line request text with
-an ellipsis when needed. A rounded progress bar has dividers for the four
-stages. New requests appear above older ones, and the panel scrolls when it
-fills. Completed results show an **Open KIAN-…** button for each issue and
-fade after about six seconds. Errors stay visible for about twenty seconds.
+delivery inside Mutter. Once Hex transcribes a Linear request, the extension
+shows its progress in the bottom-right corner of the primary display. Each
+title shows the request text on one line, with an ellipsis when needed. The
+rounded progress bar has dividers for the four stages. New requests appear
+above older ones, and the panel scrolls when it fills. Each completed issue
+has an **Open KIAN-…** button. Results fade after about six seconds and errors
+stay visible for about twenty seconds.
 The panel hides on the
 lock screen and clears when the worker exits. All extension D-Bus methods
 (`Get`, `Activate`, `Ready`, `Key`, `End`,

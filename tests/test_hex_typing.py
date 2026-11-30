@@ -8,8 +8,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hex"))
 import biocadence
@@ -131,6 +132,23 @@ class TypingPlanTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_progress_and_typing_share_a_persistent_bus_sender(self):
+        connection = Mock()
+        gio = SimpleNamespace(bus_get_sync=Mock(return_value=connection),
+                              BusType=SimpleNamespace(SESSION=0), DBusCallFlags=SimpleNamespace(NO_AUTO_START=1))
+        glib = SimpleNamespace(Variant=Mock(), Error=RuntimeError)
+        repository = SimpleNamespace(Gio=gio, GLib=glib)
+        self.addCleanup(typing_replay._shell_bus.cache_clear)
+        with patch.dict(sys.modules, {"gi": SimpleNamespace(repository=repository), "gi.repository": repository}):
+            typing_replay.progress_update("request", 1, 4, "A request")
+            typing_replay.bridge("Get")
+            typing_replay.progress_update("request", 2, 4, "Connecting")
+            typing_replay.progress_clear("request")
+
+        gio.bus_get_sync.assert_called_once_with(gio.BusType.SESSION, None)
+        self.assertEqual([call.args[3] for call in connection.call_sync.call_args_list],
+                         ["Progress", "Get", "Progress", "ProgressClear"])
+
     def test_waits_for_submit_modifiers_before_sending_keys(self):
         keys = [biocadence.KeyEvent(0, "a", pressed) for pressed in (True, False)]
         responses = [(False,), (13, 21, 0, ""), (True,), (True,), (True,), ()]

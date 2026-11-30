@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from functools import cache
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, current_thread, main_thread
 from time import monotonic
@@ -46,12 +47,20 @@ def on_main_thread(function, *args):
     return value
 
 
+@cache
+def _shell_bus():
+    from gi.repository import Gio
+
+    # GNOME clears the panel and releases replay keys when their sender disconnects.
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
 def bridge(method, signature=None, *args):
     from gi.repository import Gio, GLib
 
     parameters = GLib.Variant(signature, args) if signature else None
     try:
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus = _shell_bus()
         return bus.call_sync("org.gnome.Shell", PATH, INTERFACE, method, parameters,
                              None, Gio.DBusCallFlags.NO_AUTO_START, 500, None).unpack()
     except GLib.Error as error:
@@ -60,13 +69,10 @@ def bridge(method, signature=None, *args):
 
 def _focus_notice(method, signature, *args):
     try:
-        from gi.repository import Gio, GLib
-
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        bus.call_sync("org.gnome.Shell", PATH, INTERFACE, method, GLib.Variant(signature, args),
-                      None, Gio.DBusCallFlags.NO_AUTO_START, 200, None)
-    except Exception:
-        pass
+        bridge(method, signature, *args)
+    except Exception as error:
+        # A progress display failure must not interrupt the Linear request.
+        print(f"Hex progress {method} failed: {error.__cause__ or error}")
 
 
 def progress_update(request_id, step, total, label, state="active", *, results=()):
