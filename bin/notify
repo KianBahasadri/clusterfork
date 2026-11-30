@@ -373,29 +373,64 @@ notify_hint() {
   printf '            notify log [1-200]\n' >&2
 }
 
-notify_session_number() {
-  local directory="$1" root="$2" current session_id session_path
-  local count=0 number=0
-  [[ -n "${TMUX_PANE:-}" ]] || return 0
-  current="$(tmux display-message -p -t "$TMUX_PANE" '#{session_id}' 2>/dev/null)" || return 0
-  [[ -n "$current" ]] || return 0
-
-  while IFS=$'\t' read -r session_id session_path; do
-    if [[ "$session_id" != "$current" && "$session_path" != "${root:-$directory}" ]]; then
-      [[ -n "$root" && "$session_path" == "$root/"* ]] || continue
-      # A nested checkout or submodule is a different repository.
-      [[ "$(git -C "$session_path" rev-parse --show-toplevel 2>/dev/null)" == "$root" ]] || continue
+notify_tmux_session_numbers() {
+  local sessions id path project number
+  local -A project_by_path=() project_by_id=() counts=() numbers=()
+  local -a ordered=()
+  sessions="$(timeout 2s tmux "$@" list-sessions -F $'#{session_id}\t#{session_path}' 2>/dev/null)" || return 0
+  while IFS=$'\t' read -r id path; do
+    [[ "$id" =~ ^\$[0-9]+$ && "$path" == /* ]] || continue
+    project="${project_by_path[$path]:-}"
+    if [[ -z "$project" ]]; then
+      project="$(timeout 1s git -C "$path" rev-parse --show-toplevel 2>/dev/null)" || project="$path"
+      project_by_path["$path"]="$project"
     fi
-    ((count += 1))
-    if [[ "$session_id" == "$current" ]]; then
-      number="$count"
-    fi
-  done < <(tmux list-sessions -F $'#{session_id}\t#{session_path}' 2>/dev/null | sort -k1.2n)
+    number="${counts[$project]:-0}"
+    number=$((number + 1))
+    counts["$project"]="$number"
+    numbers["$id"]="$number"
+    project_by_id["$id"]="$project"
+    ordered+=("$id")
+  done < <(sort -k1.2n <<< "$sessions")
 
-  if (( count > 1 && number > 0 )); then
-    printf ' %s' "$number"
-  fi
+  for id in "${ordered[@]}"; do
+    project="${project_by_id[$id]}"
+    number="${numbers[$id]}"
+    if [[ "${counts[$project]}" -lt 2 || "$project" -ef "$HOME" ]]; then
+      number=0
+    fi
+    printf '%s\t%s\t%s\n' "$id" "$number" "$project"
+  done
 }
+
+notify_session_number() {
+  local project="$1" current id number session_project
+  [[ -n "${TMUX_PANE:-}" ]] || return 0
+  current="$(timeout 2s tmux display-message -p -t "$TMUX_PANE" '#{session_id}' 2>/dev/null)" || return 0
+  while IFS=$'\t' read -r id number session_project; do
+    if [[ "$id" == "$current" && "$number" != 0 && "$session_project" == "$project" ]]; then
+      printf ' %s' "$number"
+    fi
+  done < <(notify_tmux_session_numbers)
+}
+
+notify_sync_tmux_labels() (
+  local socket="$1" id number project name label
+  local -a commands=()
+  exec 9>>"$HOME/.config/clusterfork/tmux-labels.lock"
+  flock -w 3 9 || return 1
+  while IFS=$'\t' read -r id number project; do
+    label=""
+    if [[ "$number" != 0 ]]; then
+      name="${project##*/}"
+      label="${name//#/} $number"
+    fi
+    commands+=(set-option -t "$id" @clusterfork-session-label "$label" ';')
+  done < <(notify_tmux_session_numbers -S "$socket")
+  if (( ${#commands[@]} )); then
+    timeout 3s tmux -S "$socket" "${commands[@]}"
+  fi
+)
 
 notify_spoken_name() {
   local directory="$1" root name
@@ -403,10 +438,10 @@ notify_spoken_name() {
     printf '%s\n' home
     return
   fi
-  root="$(git -C "$directory" rev-parse --show-toplevel 2>/dev/null)" || root=""
+  root="$(timeout 2s git -C "$directory" rev-parse --show-toplevel 2>/dev/null)" || root=""
   name="$(basename -- "${root:-$directory}")"
   [[ "$name" != / ]] || name=root
-  printf '%s%s\n' "$name" "$(notify_session_number "$directory" "$root")"
+  printf '%s%s\n' "$name" "$(notify_session_number "${root:-$directory}")"
 }
 
 notify_speak() (
@@ -660,5 +695,9 @@ notify_main() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
-  notify_main "$@"
+  if [[ "${1:-}" == --sync-tmux-labels ]]; then
+    notify_sync_tmux_labels "$2"
+  else
+    notify_main "$@"
+  fi
 fi

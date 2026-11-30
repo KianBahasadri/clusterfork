@@ -188,6 +188,58 @@ class NotifierTests(NotifyFixture):
                     self.assertEqual(proc.returncode, 0)
                     self.assertEqual(self.speech_log.read_text(), f"{workspace.name}{number}\n")
 
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is required for the status bar integration check.")
+    def test_tmux_status_labels_follow_spoken_session_order_across_windows_and_panes(self):
+        home = self.root / "home"
+        install_bin = home / ".config/clusterfork/bin"
+        install_bin.mkdir(parents=True)
+        shutil.copy2(NOTIFY_CMD, install_bin / "notify")
+        socket = self.root / "tmux.sock"
+        env = self.env({"HOME": str(home), "TMUX": ""})
+
+        def tmux(*args, check=True):
+            return subprocess.run(["tmux", "-S", str(socket), "-f", str(REPO_ROOT / "tmux.conf"), *args],
+                                  env=env, text=True, capture_output=True, timeout=4, check=check).stdout.rstrip("\n")
+
+        def status(target):
+            pane = target if target.startswith("%") else f"={target}:"
+            return tmux("display-message", "-p", "-t", pane, "#{E:status-left}")
+
+        def wait_status(target, expected):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                if status(target) == expected:
+                    return
+                time.sleep(.03)
+            self.assertEqual(status(target), expected)
+
+        self.addCleanup(tmux, "kill-server", check=False)
+        nested = self.repo / "nested dir"
+        nested.mkdir()
+        for name, directory in (("left", self.repo), ("right-1", nested)):
+            tmux("new-session", "-d", "-s", name, "-c", str(directory), "sleep", "30")
+        tmux("new-window", "-d", "-t", "left", "-c", str(self.repo), "sleep", "30")
+        tmux("split-window", "-d", "-t", "right-1", "-c", str(nested), "sleep", "30")
+
+        for name, number in (("left", 1), ("right-1", 2)):
+            expected = f"{self.repo.name} {number}"
+            wait_status(name, expected + " ")
+            panes = tmux("list-panes", "-s", "-t", name, "-F", "#{pane_id}").splitlines()
+            self.assertEqual(len(panes), 2)
+            for pane in panes:
+                self.assertEqual(status(pane), expected + " ")
+                result = self.run_notifier(cwd=nested, extra_env={
+                    "HOME": str(home), "TMUX": f"{socket},0,0", "TMUX_PANE": pane,
+                })
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(self.speech_log.read_text(), expected + "\n")
+
+        tmux("kill-session", "-t", "left")
+        wait_status("right-1", "right-1 ")
+        remaining = tmux("display-message", "-p", "-t", "=right-1:", "#{pane_id}")
+        self.run_notifier(extra_env={"HOME": str(home), "TMUX": f"{socket},0,0", "TMUX_PANE": remaining})
+        self.assertEqual(self.speech_log.read_text(), self.repo.name + "\n")
+
     def test_posts_fixed_project_message_with_optional_token(self):
         project = self.root / "secret-project"
         project.mkdir()
