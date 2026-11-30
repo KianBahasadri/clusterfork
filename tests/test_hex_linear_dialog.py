@@ -28,7 +28,8 @@ from unittest.mock import patch
 import linear_reply as reply
 from gi.repository import Gdk, GLib, Gtk
 
-projects = [{"name": name} for name in ("Clusterfork Tools", "Hex", "Clusterfork")]
+projects = [{"name": name, "icon": icon} for name, icon in
+            (("Clusterfork Tools", "🧰"), ("Hex", "🎙️"), ("Clusterfork", "🪐"))]
 assert reply.best_project([item["name"] for item in projects], "clu") == "Clusterfork"
 assert reply.best_project([item["name"] for item in projects], "CLUSTERFORK T") == "Clusterfork Tools"
 assert reply.best_project([item["name"] for item in projects], "missing") is None
@@ -58,8 +59,8 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     assert tuple(window.get_default_size()) == (640, 480), window.get_default_size()
     entry = next(widget for widget in walk(window) if widget.get_name() == "hex-project-name")
     editor = next(widget for widget in walk(window) if isinstance(widget, Gtk.TextView))
-    assert isinstance(entry.get_parent(), Gtk.Overlay)
-    assert entry.get_parent() == editor.get_parent().get_parent()
+    assert isinstance(entry.get_parent().get_parent(), Gtk.Overlay)
+    assert entry.get_parent().get_parent() == editor.get_parent().get_parent()
     keys = next(ctl for ctl in window.observe_controllers() if isinstance(ctl, Gtk.EventControllerKey))
     for key, prefix in ((Gdk.KEY_Tab, "Clu"), (Gdk.KEY_Return, "clu")):
         present("linear")
@@ -71,13 +72,28 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
         present("linear")
         entry.set_text(prefix)
         wait_until(lambda: entry.get_text().casefold() == "clusterfork" and entry.get_selection_bounds() == (3, 11))
+        chip = next(widget for widget in walk(window) if isinstance(widget, Gtk.ToggleButton)
+                    and widget.get_label() == "🪐 Clusterfork")
+        assert chip.get_active()
+        assert entry.get_next_sibling().get_text() == "🪐"
         assert keys.emit("key-pressed", key, 0, Gdk.ModifierType(0))
         assert entry.get_text() == "Clusterfork" and window.get_focus() == editor
 
+    hex_chip = next(widget for widget in walk(window) if isinstance(widget, Gtk.ToggleButton)
+                    and widget.get_label() == "🎙️ Hex")
+    hex_chip.emit("clicked")
+    assert entry.get_text() == "Hex" and hex_chip.get_active() and not chip.get_active()
+    assert window.get_focus() == editor
+    chip.emit("clicked")
+    assert entry.get_text() == "Clusterfork" and chip.get_active() and not hex_chip.get_active()
     assert not keys.emit("key-pressed", Gdk.KEY_Return, 0, Gdk.ModifierType(0))
     editor.get_buffer().set_text("File this issue")
     assert keys.emit("key-pressed", Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
     assert submitted == [("linear", "File this issue", (), "Clusterfork")], submitted
+    assert reply.history_metadata({"project": "Hex", "projectIcon": "🎙️", "priority": 3,
+                                   "estimate": 3, "status": "Backlog", "labels": ["Bug"]}) == (
+        "🎙️ Hex · Medium · 3 points · Backlog · Bug")
+    assert reply.history_metadata({"title": "Created KIAN-1"}) == ""
 '''
         with TemporaryDirectory() as directory:
             env = {**os.environ, "XDG_RUNTIME_DIR": directory, "GDK_BACKEND": "broadway",

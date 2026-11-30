@@ -151,6 +151,10 @@ Once the requested changes have been saved and verified, call hex_notify for
 each affected issue with its actual URL, a title such as "Created KIAN-123" or
 "Updated KIAN-123", and a short message including its confirmed blockers when
 relevant. Notify with a project's URL when creating a project without an issue.
+Include the verified issue's project name and icon, numeric priority and estimate,
+status name and label names in the corresponding hex_notify fields when available.
+Use the issue's actual project, including its emoji from the project catalog or
+get_project result. Omit unassigned fields and values that Linear did not return.
 Hex sends the GNOME notification and provides Open in Linear. Report any
 remaining failure clearly in the notification for an affected saved issue.
 If independent requests remain blocked, notify completed work and duplicates

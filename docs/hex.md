@@ -147,7 +147,9 @@ bring the existing dialog forward. Both taps must be shorter than 250 ms,
 with at most 350 ms between them. A single tap leaves the current window alone.
 
 The Linear tab opens with focus on **Project Name**, at the top-left edge of
-the draft editor. Type a project prefix to see the best matching completion.
+the draft editor. Click a project chip or type a project prefix to see the best
+matching completion. The chips and completion display the project emoji and
+reflect the same selection. **Auto** clears it.
 Press **Tab** or **Enter** to accept it and focus the draft. Press either key
 with the field empty to skip project selection. A selected project is passed
 as a non-binding `Suggested project` hint. Cached projects load immediately from
@@ -164,7 +166,9 @@ images are attached to the resulting issues unless you ask to use them only as
 reference.
 
 Select **History** on the Linear tab to browse recent Linear requests, their
-timestamps, original transcripts, direct Linear links, and attached screenshots
+timestamps, original transcripts, direct Linear links and attached screenshots.
+Each saved result shows its project emoji and name, priority, estimate, status
+and labels when Linear returned them. History is
 saved under `~/.local/state/hex/linear/history.json` and `history-images/` (up
 to 50 entries, pruning orphaned screenshots on eviction). The helper also passes
 up to five non-expired prior requests (under 1 hour old, bounded to 1500

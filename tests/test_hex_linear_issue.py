@@ -317,6 +317,16 @@ class LinearDictationTests(unittest.TestCase):
             fallback = issue.fetch_linear_projects(timeout=5)
         self.assertEqual(fallback, projects)
 
+    def test_history_saves_verified_issue_metadata_and_uses_cached_project_emoji(self):
+        item = {**NOTICE, "project": "Clusterfork", "status": "Backlog", "priority": 3,
+                "estimate": 3, "labels": ["Bug"], "unknown": "ignored"}
+        with patch.object(issue, "load_cached_projects", return_value=[{"name": "Clusterfork", "icon": "🪐"}]):
+            issue.record_history(DICTATION, (item,))
+        self.assertEqual(issue.load_history()[0]["issues"], [{
+            **NOTICE, "project": "Clusterfork", "projectIcon": "🪐", "status": "Backlog",
+            "priority": 3, "estimate": 3, "labels": ["Bug"],
+        }])
+
     def test_history_persistence_dedupes_evicts_and_prunes_orphaned_screenshots(self):
         shot_a = ("image/png", b"png-a")
         first = replace(DICTATION, issue_id="req-old", transcript="First", images=(shot_a,))

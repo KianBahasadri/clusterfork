@@ -86,6 +86,21 @@ def style_tabs(display):
             min-height: 32px;
             border-radius: 6px;
         }
+        .hex-project-icon {
+            padding: 0 6px;
+            background: @theme_base_color;
+        }
+        .hex-project-chip {
+            min-width: 0;
+            min-height: 0;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.86em;
+        }
+        .hex-project-chip:checked {
+            background: @theme_selected_bg_color;
+            color: @theme_selected_fg_color;
+        }
         .hex-history-card {
             padding: 10px;
             border-radius: 8px;
@@ -120,25 +135,39 @@ def best_project(names, value):
                key=lambda name: (len(name), name.casefold()), default=None)
 
 
+def history_metadata(item):
+    details = []
+    if isinstance(project := item.get("project"), str) and project:
+        details.append(f"{item.get('projectIcon') or '📁'} {project}")
+    priority = item.get("priority")
+    if type(priority) is int and 0 <= priority <= 4:
+        details.append(("No priority", "Urgent", "High", "Medium", "Low")[priority])
+    if type(estimate := item.get("estimate")) in (int, float):
+        details.append(f"{estimate:g} {'point' if estimate == 1 else 'points'}")
+    if isinstance(status := item.get("status"), str) and status:
+        details.append(status)
+    if isinstance(labels := item.get("labels"), list):
+        details.extend(label for label in labels if isinstance(label, str) and label)
+    return " · ".join(details)
+
+
 def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None, typing_error=None):
     style_tabs(window.get_display())
     content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=14,
                       margin_bottom=14, margin_start=14, margin_end=14)
     linear = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     tabs = stack = history_list = project = None
-    project_names = []
+    project_icons = {}
     window_closed = False
     help_window = None
 
     help_btn = Gtk.Button(label="?", tooltip_text="Keyboard shortcuts", valign=Gtk.Align.CENTER)
     help_btn.add_css_class("flat")
     help_btn.add_css_class("hex-help-button")
-    question_label = Gtk.Label(label=question, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                               max_width_chars=48)
-
     if tab is None:
         header = Gtk.Box(spacing=8)
-        question_label.set_hexpand(True)
+        question_label = Gtk.Label(label=question, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                   max_width_chars=48, hexpand=True)
         help_btn.set_valign(Gtk.Align.START)
         help_btn.set_halign(Gtk.Align.END)
         header.append(question_label)
@@ -151,7 +180,11 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         tabs.add_css_class("hex-tabs")
         tabs.set_action_widget(help_btn, Gtk.PackType.END)
         linear.set_margin_top(10)
-        linear.append(question_label)
+        project_bar = Gtk.Box(spacing=6)
+        project_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                            vscrollbar_policy=Gtk.PolicyType.NEVER)
+        project_scroll.set_child(project_bar)
+        linear.append(project_scroll)
         tabs.append_page(linear, Gtk.Label(label="Linear"))
         tabs.append_page(typing_options(window, typing_error), Gtk.Label(label="Typing"))
         content.append(tabs)
@@ -184,11 +217,16 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
     scroll.set_child(answer)
     if tabs is not None:
         editor = Gtk.Overlay(child=scroll, vexpand=True)
+        project_picker = Gtk.Box(halign=Gtk.Align.START, valign=Gtk.Align.START, margin_start=8)
         project = Gtk.Entry(name="hex-project-name", placeholder_text="Project Name", width_chars=20,
-                            max_width_chars=24, halign=Gtk.Align.START, valign=Gtk.Align.START, margin_start=8)
+                            max_width_chars=24)
         project.add_css_class("hex-project-entry")
         project.update_property([Gtk.AccessibleProperty.LABEL], ["Project Name"])
-        editor.add_overlay(project)
+        project_icon = Gtk.Label(visible=False)
+        project_icon.add_css_class("hex-project-icon")
+        project_picker.append(project)
+        project_picker.append(project_icon)
+        editor.add_overlay(project_picker)
         content.append(editor)
     else:
         content.append(scroll)
@@ -240,6 +278,7 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         return value if typing() else value.strip()
 
     if project is not None:
+        chips = {}
         model = Gtk.ListStore(str)
         completion = Gtk.EntryCompletion(model=model, text_column=0, minimum_key_length=1,
                                          popup_completion=False, inline_completion=True)
@@ -247,7 +286,11 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
 
         def update_completion(*_args):
             typed = project.get_text()
-            match = best_project(project_names, typed)
+            match = best_project(project_icons, typed)
+            project_icon.set_visible(match is not None)
+            project_icon.set_text(project_icons.get(match, ""))
+            for name, button in chips.items():
+                button.set_active(name == match)
             # Keep the case already typed so GTK can select just the suggested suffix.
             suggestion = typed + match[len(typed):] if match and match[:len(typed)].casefold() == typed.casefold() else ""
             if len(model) and model[0][0] == suggestion:
@@ -258,9 +301,28 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
 
         def apply_projects(items):
             if not window_closed:
-                project_names[:] = dict.fromkeys(item["name"] for item in items)
+                project_icons.clear()
+                project_icons.update((item["name"], item.get("icon") or "📁") for item in items)
+                while (child := project_bar.get_first_child()) is not None:
+                    project_bar.remove(child)
+                chips.clear()
+                for name in (None, *project_icons):
+                    label = f"{project_icons[name]} {name}" if name else "Auto"
+                    button = Gtk.ToggleButton(label=label)
+                    button.add_css_class("hex-project-chip")
+                    if name is not None:
+                        button.set_group(chips[None])
+                    button.connect("clicked", select_project, name)
+                    chips[name] = button
+                    project_bar.append(button)
+                project_scroll.set_visible(bool(project_icons))
                 update_completion()
             return GLib.SOURCE_REMOVE
+
+        def select_project(_button, name):
+            project.set_text(name or "")
+            update_completion()
+            window.set_focus(answer)
 
         def load_projects():
             GLib.idle_add(apply_projects, fetch_linear_projects())
@@ -299,6 +361,11 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
                     card.append(Gtk.LinkButton(uri=url, label=label, halign=Gtk.Align.START))
                 elif label:
                     card.append(Gtk.Label(label=label, xalign=0, wrap=True, max_width_chars=48))
+                if metadata := history_metadata(item):
+                    details = Gtk.Label(label=metadata, selectable=True, xalign=0, wrap=True,
+                                        wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=48)
+                    details.add_css_class("dim-label")
+                    card.append(details)
             for shot_path in entry.get("screenshots") or ():
                 if not isinstance(shot_path, str) or not Path(shot_path).is_file():
                     continue
@@ -358,7 +425,7 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         active = "typing" if typing() else "linear"
         draft = text()
         attached = () if typing() else tuple(("image/png", image) for image in images)
-        suggested = best_project(project_names, project.get_text()) if project is not None and not typing() else None
+        suggested = best_project(project_icons, project.get_text()) if project is not None and not typing() else None
         window.close()
         submit_text(active, draft, attached, suggested)
 
@@ -375,7 +442,7 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         paste.set_visible(not typing())
         if history_btn is not None:
             history_btn.set_visible(not typing())
-        project.set_visible(not typing())
+        project_picker.set_visible(not typing())
         scroll.set_margin_top(0 if typing() else 16)
         answer.set_top_margin(8 if typing() else 26)
         previews.set_visible(bool(images) and not typing())
@@ -474,7 +541,7 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         if (project is not None and not typing() and not mods and focus is not None
                 and (focus == project or focus.is_ancestor(project))
                 and keyval in {Gdk.KEY_Tab, Gdk.KEY_Return, Gdk.KEY_KP_Enter}):
-            project.set_text(best_project(project_names, project.get_text()) or "")
+            project.set_text(best_project(project_icons, project.get_text()) or "")
             window.set_focus(answer)
             return True
         if keyval in {Gdk.KEY_v, Gdk.KEY_V} and mods == (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
@@ -613,7 +680,7 @@ def open_request(tab, token, submit, closed, *, typing_error=None):
     Gtk.init()
     width, height = LINEAR_WINDOW_SIZE if tab == "linear" else (520, -1)
     window = Gtk.Window(title="Hex Dictation", default_width=width, default_height=height)
-    present = build_dialog(window, "Describe the Linear issues to create or update.", submit,
+    present = build_dialog(window, None, submit,
                            tab=tab, closed=closed, typing_error=typing_error)
     present(tab, token)
     return present

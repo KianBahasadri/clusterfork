@@ -238,10 +238,27 @@ def record_history(dictation, notifications):
         except OSError as error:
             print(f"Hex Linear dictation {dictation.issue_id} could not save history screenshot "
                   f"({type(error).__name__}).", file=sys.stderr)
-    issues = [
-        {"title": str(item.get("title") or ""), "message": str(item.get("message") or ""), "url": str(item.get("url") or "")}
-        for item in notifications if isinstance(item, dict)
-    ]
+    project_icons = {item["name"]: item["icon"] for item in load_cached_projects()}
+    issues = []
+    for item in notifications:
+        if not isinstance(item, dict):
+            continue
+        result = {key: str(item.get(key) or "") for key in ("title", "message", "url")}
+        for key in ("project", "status"):
+            if isinstance(item.get(key), str) and item[key].strip():
+                result[key] = item[key].strip()[:200]
+        if project := result.get("project"):
+            result["projectIcon"] = _project_icon(item.get("projectIcon")) or project_icons.get(project, "")
+        priority = item.get("priority")
+        if type(priority) is int and 0 <= priority <= 4:
+            result["priority"] = priority
+        estimate = item.get("estimate")
+        if type(estimate) in (int, float) and 0 <= estimate < float("inf"):
+            result["estimate"] = estimate
+        if isinstance(item.get("labels"), list):
+            result["labels"] = [label.strip()[:100] for label in item["labels"][:30]
+                                if isinstance(label, str) and label.strip()]
+        issues.append(result)
     entry = {
         "id": dictation.issue_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
