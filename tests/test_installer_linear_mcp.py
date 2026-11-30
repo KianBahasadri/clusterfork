@@ -29,7 +29,11 @@ class InstallerLinearMCPTests(unittest.TestCase):
             ".git", ".pytest_cache", ".codeview", ".env", "__pycache__", ".notify-relay.sock"))
         self.env = {
             key: value for key, value in os.environ.items()
-            if not key.startswith(("LINEAR_", "ROTATE_"))
+            if not key.startswith(("LINEAR_", "ROTATE_", "OCC_"))
+            and key not in {
+                "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
+                "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "QWEN_HOME", "GROK_HOME",
+            }
         }
         self.env.update(HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"))
         self.paths = {

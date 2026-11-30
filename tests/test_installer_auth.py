@@ -12,6 +12,20 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+AMBIENT_CONFIG_VARS = {
+    "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
+    "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "QWEN_HOME", "GROK_HOME",
+}
+
+
+def disposable_env(home: Path, **extra: str) -> dict[str, str]:
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("ROTATE_", "OCC_")) and key not in AMBIENT_CONFIG_VARS
+    }
+    env["HOME"] = str(home)
+    env.update(extra)
+    return env
 
 
 class InstallerSharedAuthTests(unittest.TestCase):
@@ -27,13 +41,12 @@ class InstallerSharedAuthTests(unittest.TestCase):
                 ),
             )
             (repo / ".env").write_text("CONTEXT7_API_KEY=test\nPIXELLAB_API_KEY=test\n")
-            env = {
-                **os.environ,
-                "HOME": str(home),
-                "XDG_CONFIG_HOME": str(home / ".config-override"),
-                "ROTATE_CURSOR_DIR": "",
-                "ROTATE_CURSOR_AUTH_STORE_DIR": "",
-            }
+            env = disposable_env(
+                home,
+                XDG_CONFIG_HOME=str(home / ".config-override"),
+                ROTATE_CURSOR_DIR="",
+                ROTATE_CURSOR_AUTH_STORE_DIR="",
+            )
             auth = Path(env["XDG_CONFIG_HOME"]) / "cursor/auth.json"
             auth.parent.mkdir(parents=True)
             auth.write_text('{"storedIn":"os-secret-store"}')
@@ -97,7 +110,7 @@ class InstallerSharedAuthTests(unittest.TestCase):
                 cwd=repo,
                 capture_output=True,
                 text=True,
-                env={**os.environ, "HOME": str(home)},
+                env=disposable_env(home),
                 timeout=20,
             )
 
@@ -151,7 +164,7 @@ class InstallerSharedAuthTests(unittest.TestCase):
                 cwd=repo,
                 capture_output=True,
                 text=True,
-                env={**os.environ, "HOME": str(home)},
+                env=disposable_env(home),
                 timeout=20,
             )
 
@@ -193,7 +206,7 @@ class InstallerSharedAuthTests(unittest.TestCase):
                 cwd=repo,
                 capture_output=True,
                 text=True,
-                env={**os.environ, "HOME": str(home)},
+                env=disposable_env(home),
                 timeout=20,
             )
 

@@ -251,7 +251,15 @@ class HexFullInstallerTests(unittest.TestCase):
             # Do not touch the real user's systemd manager from this fixture.
             (binary / "systemctl").write_text('#!/bin/sh\nexit 1\n')
             (binary / "systemctl").chmod(0o755)
-            environment = {**os.environ, "HOME": str(home), "PATH": str(binary) + os.pathsep + os.environ["PATH"]}
+            environment = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith(("ROTATE_", "OCC_"))
+                and key not in {
+                    "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
+                    "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "QWEN_HOME", "GROK_HOME",
+                }
+            }
+            environment.update(HOME=str(home), PATH=str(binary) + os.pathsep + os.environ["PATH"])
             command = [str(repo / "install-clusterfork.sh")]
             result = subprocess.run(command + ["--hex-microphone", "pcm2902"], cwd=repo, env=environment, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
