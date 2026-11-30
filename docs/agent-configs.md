@@ -1,13 +1,13 @@
 # Agent configs
 
 `agents/` holds shipped settings. `agents/mcp-servers.json` is the only MCP
-server list. [Installation](installation.md) owns destinations and merge rules.
+server list. [Installation](installation.md) owns destinations and reset rules.
 Models are pinned only where specified below.
 
 ## Claude Code
 
 `claude.json` pins `claude-opus-4-8`. Install fills `enabledPlugins` from the
-MCP roster and does not download context7. Settings: dark fullscreen TUI,
+MCP roster. Context7 is installed as a user MCP entry. Settings include a dark fullscreen TUI,
 hold-to-talk voice, prompt suggestions/auto-memory/drafted feedback off,
 dangerous-mode prompt skipped, agent push notifications on, shared
 [Stop hook](notifications.md) and [statusline](statusline.md#claude).
@@ -43,20 +43,20 @@ xAI Official marketplace configured, Chrome DevTools plugin disabled.
 
 ## Antigravity
 
-`antigravity.json` sets dark colors, telemetry/surveys off and no model pin.
-Initial `/home/kian/...` trusted paths are literal; installation preserves existing
-workspaces without relocating paths. `antigravity-hooks.json` supplies Stop. The MCP roster supplies MCP entries.
+`antigravity.json` sets dark colors, disables telemetry and surveys, and leaves
+the model unpinned. `antigravity-hooks.json` supplies Stop and the roster supplies MCP.
 
 ## Command Code
 
-`command-code.json` disables telemetry; `command-code-settings.json` supplies Stop.
+`command-code.json` disables telemetry and automatic Taste learning.
+`command-code-settings.json` supplies Stop.
 The MCP roster supplies MCP. Model/provider remain unpinned.
 
 ## Codex
 
-`codex.toml` supplies asynchronous root Stop, without model, effort, approval
-or project-trust pins. The MCP roster supplies MCP. Installation merges settings
-and stamps hook trust; launchers add the [native statusline](statusline.md#codex).
+`codex.toml` supplies asynchronous root Stop and disables automatic memory.
+The client supplies default model, effort, and approvals. The installer stamps
+hook trust, and launchers add the [native statusline](statusline.md#codex).
 
 ## Cursor
 
@@ -93,7 +93,7 @@ CLI looks in a different place.
 
 | Agent | Installed control |
 | --- | --- |
-| Claude Code | Context7 is its marketplace plugin. Other enabled servers are user MCP entries in `~/.claude.json`. A disabled server is a skills-directory plugin with `enabledPlugins["<name>@skills-dir"]` false |
+| Claude Code | Enabled servers are user MCP entries in `~/.claude.json`. A disabled server is a skills-directory plugin with `enabledPlugins["<name>@skills-dir"]` false |
 | OpenCode, Grok, Codex, Command Code | Per-server `enabled` |
 | Antigravity | Per-server `disabled`, or `agy mcp enable <name>` until the next install |
 | Qwen Code | Disabled names in `mcp.excluded` |
@@ -106,8 +106,8 @@ skipped them; see [probe notes](archive/mcp-disable-probes.md).
 ### Secret resolution
 
 Installation expands Cursor/Command Code/Antigravity `${ENV}` from installed `.env`.
-Codex uses launch-environment `env_http_headers`/`bearer_token_env_var`; OpenCode uses
-`{env:NAME}`; Claude plugins/Grok/Qwen resolve `${NAME}` natively. The shell profile
+Codex uses launch-environment `env_http_headers`/`bearer_token_env_var`, and OpenCode uses
+`{env:NAME}`. Claude, Grok, and Qwen resolve `${NAME}` natively. The shell profile
 exports installed `.env`; GUI clients using native references must inherit it.
 
 ### Shared Linear API key
@@ -122,7 +122,7 @@ it to central `~/.config/clusterfork/.env` and renders all shipped Linear entrie
 | Codex | `bearer_token_env_var = "LINEAR_API_KEY"` |
 | Antigravity, Command Code | Expanded `headers.Authorization` bearer value |
 | OpenCode | `headers.Authorization = "Bearer {env:LINEAR_API_KEY}"` |
-| Claude plugin, Grok, Qwen | `headers.Authorization = "Bearer ${LINEAR_API_KEY}"` |
+| Claude, Grok, Qwen | `headers.Authorization = "Bearer ${LINEAR_API_KEY}"` |
 
 The roster contains references only; installed `.env` and expanded MCP files are
 `0600`. Codex never receives the key in config. Output excludes credentials;

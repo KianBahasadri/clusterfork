@@ -674,7 +674,7 @@ class MockTmuxTests(unittest.TestCase):
         self.assertIn("TMUX_CALL:", log)
         self.assertNotIn("MOCK_TMUX_ERROR", log)
         self.assertNotIn("command cmd", log)
-        self.assertIn("--resume --yolo", log)
+        self.assertIn("--trust --resume --yolo", log)
         self.assertIn("cmd", log)
 
     def test_cmd_yolo_passthrough_via_mock(self):
@@ -684,7 +684,7 @@ class MockTmuxTests(unittest.TestCase):
         self.assertIn("TMUX_CALL:", log)
         self.assertNotIn("MOCK_TMUX_ERROR", log)
         self.assertNotIn("--resume", log)
-        self.assertIn("--yolo hello", log)
+        self.assertIn("--trust --yolo hello", log)
 
     def test_cmd_dangerously_skip_passthrough(self):
         self.log.unlink(missing_ok=True)
@@ -694,7 +694,14 @@ class MockTmuxTests(unittest.TestCase):
         log = self._log()
         self.assertNotIn("MOCK_TMUX_ERROR", log)
         self.assertNotIn("--resume", log)
-        self.assertIn("--dangerously-skip-permissions hello", log)
+        self.assertIn("--trust --dangerously-skip-permissions hello", log)
+
+    def test_ag_trusts_the_current_directory_for_one_session(self):
+        self.log.unlink(missing_ok=True)
+        self._script_run("'source bash_profile.sh; ag --help'")
+        log = self._log()
+        self.assertIn("agy --dangerously-skip-permissions --settings", log)
+        self.assertIn(f'{{"trustedWorkspaces": ["{REPO_ROOT}"]}}', log)
 
     def test_tmux_failure_propagates(self):
         self.log.unlink(missing_ok=True)

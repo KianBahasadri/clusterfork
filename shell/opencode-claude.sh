@@ -31,7 +31,7 @@ OCC_EFFORT="${OCC_EFFORT:-max}"
 OCC_GATEWAY_MODELS="${OCC_GATEWAY_MODELS:-deepseek-v4-pro deepseek-v4-flash qwen3.8-max qwen3.7-max qwen3.7-plus qwen3.6-plus qwen3.5-plus minimax-m3 minimax-m2.7 minimax-m2.5}"
 OCC_MODEL_DISCOVERY="${OCC_MODEL_DISCOVERY:-1}"
 # Private Claude config so /model and settings writes cannot reach ~/.claude,
-# which `cl` reads. Skills/plugins are shared via symlink.
+# which `cl` reads. The installer supplies the separate settings and shared skills.
 OCC_CLAUDE_CONFIG_DIR="${OCC_CLAUDE_CONFIG_DIR:-$HOME/.config/clusterfork/occ-claude}"
 
 _occ_api_key() {
@@ -85,43 +85,6 @@ _occ_has_effort_flag() {
     esac
   done
   return 1
-}
-
-_occ_prepare_config_dir() {
-  # Isolate settings/cache from ~/.claude so occ cannot change `cl`'s model.
-  local dest="${OCC_CLAUDE_CONFIG_DIR}"
-  local src="${HOME}/.claude"
-  mkdir -p "$dest/cache" 2>/dev/null || return 0
-
-  if [[ ! -e "$dest/skills" && -e "$src/skills" ]]; then
-    ln -s "$src/skills" "$dest/skills" 2>/dev/null || true
-  fi
-  if [[ ! -e "$dest/plugins" && -e "$src/plugins" ]]; then
-    ln -s "$src/plugins" "$dest/plugins" 2>/dev/null || true
-  fi
-
-  local src_settings="$src/settings.json"
-  local dest_settings="$dest/settings.json"
-  [[ -r "$src_settings" ]] || return 0
-
-  local tmp="$dest_settings.occ.$$"
-  if [[ -r "$dest_settings" ]] && jq -e 'type == "object"' "$dest_settings" >/dev/null 2>&1; then
-    # Take cl's current settings (theme, statusline, plugins). Keep occ's
-    # own model if /model already wrote one; otherwise pin the pro default.
-    if jq --arg model "$OCC_MODEL" --slurpfile dest "$dest_settings" '
-          . + (if $dest[0].model then {model: $dest[0].model} else {model: $model} end)
-        ' "$src_settings" >"$tmp" 2>/dev/null; then
-      mv -f "$tmp" "$dest_settings" 2>/dev/null || rm -f "$tmp"
-      return 0
-    fi
-    rm -f "$tmp"
-  fi
-  if jq --arg model "$OCC_MODEL" '.model = $model' "$src_settings" >"$tmp" 2>/dev/null; then
-    mv -f "$tmp" "$dest_settings" 2>/dev/null || rm -f "$tmp"
-  else
-    rm -f "$tmp"
-    cp -- "$src_settings" "$dest_settings" 2>/dev/null || true
-  fi
 }
 
 _occ_sync_model_options() {
@@ -192,7 +155,6 @@ occ() {
   (
     unset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN
     export CLAUDE_CONFIG_DIR="$OCC_CLAUDE_CONFIG_DIR"
-    _occ_prepare_config_dir
 
     local -a _occ_env=()
     [[ -n "$context" ]] && _occ_env+=("CLAUDE_CODE_MAX_CONTEXT_TOKENS=$context")

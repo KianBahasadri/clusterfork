@@ -66,14 +66,15 @@ class MCPRosterTests(unittest.TestCase):
         self.assertEqual(codex["bearer_token_env_var"], "LINEAR_API_KEY")
         self.assertNotIn("fixture-linear", self.text("codex", with_key))
 
-    def test_claude_splits_marketplace_user_and_disabled_plugins(self):
+    def test_claude_uses_user_mcp_for_enabled_servers_and_disabled_local_plugins(self):
         settings = self.render("claude-settings")
         plugins = settings["enabledPlugins"]
-        self.assertTrue(plugins["context7@claude-plugins-official"])
+        self.assertNotIn("context7@claude-plugins-official", plugins)
         self.assertNotIn("linear@skills-dir", plugins)
         self.assertNotIn("ElevenLabs@skills-dir", plugins)
         user = json.loads(mcp_config.render_claude_user(None, self.roster, self.values))
-        self.assertEqual(set(user["mcpServers"]), {"ElevenLabs", "linear"})
+        self.assertEqual(set(user["mcpServers"]), {"context7", "ElevenLabs", "linear"})
+        self.assertEqual(user["mcpServers"]["context7"]["headers"]["CONTEXT7_API_KEY"], "${CONTEXT7_API_KEY}")
         linear = user["mcpServers"]["linear"]
         self.assertEqual(linear["url"], "https://mcp.linear.app/mcp")
         self.assertNotIn("headers", linear)

@@ -9,7 +9,7 @@ CLI flags, component rules, and templates stay in the skill that uses them.
 | Agent | Shared skills location | Source naming |
 | --- | --- | --- |
 | Claude Code | `~/.claude/skills/` | Unchanged |
-| Codex | `~/.codex/skills/` | Unchanged; installer preserves `.system` and other dot entries |
+| Codex | `~/.codex/skills/` | Unchanged. Codex recreates bundled `.system` skills when it starts |
 | Qwen Code | `~/.qwen/skills/` | Unchanged |
 | Grok | `~/.grok/skills/` | Unchanged |
 | Command Code | `~/.commandcode/skills/` | Underscores normalized to hyphens |

@@ -106,7 +106,9 @@ class InstallerLinearMCPTests(unittest.TestCase):
                     self.assertTrue(config["mcp"]["ElevenLabs"]["enabled"])
         settings = json.loads((self.home / ".claude/settings.json").read_text())
         self.assertNotIn("linear@skills-dir", settings["enabledPlugins"])
-        self.assertTrue(settings["enabledPlugins"]["context7@claude-plugins-official"])
+        self.assertNotIn("context7@claude-plugins-official", settings["enabledPlugins"])
+        self.assertEqual(data["claude"]["mcpServers"]["context7"]["headers"]["CONTEXT7_API_KEY"],
+                         "${CONTEXT7_API_KEY}")
         cursor = json.loads((self.home / ".cursor/mcp.json").read_text())
         linear = cursor["mcpServers"]["linear"]
         self.assertEqual(linear["url"], LINEAR_URL)
@@ -144,9 +146,9 @@ class InstallerLinearMCPTests(unittest.TestCase):
         self.assertEqual(config_path.read_bytes(), first)
         hooks = tomllib.loads(first.decode())["hooks"]
         state = hooks["state"]
-        self.assertFalse(state[disabled_key]["enabled"])
+        self.assertNotIn("enabled", state[disabled_key])
         self.assertNotEqual(state[disabled_key]["trusted_hash"], "stale")
-        self.assertEqual(state["fixture-other-hook"]["trusted_hash"], "keep-me")
+        self.assertNotIn("fixture-other-hook", state)
 
         mock_bin = self.root / "bin"
         mock_bin.mkdir()
@@ -230,7 +232,7 @@ class InstallerLinearMCPTests(unittest.TestCase):
                 for relative in self.paths.values():
                     self.assertNotIn("fixture-ambient-key", (self.home / relative).read_text())
 
-    def test_rotation_removal_and_reinstall_preserve_runtime_settings_and_oauth_caches(self):
+    def test_rotation_removal_and_reinstall_reset_config_and_preserve_oauth_caches(self):
         codex_path = self.home / self.paths["codex"]
         codex_path.parent.mkdir()
         codex_path.write_text('model = "fixture-model"\napproval_policy = "on-request"\n'
@@ -258,15 +260,15 @@ class InstallerLinearMCPTests(unittest.TestCase):
                 data = self.assert_auth(key)
                 self.assertEqual(self.exported_key(), key or "")
                 codex = data["codex"]
-                self.assertEqual(codex["model"], "fixture-model")
-                self.assertEqual(codex["approval_policy"], "on-request")
-                self.assertEqual(codex["projects"]["/fixture-project"]["trust_level"], "trusted")
-                self.assertEqual(codex["hooks"]["state"]["fixture-other-hook"]["trusted_hash"], "fixture-hash")
+                self.assertNotIn("model", codex)
+                self.assertNotIn("approval_policy", codex)
+                self.assertNotIn("projects", codex)
+                self.assertNotIn("fixture-other-hook", codex["hooks"]["state"])
                 self.assertNotIn("notify", codex)
-                self.assertEqual(data["grok"]["ui"]["theme"], "fixture-theme")
+                self.assertEqual(data["grok"]["ui"]["theme"], "tokyonight")
                 agy = json.loads(agy_path.read_text())
-                self.assertIn("/fixture-workspace", agy["trustedWorkspaces"])
-                self.assertEqual(agy["model"], "fixture-model")
+                self.assertNotIn("trustedWorkspaces", agy)
+                self.assertNotIn("model", agy)
                 for cache in caches:
                     self.assertEqual(cache.read_text(), '{"fixture": "existing-client-oauth"}\n')
                 if key != "fixture-linear-first":

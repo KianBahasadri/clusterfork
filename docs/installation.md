@@ -39,10 +39,11 @@ Paths below are relative to the repository unless prefixed with `~`.
 | `agents/qwen.json` | `~/.qwen/settings.json` |
 | `agents/grok.toml` | `~/.grok/config.toml` |
 | `agents/claude.json` | `~/.claude/settings.json` |
-| `agents/mcp-servers.json` | `~/.cursor/mcp.json`, `~/.commandcode/mcp.json`, `~/.gemini/config/mcp_config.json`, the MCP sections of OpenCode, Qwen, Grok, and Codex settings, Claude `enabledPlugins`, disabled Claude skills-dir plugins, and enabled user servers in `~/.claude.json` |
+| `agents/mcp-servers.json` | `~/.cursor/mcp.json`, `~/.commandcode/mcp.json`, `~/.gemini/config/mcp_config.json`, the MCP sections of OpenCode, Qwen, Grok, and Codex settings, and the enabled MCP list and disabled plugins for Claude and `occ` |
 | `agents/antigravity.json` | `~/.gemini/antigravity-cli/settings.json` |
 | `agents/antigravity-hooks.json` | `~/.gemini/config/hooks.json` |
 | `agents/cursor-hooks.json` | `~/.cursor/hooks.json` |
+| `agents/cursor-cli.json` | `~/.cursor/cli-config.json` |
 | `agents/command-code.json` | `~/.commandcode/config.json` |
 | `agents/command-code-settings.json` | `~/.commandcode/settings.json` |
 | `agents/codex.toml` | `~/.codex/config.toml` |
@@ -64,41 +65,53 @@ removed.
 
 ## Replacement and preservation
 
-Reinstalling replaces mapped files and trees from the repository. These are the
-exceptions:
+Reinstalling renders user settings, hooks, MCP, and skills from `agents/`,
+`skills/`, and the declared inputs. Local model, permission, and theme edits
+in these files disappear on reinstall. Removed roster entries and skills also
+disappear. The installer deletes stray global instructions and automatically
+loaded memory in the paths below. The desktop baseline supplies no global
+instruction text. Keep intentional project instructions in the repository.
 
-| Destination | Installer behavior |
+| Agent | Additional user-level paths reset |
 | --- | --- |
-| `~/.bashrc` | Appends the profile source line only if a clusterfork source line is absent |
-| `~/.grok/config.toml` | Replaces the file, then restores an existing `theme` value |
-| `~/.gemini/antigravity-cli/settings.json` | Overlays repo keys and unions `trustedWorkspaces`; retains unrelated runtime keys |
-| `~/.commandcode/config.json` | Overlays repo keys, currently `telemetry`; retains other settings |
-| `~/.commandcode/settings.json` | Ensures the repo's Stop hook and removes the exact legacy clusterfork bell; retains other hooks and settings |
-| `~/.claude.json` | Upserts enabled non-marketplace roster servers and removes other roster servers |
-| `~/.cursor/hooks.json` | Ensures the repo's stop hook; creates a minimal file when absent and preserves other hooks |
-| `~/.cursor/cli-config.json` | Upserts `statusLine`; creates a minimal file when absent |
-| `~/.codex/config.toml` | Overlays repo top-level keys and tables, removes retired `notify`, and restores existing `hooks.state` with the notifier's `trusted_hash` updated; retains unrelated settings and project trust |
-| `~/.codex/skills/` | Replaces non-dot skill directories, leaving Codex-managed `.system` and other dot entries alone |
-| Shared Codex statusline file | Replaces it on a writable host; on a read-only mount requires an existing readable file and creates only the local link |
+| Claude and `occ` | Global `CLAUDE.md` and overrides, `settings.local.json`, alternate MCP files, rules, agents, commands, hooks, output styles, plugins, and memory including `projects/*/memory/`. The installer gives `occ` separate settings and MCP, links its skills to `~/.claude/skills`, and resets its generated gateway model cache. |
+| Codex | Global `AGENTS.md` and `AGENTS.override.md`, rules, hooks, alternate `*.config.toml` and `config.*.toml` profiles, plugin and marketplace installs, memory files and the memory database. Hook trust is generated from the shipped hooks. |
+| Cursor CLI | User rules, commands, agents, skills, plugins, alternate CLI/MCP configuration, saved trust state, and project memory under `projects/`. |
+| OpenCode | Alternative `opencode.jsonc`, `config.json`, and legacy TUI settings. User agents, commands, modes, tools, plugins, and their installation manifests are reset. The per-user `cli.json` returns to defaults. |
+| Qwen | Global instructions, `trustedFolders.json`, local settings, workflows, extensions, agents, commands, hooks, and memory. |
+| Grok | Global instructions and memory, `trusted_folders.toml`, hook directories and `hooks-paths`, user agents, commands, rules, and installed plugin and marketplace state. |
+| Antigravity CLI | Settings and customizations in `~/.gemini/`, including `trustedWorkspaces`, workspace permission overrides in `config/projects/`, discovery manifests, shared skills, rules, plugins, and global knowledge. |
+| Command Code | User instructions, agents, commands, hooks, plugins, rules, saved trust, and learned Taste and memory, including their user-level project copies. |
+| Shared discovery | Home-level `AGENTS.md`, `CLAUDE.md`, related global instruction names and `.mcp.json`. Global rules, skills, commands, and plugins in `~/.agents/` and XDG `agents/` are reset so compatibility discovery uses the installed baseline. |
 
-Codex's merge verifies the parsed result and aborts before writing that file if
-unrelated settings would change. Install on the shared auth store's writable
-host before installing in a container; see [Statusline](statusline.md#codex).
+The installer also normalizes paths selected by `CODEX_HOME`,
+`CLAUDE_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `XDG_CONFIG_HOME` (Cursor and
+OpenCode), `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `QWEN_HOME`, `GROK_HOME`,
+and `OCC_CLAUDE_CONFIG_DIR`. Set these at installation when you use alternate
+roots. Paths must resolve under `HOME` through real directories. The installer
+rejects overlapping or unwritable managed paths and symlinked file destinations.
+It removes symlinks at retired paths without following their targets. A
+read-only shared Codex statusline store must already contain the shipped file.
+Install that file on its writable host first. System and organization policies
+still apply.
 
-Cursor, Command Code, and Antigravity MCP files are fully replaced after `${ENV}`
-expansion from the installed `.env`. Claude plugin and Codex MCP secrets are
-resolved by the CLIs at launch; see [Agent Configs](agent-configs.md).
+Qwen turns off folder trust prompts in its user settings. `cmd` uses
+`--trust`, `ca` uses Cursor's `--yolo` trust behavior, and `ag` supplies its
+current directory as a session-only trust setting. Saved per-project trust is
+cleared on reinstall. Clients without a supported global trust setting may
+still prompt when launched directly. [Qwen trusted folders](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/trusted-folders/)
+· [Cursor CLI trust behavior](https://cursor.com/changelog/cli-feb-18-2026)
 
-Auth repair for Codex, Cursor, Grok, and OpenCode runs as a best-effort final
-step. A failure there prints a warning without undoing the rest of the install.
-[Auth Rotation](auth-rotation.md#installer-repair) owns the migration rules.
-Notification preferences and history are runtime files and are not reset.
+Credentials, named account profiles, chat histories and transcripts, OAuth
+caches, and unrelated files stay in place. The mixed JSON files retain only
+their auth and account fields and, for Claude, its last-session metadata and
+onboarding state. Cursor retains `authInfo`. Antigravity retains its Google
+Cloud sign-in (`gcp`). Command Code retains its selected auth provider and
+initialization flags. Auth repair and notification runtime state follow the
+[auth rotation](auth-rotation.md#installer-repair) and [notification](notifications.md) rules.
 
-The install is repeatable but is not a transaction: a later error can leave
-earlier steps installed. Fix the reported problem and rerun it. Output lists
-destinations, hooks, MCP names, merged keys, and skills as each step completes.
-The completion summary gives shell commands, skills, and MCP servers their own
-sections. Skills and MCP servers appear in aligned rows. Skill text comes from
-metadata, and each MCP row shows that server's URL or command. Both lists show
-`[enabled]` entries first and `[disabled]` entries second, with a blank line
-between the groups.
+The installer adds its source line to `~/.bashrc` when needed. It checks the
+agent destinations before replacing them and prints managed paths and roster
+names without secret values. Individual rendered files are replaced atomically.
+If a later step fails after earlier work succeeded, fix the reported path and
+rerun the installer.

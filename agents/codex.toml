@@ -1,10 +1,10 @@
 # Codex settings.
 #
-# Top-level settings defined here and [hooks] tables are installed into
-# ~/.codex/config.toml. The installer adds [mcp_servers] from
-# agents/mcp-servers.json before that merge. Other settings (model, approvals,
-# per-project trust levels written by Codex) are preserved. The installer also
-# strips retired clusterfork keys (notify).
+# Canonical user settings. The installer adds MCP entries from
+# agents/mcp-servers.json and derives trust hashes for the hooks below.
+
+[features]
+memories = false
 #
 # Secrets stay in .env: Codex resolves env_http_headers and bearer_token_env_var
 # from the environment at launch, and bash_profile.sh exports .env into every

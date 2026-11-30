@@ -1,9 +1,5 @@
 {
   "colorScheme": "dark",
   "enableTelemetry": false,
-  "showFeedbackSurvey": false,
-  "trustedWorkspaces": [
-    "/home/kian/.config/clusterfork",
-    "/home/kian/steam_cart_evaluator"
-  ]
+  "showFeedbackSurvey": false
 }

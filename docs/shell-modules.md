@@ -7,12 +7,12 @@
 | Command | Behavior |
 | --- | --- |
 | `cl` | `claude --dangerously-skip-permissions --effort max`; adds `--continue` for no arguments or first positional argument |
-| `cmd` | Resolved binary with `--resume --yolo`; either caller `--yolo` or `--dangerously-skip-permissions` suppresses both defaults |
+| `cmd` | Resolved binary with `--trust --resume --yolo`. Supplying `--yolo` or `--dangerously-skip-permissions` drops the default resume and permission flags |
 | `cc` | Run `rotate-codex`, share saved local history, then `codex resume --yolo` with shared statusline; a failed preparation stops launch |
 | `ca` | `cursor-agent --yolo` |
 | `oc` | `opencode` without continue |
 | `occ` | Claude Code on [OpenCode Go](opencode-go.md) |
-| `ag` | `agy --dangerously-skip-permissions` |
+| `ag` | `agy --dangerously-skip-permissions` with the current directory trusted for this session |
 | `gk` | Resolved Grok CLI; [config](agent-configs.md#grok) controls approvals |
 
 All use `_cf_tmux` and forward arguments. `cc --profile NAME` (also

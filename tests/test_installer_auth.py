@@ -111,7 +111,7 @@ class InstallerSharedAuthTests(unittest.TestCase):
                 (home / ".local/share/clusterfork-auth/grok").exists()
             )
 
-    def test_antigravity_preserves_trusted_workspaces_and_runtime_settings(self):
+    def test_antigravity_resets_trust_and_model_but_preserves_gcp_sign_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
@@ -141,6 +141,7 @@ class InstallerSharedAuthTests(unittest.TestCase):
                     "colorScheme": "light",
                     "model": "Gemini 3.8 Flash (High)",
                     "trustedWorkspaces": ["/home/kian/custom_project"],
+                    "gcp": {"projectId": "fixture-sign-in"},
                 }),
                 encoding="utf-8",
             )
@@ -155,17 +156,13 @@ class InstallerSharedAuthTests(unittest.TestCase):
             )
 
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("preserves trustedWorkspaces", proc.stdout)
-
             data = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertEqual(data.get("colorScheme"), "dark")
             self.assertFalse(data.get("enableTelemetry"))
             self.assertFalse(data.get("showFeedbackSurvey"))
-            self.assertEqual(data.get("model"), "Gemini 3.8 Flash (High)")
-            workspaces = data.get("trustedWorkspaces", [])
-            self.assertIn("/home/kian/custom_project", workspaces)
-            self.assertIn("/home/kian/.config/clusterfork", workspaces)
-            self.assertIn("/home/kian/steam_cart_evaluator", workspaces)
+            self.assertNotIn("model", data)
+            self.assertNotIn("trustedWorkspaces", data)
+            self.assertEqual(data["gcp"], {"projectId": "fixture-sign-in"})
 
     def test_antigravity_fresh_install_creates_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,13 +203,7 @@ class InstallerSharedAuthTests(unittest.TestCase):
             self.assertEqual(data.get("colorScheme"), "dark")
             self.assertFalse(data.get("enableTelemetry"))
             self.assertFalse(data.get("showFeedbackSurvey"))
-            self.assertEqual(
-                data.get("trustedWorkspaces"),
-                [
-                    "/home/kian/.config/clusterfork",
-                    "/home/kian/steam_cart_evaluator",
-                ],
-            )
+            self.assertNotIn("trustedWorkspaces", data)
 
 
 if __name__ == "__main__":

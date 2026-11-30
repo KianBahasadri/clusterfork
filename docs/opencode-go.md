@@ -40,9 +40,9 @@ Session `/model` changes do not recompute them. Also sets
 
 ## Isolated settings and picker
 
-Private `CLAUDE_CONFIG_DIR` links `skills`/`plugins` from `~/.claude`. Each launch
-refreshes installed Claude settings but keeps a saved private `model`. Discovery
-seeds `cache/gateway-models.json` from the curated list and exports
+The [installer](installation.md#replacement-and-preservation) renders separate
+Claude settings for `occ` using `OCC_MODEL`. Discovery seeds
+`cache/gateway-models.json` from the curated list and exports
 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. One gateway uses raw IDs alongside
 aliases. In the investigated client, raw selections persisted IDs; alias choices
 persisted aliases. This is a static list, not a gateway scan; recheck new models

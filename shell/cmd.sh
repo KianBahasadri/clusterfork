@@ -5,10 +5,10 @@ cmd() {
   for arg in "$@"; do
     case "$arg" in
       --yolo|--dangerously-skip-permissions)
-        _cf_tmux "$bin" "$@"
+        _cf_tmux "$bin" --trust "$@"
         return
         ;;
     esac
   done
-  _cf_tmux "$bin" --resume --yolo "$@"
+  _cf_tmux "$bin" --trust --resume --yolo "$@"
 }

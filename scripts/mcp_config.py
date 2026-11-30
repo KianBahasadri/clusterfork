@@ -32,7 +32,7 @@ AGENTS = (
     "claude-plugins",
 )
 SERVER_KEYS = {
-    "name", "enabled", "url", "command", "args", "headers", "bearer", "claudeMarketplace",
+    "name", "enabled", "url", "command", "args", "headers", "bearer",
 }
 HEADER_KEYS = {"name", "env", "value", "agents"}
 BEARER_KEYS = {"env", "optional"}
@@ -71,11 +71,11 @@ def load_roster(path: Path) -> list[dict]:
         _fail(f"{path} must be an object with a servers array")
     servers = []
     names = set()
-    for raw in data["servers"]:
+    for index, raw in enumerate(data["servers"], start=1):
         if not isinstance(raw, dict) or set(raw) - SERVER_KEYS:
-            _fail(f"server has unknown or missing fields: {raw!r}")
+            _fail(f"server {index} has unknown or missing fields")
         name = raw.get("name")
-        if not isinstance(name, str) or not name or "/" in name or name in names:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in names:
             _fail(f"invalid server name: {name!r}")
         names.add(name)
         if not isinstance(raw.get("enabled"), bool):
@@ -123,9 +123,6 @@ def load_roster(path: Path) -> list[dict]:
                 "env": _identifier(bearer["env"], f"{name} bearer env"),
                 "optional": bool(bearer.get("optional", False)),
             }
-        marketplace = raw.get("claudeMarketplace")
-        if marketplace is not None and not isinstance(marketplace, str):
-            _fail(f"{name}: claudeMarketplace must be a string")
         servers.append({
             "name": name,
             "enabled": raw["enabled"],
@@ -134,7 +131,6 @@ def load_roster(path: Path) -> list[dict]:
             "args": args,
             "headers": headers,
             "bearer": bearer,
-            "claudeMarketplace": marketplace,
         })
     return servers
 
@@ -345,15 +341,7 @@ def render_codex_source(template: str, roster: list[dict], values: dict[str, str
 
 
 def _claude_plugins(roster: list[dict]) -> dict[str, bool]:
-    plugins = {}
-    for server in roster:
-        if server["claudeMarketplace"]:
-            plugins[server["claudeMarketplace"]] = server["enabled"]
-    for server in roster:
-        if server["claudeMarketplace"] or server["enabled"]:
-            continue
-        plugins[f"{server['name']}@skills-dir"] = False
-    return plugins
+    return {f"{server['name']}@skills-dir": False for server in roster if not server["enabled"]}
 
 
 def _dump(data: object) -> str:
@@ -396,9 +384,6 @@ def render_json(agent: str, roster: list[dict], values: dict[str, str], template
         generated = _claude_plugins(roster)
         managed = set(generated)
         managed.update(f"{server['name']}@skills-dir" for server in roster)
-        managed.update(
-            server["claudeMarketplace"] for server in roster if server["claudeMarketplace"]
-        )
         data["enabledPlugins"] = {
             **{key: value for key, value in existing.items() if key not in managed},
             **generated,
@@ -418,29 +403,38 @@ def render_claude_user(existing_text: str | None, roster: list[dict], values: di
             _fail("~/.claude.json must be a JSON object")
     else:
         data = {}
-    current = data.get("mcpServers")
-    if current is None:
-        current = {}
-    elif not isinstance(current, dict):
-        _fail("mcpServers in ~/.claude.json must be an object")
-    servers = dict(current)
-    for server in roster:
-        if server["claudeMarketplace"] or not server["enabled"]:
-            servers.pop(server["name"], None)
-        else:
-            servers[server["name"]] = _json_entry("claude-user", server, values)
-    updated = dict(data)
-    updated["mcpServers"] = servers
-    if updated == data and existing_text:
-        return existing_text if existing_text.endswith("\n") else existing_text + "\n"
-    return _dump(updated)
+    runtime = (
+        "oauthAccount", "primaryApiKey", "customApiKeyResponses", "userID", "machineID",
+        "firstStartTime", "numStartups", "hasCompletedOnboarding",
+    )
+    state = {key: data[key] for key in runtime if key in data}
+    project_runtime = (
+        "lastSessionId", "lastSessionMetrics", "lastStartTime", "lastDuration", "lastCost",
+        "lastAPIDuration", "lastAPIDurationWithoutRetries", "lastToolDuration", "lastModelUsage",
+        "lastLinesAdded", "lastLinesRemoved", "lastTotalInputTokens", "lastTotalOutputTokens",
+        "lastTotalCacheCreationInputTokens", "lastTotalCacheReadInputTokens", "lastTotalWebSearchRequests",
+        "lastFpsAverage", "lastFpsLow1Pct", "lastGracefulShutdown", "lastVersionBase",
+    )
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        preserved = {}
+        for path, project in sorted(projects.items()):
+            if isinstance(project, dict):
+                fields = {key: project[key] for key in project_runtime if key in project}
+                if fields:
+                    preserved[path] = fields
+        if preserved:
+            state["projects"] = preserved
+    state["mcpServers"] = {server["name"]: _json_entry("claude-user", server, values)
+                           for server in roster if server["enabled"]}
+    return _dump(state)
 
 
 def claude_plugin_files(roster: list[dict], values: dict[str, str]) -> dict[str, str]:
-    """Relative path to file text for disabled non-marketplace servers."""
+    """Relative paths for the disabled servers' local plugin definitions."""
     files = {}
     for server in roster:
-        if server["enabled"] or server["claudeMarketplace"]:
+        if server["enabled"]:
             continue
         name = server["name"]
         plugin = {
@@ -503,12 +497,12 @@ def selected_names(agent: str, roster: list[dict]) -> list[str]:
     if agent == "claude-plugins":
         return [
             server["name"] for server in roster
-            if not server["enabled"] and not server["claudeMarketplace"]
+            if not server["enabled"]
         ]
     if agent == "claude-user":
         return [
             server["name"] for server in roster
-            if server["enabled"] and not server["claudeMarketplace"]
+            if server["enabled"]
         ]
     if agent == "claude-settings":
         return list(_claude_plugins(roster))

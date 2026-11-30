@@ -2,9 +2,9 @@
 
 ## Repository ownership
 
-Edit configuration here, then install it. Reinstallation replaces mapped files;
-[Installation](installation.md#replacement-and-preservation) owns exceptions for
-merged settings, runtime state and Codex-managed skills. Keep secrets in the
+Edit configuration here, then install it. The installer replaces managed files.
+[Installation](installation.md#replacement-and-preservation) defines the paths
+and preserved runtime state. Keep secrets in the
 gitignored root `.env` or credential store, never in documentation or fixtures.
 
 Shell modules are sourced Bash files without shebangs. Scope launch variables to
