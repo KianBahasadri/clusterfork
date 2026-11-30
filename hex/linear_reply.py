@@ -4,15 +4,19 @@ import base64
 from datetime import datetime
 from functools import cache
 import json
+from math import pi
 from pathlib import Path
+import re
 import sys
 from threading import Thread
 
+import cairo
 import gi
 
+gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from linear_images import MAX_IMAGES, MAX_IMAGE_BYTES, MAX_PIXELS, MAX_SIDE, MAX_TOTAL_BYTES, ImageContextError, validate_image
 from linear_issue import fetch_linear_projects, load_cached_projects, load_history
@@ -90,6 +94,12 @@ def style_tabs(display):
             padding: 0 6px;
             background: @theme_base_color;
         }
+        .hex-project-tray {
+            padding: 6px;
+            border-radius: 8px;
+            border: 1px solid alpha(@theme_fg_color, 0.14);
+            background: alpha(@theme_fg_color, 0.03);
+        }
         .hex-project-chip {
             min-width: 0;
             min-height: 0;
@@ -106,6 +116,14 @@ def style_tabs(display):
             border-radius: 8px;
             border: 1px solid alpha(@theme_fg_color, 0.16);
             background: alpha(@theme_fg_color, 0.03);
+        }
+        .hex-history-id { font-family: monospace; font-size: 0.85em; }
+        .hex-history-link { padding: 0; min-height: 0; font-weight: 600; }
+        .hex-history-pill {
+            padding: 3px 7px;
+            border-radius: 999px;
+            border: 1px solid alpha(@theme_fg_color, 0.16);
+            font-size: 0.86em;
         }
     """)
     Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -135,20 +153,120 @@ def best_project(names, value):
                key=lambda name: (len(name), name.casefold()), default=None)
 
 
-def history_metadata(item):
-    details = []
-    if isinstance(project := item.get("project"), str) and project:
-        details.append(f"{item.get('projectIcon') or '📁'} {project}")
+def history_icon(kind, tooltip, tint=""):
+    icon = Gtk.DrawingArea(content_width=14, content_height=14, valign=Gtk.Align.CENTER,
+                           tooltip_text=tooltip)
+    icon.update_property([Gtk.AccessibleProperty.LABEL], [tooltip])
+
+    def draw(widget, cr, width, height):
+        color = Gdk.RGBA()
+        if not tint or not color.parse(tint):
+            color = widget.get_color()
+        cr.set_source_rgba(color.red, color.green, color.blue, color.alpha)
+        cr.scale(width / 24, height / 24)
+        cr.set_line_width(2.4)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        if kind == "none":
+            for x in (5, 12, 19):
+                cr.arc(x, 12, 1.25, 0, 2 * pi)
+                cr.fill()
+        elif kind == "urgent":
+            cr.move_to(13, 2)
+            for x, y in ((4, 14), (11, 14), (10, 22), (20, 10), (13, 10), (13, 2)):
+                cr.line_to(x, y)
+        elif kind in {"high", "medium", "low"}:
+            for index in range({"high": 5, "medium": 3, "low": 2}[kind]):
+                x = 2 + index * 5
+                cr.move_to(x, 20)
+                cr.line_to(x, 19.9 - index * 4)
+        elif kind == "estimate":
+            cr.move_to(12, 4)
+            cr.line_to(21, 20)
+            cr.line_to(3, 20)
+            cr.close_path()
+        elif kind == "label":
+            cr.arc(12, 12, 6, 0, 2 * pi)
+            cr.fill()
+        else:
+            if kind in {"backlog", "triage"}:
+                cr.set_dash([0.1, 4.8])
+            cr.arc(12, 12, 9.5, 0, 2 * pi)
+            cr.stroke()
+            if kind == "started":
+                cr.arc(12, 12, 6, -pi / 2, pi / 2)
+                cr.fill()
+            elif kind == "completed":
+                cr.move_to(7, 12)
+                cr.line_to(10, 15)
+                cr.line_to(17, 8)
+            elif kind in {"canceled", "duplicate"}:
+                cr.move_to(8, 8)
+                cr.line_to(16, 16)
+                if kind == "canceled":
+                    cr.move_to(16, 8)
+                    cr.line_to(8, 16)
+        cr.stroke()
+
+    icon.set_draw_func(draw)
+    return icon
+
+
+def history_issue_card(item):
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+    card.add_css_class("hex-history-card")
+    url = str(item.get("url") or "")
+    if match := re.search(r"/issue/([a-z][a-z0-9]*-\d+)(?=[/?#]|$)", url, re.I):
+        identifier = Gtk.Label(label=match[1].upper(), xalign=0)
+        identifier.add_css_class("hex-history-id")
+        identifier.add_css_class("dim-label")
+        card.append(identifier)
+    heading = Gtk.Box(spacing=6)
+    status = str(item.get("status") or "")
+    state = {"duplicate": "duplicate", "backlog": "backlog", "unsure": "backlog", "triage": "triage",
+             "in progress": "started", "in review": "started", "done": "completed",
+             "canceled": "canceled", "cancelled": "canceled"}.get(status.casefold())
+    heading.append(history_icon(state or item.get("statusType") or "unstarted", status or "Status unavailable"))
+    title = str(item.get("issueTitle") or item.get("message") or item.get("title") or url)
+    title_label = Gtk.Label(label=title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+    if url.startswith("https://"):
+        link = Gtk.LinkButton(uri=url, child=title_label, hexpand=True, tooltip_text=title)
+        link.add_css_class("flat")
+        link.add_css_class("hex-history-link")
+        heading.append(link)
+    else:
+        heading.append(title_label)
+    card.append(heading)
+
+    metadata = Adw.WrapBox(child_spacing=6, line_spacing=4)
+
+    def pill(label="", icon=None):
+        box = Gtk.Box(spacing=4)
+        box.add_css_class("hex-history-pill")
+        if icon:
+            box.append(icon)
+        if label:
+            box.append(Gtk.Label(label=label, ellipsize=Pango.EllipsizeMode.END, max_width_chars=28,
+                                 tooltip_text=label))
+        metadata.append(box)
+
     priority = item.get("priority")
-    if type(priority) is int and 0 <= priority <= 4:
-        details.append(("No priority", "Urgent", "High", "Medium", "Low")[priority])
-    if type(estimate := item.get("estimate")) in (int, float):
-        details.append(f"{estimate:g} {'point' if estimate == 1 else 'points'}")
-    if isinstance(status := item.get("status"), str) and status:
-        details.append(status)
+    priorities = ("none", "urgent", "high", "medium", "low")
+    kind = priorities[priority] if type(priority) is int and 0 <= priority < len(priorities) else "none"
+    pill(icon=history_icon(kind, kind.title() if kind != "none" else "No priority",
+                          "#d36d68" if kind == "urgent" else ""))
+    if type(estimate := item.get("estimate")) in (int, float) and 0 <= estimate < float("inf"):
+        pill(f"{estimate:g}", history_icon("estimate", f"Estimate {estimate:g}"))
     if isinstance(labels := item.get("labels"), list):
-        details.extend(label for label in labels if isinstance(label, str) and label)
-    return " · ".join(details)
+        colors = item.get("labelColors")
+        for label in labels:
+            if isinstance(label, str) and label:
+                tint = colors.get(label, "") if isinstance(colors, dict) else ""
+                pill(label, history_icon("label", label, tint if isinstance(tint, str) and tint else "#78999c"))
+    if isinstance(project := item.get("project"), str) and project:
+        pill(f"{item.get('projectIcon') or '📁'} {project}")
+    card.append(metadata)
+    return card
 
 
 def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None, typing_error=None):
@@ -180,9 +298,11 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         tabs.add_css_class("hex-tabs")
         tabs.set_action_widget(help_btn, Gtk.PackType.END)
         linear.set_margin_top(10)
-        project_bar = Gtk.Box(spacing=6)
-        project_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
-                                            vscrollbar_policy=Gtk.PolicyType.NEVER)
+        project_bar = Adw.WrapBox(child_spacing=6, line_spacing=6)
+        project_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                            propagate_natural_height=True, max_content_height=132)
+        project_scroll.add_css_class("hex-project-tray")
         project_scroll.set_child(project_bar)
         linear.append(project_scroll)
         tabs.append_page(linear, Gtk.Label(label="Linear"))
@@ -342,7 +462,6 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
             return
         for entry in entries:
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            card.add_css_class("hex-history-card")
             stamp = format_timestamp(entry.get("created_at"))
             if stamp:
                 time_label = Gtk.Label(label=stamp, xalign=0)
@@ -353,19 +472,8 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
                 card.append(Gtk.Label(label=transcript, selectable=True, xalign=0, wrap=True,
                                       wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=48))
             for item in entry.get("issues") or ():
-                if not isinstance(item, dict):
-                    continue
-                url = str(item.get("url") or "")
-                label = str(item.get("title") or url)
-                if url.startswith("https://"):
-                    card.append(Gtk.LinkButton(uri=url, label=label, halign=Gtk.Align.START))
-                elif label:
-                    card.append(Gtk.Label(label=label, xalign=0, wrap=True, max_width_chars=48))
-                if metadata := history_metadata(item):
-                    details = Gtk.Label(label=metadata, selectable=True, xalign=0, wrap=True,
-                                        wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=48)
-                    details.add_css_class("dim-label")
-                    card.append(details)
+                if isinstance(item, dict):
+                    card.append(history_issue_card(item))
             for shot_path in entry.get("screenshots") or ():
                 if not isinstance(shot_path, str) or not Path(shot_path).is_file():
                     continue

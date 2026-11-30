@@ -616,7 +616,7 @@ const fetch = async (path, options = {}) => {
   }
   return {ok: true, json: async () => ({})};
 };
-const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console});
+const ctx = vm.createContext({document: doc, fetch, AbortSignal, setInterval: () => 0, setTimeout, clearTimeout, console});
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 (async () => {
@@ -643,13 +643,13 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         res = json.loads(run.stdout)
         self.assertEqual(res["before"], [
             {"text": "Superseded", "disabled": True, "state": "superseded"},
-            {"text": "Accept plan for KIAN-1 · Tier 1", "disabled": False, "state": "active"},
+            {"text": "Accept plan for KIAN-1", "disabled": False, "state": "active"},
         ])
         self.assertEqual(res["after"], [
             {"text": "Approved", "disabled": True, "state": "approved"},
             {"text": "Approved", "disabled": True, "state": "approved"},
         ])
-        self.assertEqual(res["approved"], [{"issue": "KIAN-1", "planHash": "2" * 64, "dispatchTarget": "tier1"}])
+        self.assertEqual(res["approved"], [{"issue": "KIAN-1", "planHash": "2" * 64, "preview": False}])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_pending_plan_actions_follow_latest_planning_turn(self):
@@ -747,10 +747,10 @@ const inlineLabels = () => doc.getElementById("messages").querySelectorAll(".pla
         self.assertEqual(res["proposalLast"], {"hidden": True, "labels": []})
         self.assertEqual(res["sameTurn"], {
             "hidden": False,
-            "labels": ["Accept plan for KIAN-1 · Tier 1", "Accept plan for KIAN-2 · Tier 1"],
+            "labels": ["Accept plan for KIAN-1", "Accept plan for KIAN-2"],
         })
-        self.assertEqual(res["nextTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1 · Tier 1"]})
-        self.assertEqual(res["inline"], ["Superseded", "Accept plan for KIAN-2 · Tier 1", "Accept plan for KIAN-1 · Tier 1"])
+        self.assertEqual(res["nextTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1"]})
+        self.assertEqual(res["inline"], ["Superseded", "Accept plan for KIAN-2", "Accept plan for KIAN-1"])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_pending_plan_actions_approve_shared_state_and_clear_on_reset(self):
@@ -813,7 +813,7 @@ const fetch = async (path, options = {}) => {
   }
   return {ok: true, json: async () => ({})};
 };
-const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout, console});
+const ctx = vm.createContext({document: doc, fetch, AbortSignal, setInterval: () => 0, setTimeout, clearTimeout, console});
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 const pendingSnapshot = () => {
@@ -867,17 +867,17 @@ const inlineLabels = () => doc.getElementById("messages").querySelectorAll(".pla
         self.assertEqual(run.returncode, 0, run.stderr)
         res = json.loads(run.stdout)
         self.assertEqual(res["before"], {
-            "pending": {"hidden": False, "children": 1, "labels": ["Accept plan for KIAN-1 · Tier 1"]},
-            "inline": ["Superseded", "Accept plan for KIAN-1 · Tier 1"],
+            "pending": {"hidden": False, "children": 1, "labels": ["Accept plan for KIAN-1"]},
+            "inline": ["Superseded", "Accept plan for KIAN-1"],
         })
         self.assertEqual(res["after"], {
             "pending": {"hidden": True, "children": 0, "labels": []},
             "inline": ["Approved", "Approved"],
-            "approved": [{"issue": "KIAN-1", "planHash": "2" * 64, "dispatchTarget": "tier1"}],
+            "approved": [{"issue": "KIAN-1", "planHash": "2" * 64, "preview": False}],
             "pendingPlanKey": "",
         })
         self.assertEqual(res["beforeReset"], {
-            "hidden": False, "children": 1, "labels": ["Accept plan for KIAN-7 · Tier 1"],
+            "hidden": False, "children": 1, "labels": ["Accept plan for KIAN-7"],
         })
         self.assertEqual(res["afterReset"], {
             "pending": {"hidden": True, "children": 0, "labels": []},
@@ -1013,10 +1013,10 @@ console.log(JSON.stringify({activeInTurn, whileQueued, duringNextTurnStream, aft
         run = subprocess.run(["node", "-e", probe, str(panes), str(app)], text=True, capture_output=True, check=False, timeout=15)
         self.assertEqual(run.returncode, 0, run.stderr)
         res = json.loads(run.stdout)
-        self.assertEqual(res["activeInTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1197 · Tier 1"]})
+        self.assertEqual(res["activeInTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1197"]})
         self.assertEqual(res["whileQueued"], {"hidden": True, "labels": []})
         self.assertEqual(res["duringNextTurnStream"], {"hidden": True, "labels": []})
-        self.assertEqual(res["afterNextPlan"], {"hidden": False, "labels": ["Accept plan for KIAN-1209 · Tier 1"]})
+        self.assertEqual(res["afterNextPlan"], {"hidden": False, "labels": ["Accept plan for KIAN-1209"]})
         self.assertEqual(res["afterReload"], {
             "pending": {"hidden": True, "labels": []},
             "inline": [
@@ -1435,7 +1435,7 @@ console.log(JSON.stringify({unsafeHidden, single, multi, clearedHidden: details.
         self.assertTrue(res["clearedHidden"])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
-    def test_drain_rejection_clears_stale_update_notice_immediately(self):
+    def test_drain_action_respects_update_permission_and_clears_a_stale_notice(self):
         app = Path(__file__).resolve().parents[1] / "symphony/web/app.js"
         probe = r"""
 const fs = require("fs");
@@ -1470,24 +1470,37 @@ const fetch = async (_path, options) => {
   sent.push(JSON.parse(options.body));
   return {ok: true, json: async () => ({draining: false})};
 };
-const ctx = vm.createContext({document: doc, fetch, setInterval: () => 0, setTimeout, clearTimeout});
+const ctx = vm.createContext({document: doc, fetch, AbortSignal, setInterval: () => 0, setTimeout, clearTimeout});
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 const run = (code) => vm.runInContext(code, ctx);
 (async () => {
+  const action = doc.getElementById("update-action");
+  const permission = doc.getElementById("update-permission");
+  const held = [];
+  for (const autoUpdate of [true, false]) {
+    run(`updateState = {updateBuilding: true, draining: false, autoUpdate: ${autoUpdate}, updateAllowed: false}; renderUpdateNotice();`);
+    held.push({label: action.textContent, disabled: action.disabled, permission: permission.textContent,
+      permissionDisabled: permission.disabled});
+    await run('toggleDrain()');
+  }
   run('updateState = {updateAvailable: true, draining: false, update: {runningCommit: "1".repeat(40), availableCommit: "2".repeat(40), compareUrl: "", commits: []}}; renderUpdateNotice();');
-  const before = {hidden: doc.getElementById("update-notice").hidden};
+  const before = {hidden: doc.getElementById("update-notice").hidden, disabled: action.disabled};
   await run('toggleDrain()');
   const after = {
     hidden: doc.getElementById("update-notice").hidden,
     state: run('updateState'),
   };
-  console.log(JSON.stringify({before, after, sent}));
+  console.log(JSON.stringify({held, before, after, sent}));
 })().catch((error) => { console.error(error.stack || error); process.exit(1); });
 """
         run = subprocess.run(["node", "-e", probe, str(app)], text=True, capture_output=True, check=False, timeout=15)
         self.assertEqual(run.returncode, 0, run.stderr)
         res = json.loads(run.stdout)
-        self.assertFalse(res["before"]["hidden"])
+        self.assertEqual(res["held"], [
+            {"label": "Hold work", "disabled": True, "permission": "Don't update", "permissionDisabled": False},
+            {"label": "Hold work", "disabled": True, "permission": "Send update", "permissionDisabled": False},
+        ])
+        self.assertEqual(res["before"], {"hidden": False, "disabled": False})
         self.assertTrue(res["after"]["hidden"])
         self.assertEqual(
             res["after"]["state"],
@@ -2817,9 +2830,9 @@ const doc = {
   addEventListener() {},
 };
 const configPosts = [];
-const serverAppearance = {showTimestamps: false, theme: "system"};
+const serverAppearance = {showTimestamps: false, theme: "system", syntaxTheme: "neutral"};
 const ctx = vm.createContext({
-  document: doc, localStorage, console,
+  document: doc, localStorage, console, AbortSignal,
   URL: {createObjectURL: () => "", revokeObjectURL() {}},
   fetch: async (url, opts) => {
     const body = opts?.body ? JSON.parse(opts.body) : null;
@@ -2827,6 +2840,7 @@ const ctx = vm.createContext({
       configPosts.push(body);
       if (typeof body.showTimestamps === "boolean") serverAppearance.showTimestamps = body.showTimestamps;
       if (typeof body.theme === "string") serverAppearance.theme = body.theme;
+      if (typeof body.syntaxTheme === "string") serverAppearance.syntaxTheme = body.syntaxTheme;
       return {ok: true, json: async () => ({appearance: {...serverAppearance}})};
     }
     return {ok: true, json: async () => ({})};
@@ -2892,6 +2906,8 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
   doc.getElementById("config-appearance-timestamps").listeners.change[0]();
   doc.getElementById("config-appearance-theme").value = "light";
   doc.getElementById("config-appearance-theme").listeners.change[0]();
+  doc.getElementById("config-appearance-syntax-theme").value = "nord";
+  doc.getElementById("config-appearance-syntax-theme").listeners.change[0]();
   await new Promise((r) => setTimeout(r, 15));
   ctx.insertMessage({id: 10, role: "user", text: "Hello", createdAt: 1700000000});
   const msgHasTime = Boolean(doc.getElementById("messages").querySelector(".message-timestamp"));
@@ -2899,6 +2915,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
   console.log(JSON.stringify({
     shortcutIds, orderAfterTrigger, orderAfterManual, beforeAck, afterAckP2,
     expectedNext, afterNext, afterPrev, stillAcknowledged, newEvent, themeAttr: docEl.dataset.theme,
+    syntaxThemeAttr: docEl.dataset.syntaxTheme,
     showTsAttr: doc.getElementById("chat-log").dataset.showTimestamps,
     msgHasTime, configPosts,
   }));
@@ -2926,10 +2943,12 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertEqual(res["afterNext"], res["expectedNext"])
         self.assertEqual(res["afterPrev"], "p2")
         self.assertEqual(res["themeAttr"], "light")
+        self.assertEqual(res["syntaxThemeAttr"], "nord")
         self.assertEqual(res["showTsAttr"], "true")
         self.assertTrue(res["msgHasTime"])
         self.assertEqual(res["configPosts"][0], {"action": "set_appearance", "showTimestamps": True})
         self.assertEqual(res["configPosts"][1], {"action": "set_appearance", "theme": "light"})
+        self.assertEqual(res["configPosts"][2], {"action": "set_appearance", "syntaxTheme": "nord"})
 
     def test_motion_scaffolding_and_shared_default_button_css(self):
         web = Path(__file__).resolve().parents[1] / "symphony/web"

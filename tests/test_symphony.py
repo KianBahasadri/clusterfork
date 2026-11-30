@@ -35,7 +35,7 @@ from symphony.execution import execution_payload
 from symphony.mcp_bridge import handle_message as mcp_handle_message
 from symphony.preview import PENDING_VIDEO, VIDEO_KEEP, VIDEO_LIMIT, VIDEO_NAME, WEBM_HEADER, open_video, prune_videos
 from symphony.runner import (
-    AGENTS_BYTES, BusyError, CLOSED_IN_LINEAR_DETAIL, ESCALATION_MODEL as RUNNER_ESCALATION_MODEL,
+    AGENTS_BYTES, BusyError, CLOSED_IN_LINEAR_DETAIL, DISPATCH_TIER_PREFIX, ESCALATION_MODEL as RUNNER_ESCALATION_MODEL,
     NOTES_LINES, Runner, install_agent_instructions, shared_agents, worker_prompt,
 )
 from symphony.services import (
@@ -102,9 +102,14 @@ class LinearFixture:
             "description": "## Proposed Plan\n\nWrite one verification file.",
         })
 
-    async def set_state(self, issue, name, kind):
+    async def set_state(self, issue, name, kind, *, preview=None):
         self.state_calls.append((issue, name, kind))
         entry = await self.issue(issue)
+        if preview is not None:
+            labels = entry.setdefault("labels", {"nodes": []})
+            labels["nodes"] = [label for label in labels["nodes"] if label["name"] != "Preview"]
+            if preview:
+                labels["nodes"].append({"id": "preview", "name": "Preview"})
         entry["state"] = {"name": name, "type": kind}
         self.state = entry["state"]
 
@@ -1747,10 +1752,17 @@ EMPTY= # comment
             "system", "Proposed plan", repo=REPO,
             meta={"kind": "plan_proposal", "issue": ISSUE, "planHash": "h1"},
         )
-        cfg = await app.update_config({"action": "set_appearance", "showTimestamps": True, "theme": "dark"})
-        self.assertEqual(cfg["appearance"], {"showTimestamps": True, "theme": "dark"})
+        cfg = await app.update_config({"action": "set_appearance", "showTimestamps": True, "theme": "dark",
+                                       "syntaxTheme": "nord"})
+        appearance = {"showTimestamps": True, "theme": "dark", "syntaxTheme": "nord"}
+        self.assertEqual(cfg["appearance"], appearance)
+        reloaded = Runner(self.root, self.linear)
+        self.addCleanup(reloaded.db.close)
+        self.assertEqual(self.app(reloaded).appearance_state(), appearance)
+        with self.assertRaisesRegex(ValueError, "syntaxTheme"):
+            await app.update_config({"action": "set_appearance", "theme": "light", "syntaxTheme": "invalid"})
         state = await app.state(0, project="p1")
-        self.assertEqual(state["appearance"], {"showTimestamps": True, "theme": "dark"})
+        self.assertEqual(state["appearance"], appearance)
         self.assertEqual(state["workByRepo"].get(REPO), "waiting")
         self.assertTrue(state["repoWorkDetail"][REPO]["waiting"])
         self.assertIsInstance(state["messages"][0]["createdAt"], float)
@@ -2593,11 +2605,14 @@ else:
                 self.runner.task("KIAN-102")  # Backlog issue is NOT auto-queued.
 
             # Moving KIAN-101 out of Todo removes the unstarted queued row cleanly.
+            dispatch_key = DISPATCH_TIER_PREFIX + ISSUE
+            self.runner.save_setting(dispatch_key, "tier2")
             alpha["state"] = {"name": "Backlog", "type": "backlog", "position": 1}
             query.side_effect = [first, second]
             await app.refresh_issue_snapshot()
             with self.assertRaises(ValueError):
                 self.runner.task(ISSUE)
+            self.assertIsNone(self.runner.setting(dispatch_key, None))
 
             query.side_effect = RuntimeError("Linear is unavailable")
             await self.poll_once(app)
@@ -2933,6 +2948,24 @@ else:
                     await linear.set_state(ISSUE, state["name"], kind)
                     query.assert_not_awaited()
 
+    async def test_linear_approval_changes_preview_and_status_in_one_update(self):
+        linear = Linear("fixture")
+        tag = {"id": "preview-id", "name": "Preview"}
+        other = {"id": "bug-id", "name": "Bug"}
+        todo = {"id": "todo", "name": "Todo", "type": "unstarted"}
+        for enabled, field in ((True, "addedLabelIds"), (False, "removedLabelIds")):
+            with self.subTest(enabled=enabled):
+                issue = {"id": "issue", "team": {"id": "team"}, "state": {"name": "Backlog", "type": "backlog"},
+                         "labels": {"nodes": [other] if enabled else [other, tag]}}
+                updated = {"state": todo, "labels": {"nodes": [other, tag] if enabled else [other]}}
+                with patch.object(linear, "issue", return_value=issue), \
+                     patch.object(linear, "query", return_value={"team": {"states": {"nodes": [todo]}}}), \
+                     patch.object(linear, "team_labels", return_value=[tag, other]) as labels, \
+                     patch.object(linear, "update", return_value=updated) as update:
+                    await linear.set_state(ISSUE, "Todo", "unstarted", preview=enabled)
+                    update.assert_awaited_once_with("issue", stateId="todo", **{field: ["preview-id"]})
+                    self.assertEqual(labels.await_count, int(enabled))
+
     def test_resolve_team_state_filters_invalid_states_and_prefers_exact_names(self):
         team = {"states": [
             {"id": "backlog", "name": " Backlog ", "archivedAt": None},
@@ -3140,12 +3173,14 @@ else:
              patch.object(app.linear, "issue", new_callable=AsyncMock, return_value=live_issue), \
              patch.object(app.linear, "set_state", new_callable=AsyncMock) as set_state, \
              patch.object(app.coordinator, "respond", new_callable=AsyncMock) as coord_respond:
+            self.runner.save_setting(DISPATCH_TIER_PREFIX + ISSUE, "tier2")
             result = await app.approve_plan({"issue": ISSUE, "planHash": expected_hash})
         self.assertEqual(result, {"approved": ISSUE, "repo": REPO})
+        self.assertIsNone(self.runner.setting(DISPATCH_TIER_PREFIX + ISSUE, None))
         set_state.assert_awaited_once_with(ISSUE, "Todo", "unstarted")
         coord_respond.assert_not_awaited()
 
-    async def test_coordinator_plan_recommendation_and_explicit_dispatch(self):
+    async def test_plan_routes_to_coordinator_and_carries_preview_requirement(self):
         app = self.app()
         app.linear = self.linear
         app.repos[REPO] = [{"id": "project", "name": "Fixture"}]
@@ -3160,18 +3195,56 @@ else:
         with (patch.object(app, "refresh_projects", AsyncMock(return_value=app.repos)),
               patch.object(self.linear, "update", AsyncMock(side_effect=update), create=True)):
             await app.tool("set_plan", {"issue_id": ISSUE, "plan": "Check the permissions.",
-                                        "dispatch_target": "coordinator"})
+                                        "dispatch_target": "coordinator", "preview": True})
             meta = (await app.state(0, project="project"))["messages"][-1]["meta"]
             self.assertEqual(meta["dispatchTarget"], "coordinator")
-            result = await app.approve_plan({"issue": ISSUE, "planHash": meta["planHash"],
-                                             "dispatchTarget": "coordinator"})
+            self.assertTrue(meta["preview"])
+            result = await app.approve_plan({"issue": ISSUE, "planHash": meta["planHash"], "preview": True})
         self.assertEqual(result["dispatchTarget"], "coordinator")
         self.assertEqual(self.linear.state_calls[-1], (ISSUE, "In Progress", "started"))
         self.assertEqual(await self.runner.dispatch_queued(), [])
         with patch.object(app, "respond", AsyncMock()) as respond:
             await asyncio.wait_for(app._drain_repo(REPO), 3)
         self.assertIn("Check the permissions.", respond.await_args.args[1])
+        self.assertIn("Record a visual walkthrough and wait", respond.await_args.args[1])
+        self.assertEqual(issue["labels"]["nodes"], [{"id": "preview", "name": "Preview"}])
         self.assertEqual(respond.await_args.args[2], (ISSUE,))
+
+    async def test_plan_routes_to_saved_worker_and_applies_preview_override_before_dispatch(self):
+        app = self.app()
+        app.linear = self.linear
+        plan = "Review the updated dialog."
+        for number, selected in enumerate((True, False), start=1):
+            with self.subTest(preview=selected):
+                identifier = f"KIAN-{number}"
+                live = await self.linear.issue(identifier)
+                live.update(id=f"lin-{number}", state={"name": "Backlog", "type": "backlog"},
+                            labels={"nodes": [] if selected else [{"id": "preview", "name": "Preview"}]})
+
+                async def save_plan(_id, *, description):
+                    live["description"] = description
+                    return live
+
+                with patch.object(app, "live_issue", return_value=(live, REPO)), \
+                     patch.object(self.linear, "update", side_effect=save_plan, create=True):
+                    args = {"issue_id": identifier, "plan": plan, "dispatch_target": "tier2"}
+                    with self.assertRaisesRegex(ValueError, "preview must be a boolean"):
+                        await app.tool("set_plan", {**args, "preview": "true"})
+                    await app.tool("set_plan", {**args, "preview": True})
+                    plan_hash = hashlib.sha256(plan.encode()).hexdigest()
+                    self.assertTrue(app.plan_options(identifier, plan_hash)["preview"])
+                    self.assertEqual(app.plan_options(identifier, "stale-hash"), {})
+                    result = await app.approve_plan({"issue": identifier, "planHash": plan_hash, "preview": selected})
+                self.assertEqual(result["dispatchTarget"], "tier2")
+                self.runner.sync_todo_issues([{"id": "project", "repo": REPO, "issues": [live]}])
+                self.assertEqual(self.runner.task(identifier)["preview"], int(selected))
+                with patch.object(self.runner, "run_worker", AsyncMock()) as worker:
+                    self.assertEqual(await self.runner.dispatch_queued(), [identifier])
+                    await asyncio.wait_for(self.runner.task_jobs[identifier], 3)
+                    worker.assert_awaited_once_with(identifier)
+                task = self.runner.task(identifier)
+                self.assertEqual((task["tier"], task["preview"]), ("agy", int(selected)))
+                self.runner.change(identifier, phase="done")
 
     async def test_set_plan_validates_and_records_batch_candidates(self):
         app = self.app()
@@ -3205,6 +3278,7 @@ else:
                 "description": f"## Proposed Plan\n\n{plan}"}
 
         async def move(*_args):
+            self.assertIsNone(self.runner.setting(DISPATCH_TIER_PREFIX + ISSUE, None))
             live["state"] = {"name": "Todo", "type": "unstarted"}
             self.queue_linear_todo()
             self.assertEqual(await self.runner.dispatch_queued(), [])
@@ -3213,6 +3287,7 @@ else:
              patch.object(app.linear, "set_state", side_effect=move):
             with self.assertRaisesRegex(ValueError, "plan hash"):
                 await app.approve_plan({"issue": ISSUE, "pause": True})
+            self.runner.save_setting(DISPATCH_TIER_PREFIX + ISSUE, "tier2")
             plan_hash = hashlib.sha256(plan.encode()).hexdigest()
             accepted = await app.approve_plan({"issue": ISSUE, "planHash": plan_hash, "pause": True})
             self.assertTrue(accepted["paused"])
@@ -3520,7 +3595,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.queue_linear_todo()
         adhoc = self.runner.enqueue_adhoc(REPO, "Preview", preview=True)["issue"]
         for issue in (ISSUE, adhoc):
-            args = {"task_id": issue, "feedback": "Make the menu wider"}
+            args = {"task_id": f" {issue.lower()} ", "feedback": "Make the menu wider"}
             with self.assertRaises(BusyError):
                 await app.tool("request_preview_changes", args)
             self.runner.change(issue, phase="preview", preview=1, preview_revision="a" * 40)
@@ -3535,6 +3610,29 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
             self.assertEqual(await app.tool("request_preview_changes", args),
                              {"issue": issue, "phase": "preview_queued"})
             self.assertEqual(self.runner.task(issue)["preview_feedback"], args["feedback"])
+
+    async def test_preview_feedback_checks_remote_revision_before_starting_worker(self):
+        issue = self.runner.enqueue_adhoc(REPO, "Change the menu", preview=True)["issue"]
+        with patch.object(self.runner, "run_opencode", self.record_fixture_preview):
+            await self.runner.dispatch_queued()
+            await self.phase("preview", issue=issue)
+        preview = self.runner.task(issue)
+        branch = preview["branch"]
+        self.runner.preview_action(issue, preview["preview_revision"], "feedback", "Widen the menu")
+
+        self.git(self.repo, "fetch", "origin", f"refs/heads/{branch}")
+        self.git(self.repo, "switch", "--detach", "FETCH_HEAD")
+        self.git(self.repo, "commit", "--allow-empty", "-m", "Advance remote preview")
+        self.git(self.repo, "push", "origin", f"HEAD:refs/heads/{branch}")
+        remote_head = self.git(self.remote, "rev-parse", branch)
+
+        with patch.object(self.runner, "run_opencode", AsyncMock()) as flash:
+            self.assertEqual(await self.runner.dispatch_queued(), [issue])
+            await asyncio.wait_for(self.runner.task_jobs[issue], 10)
+        flash.assert_not_awaited()
+        self.assertEqual(self.runner.task(issue)["phase"], "parked")
+        self.assertIn("The remote preview branch changed", self.runner.task(issue)["detail"])
+        self.assertEqual(self.git(self.remote, "rev-parse", branch), remote_head)
 
     async def test_preview_iteration_persists_releases_lock_and_approves_via_rebase_and_ci(self):
         app = self.app()
@@ -3923,18 +4021,67 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
             self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
         self.assertEqual(self.runner.task(ISSUE)["estimate"], 5)
 
-    async def test_explicit_tier_two_retry_skips_flash(self):
+    async def test_timeout_retry_auto_escalates_from_current_main(self):
+        issue = self.runner.enqueue_adhoc(REPO, "Slow task")["issue"]
+
+        async def timeout(_issue, _args, cwd, _env, _log):
+            (cwd / "timeout.txt").write_text("Saved work")
+            raise TimeoutError
+
+        with patch.object(self.runner, "run_opencode", timeout):
+            await self.runner.dispatch_queued()
+            await self.phase("parked", issue=issue)
+        parked_head = self.git(self.remote, "rev-parse", f"symphony/parked-{issue}")
+        (self.repo / "README.md").write_text("Fresh main")
+        self.git(self.repo, "commit", "-am", "Advance main")
+        self.git(self.repo, "push", "origin", "main")
+        main_head = self.git(self.remote, "rev-parse", "main")
+        attempts = []
+
+        def inspect_start(cwd):
+            attempts.append((self.git(cwd, "rev-parse", "HEAD"), (cwd / "timeout.txt").exists(),
+                             self.runner.task(issue)["branch"]))
+
+        async def fail_checks(_issue, _args, cwd, _env, _log):
+            inspect_start(cwd)
+            (self.runner.artifacts(issue) / "checks.sh").write_text("exit 1")
+
+        async def escalate(_issue, _repo, _prompt, cwd, _log, *, timeout):
+            inspect_start(cwd)
+
+        self.runner.escalator = Mock(can_auto_escalate=Mock(return_value=(True, "")),
+                                     run_escalation_worker=AsyncMock(side_effect=escalate))
+        self.runner.retry(issue, tier="tier1")
+        with patch.object(self.runner, "run_opencode", fail_checks):
+            self.assertEqual(await self.runner.dispatch_queued(), [issue])
+            await asyncio.wait_for(self.runner.task_jobs[issue], 10)
+        self.assertEqual(attempts, [(parked_head, True, ""), (main_head, False, "")])
+        self.assertEqual(self.runner.task(issue)["trigger"], "check_failed")
+        self.assertEqual(self.runner.task(issue)["phase"], "done")
+
+    async def test_explicit_tier_two_retry_resumes_parked_timeout_without_flash(self):
         app = self.app()
-        self.runner.enqueue_adhoc(REPO, "Parked task")
-        self.runner.change("ADHOC-1", phase="parked")
-        self.runner.escalator = Mock(run_escalation_worker=AsyncMock())
-        await app.tool("retry_task", {"task_id": "ADHOC-1", "tier": "tier2", "direction": "Use the new API"})
-        with patch.object(self.runner, "run_opencode", AsyncMock()) as flash:
-            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1"])
-            await self.phase("done", issue="ADHOC-1")
+        issue = self.runner.enqueue_adhoc(REPO, "Parked task")["issue"]
+        branch = f"symphony/parked-{issue}"
+        (self.repo / "README.md").write_text("Saved work")
+        self.git(self.repo, "commit", "-am", "Park the timed-out work")
+        self.git(self.repo, "push", "origin", f"HEAD:refs/heads/{branch}")
+        self.runner.change(issue, phase="parked", trigger="timeout", tier="flash", branch=branch)
+
+        async def escalate(task, _repo, _prompt, cwd, _log, *, timeout):
+            self.assertEqual((cwd / "README.md").read_text(), "Saved work")
+            self.assertEqual(self.runner.task(task)["branch"], "")
+
+        self.runner.escalator = Mock(run_escalation_worker=AsyncMock(side_effect=escalate))
+        await app.tool("retry_task", {"task_id": issue, "tier": "tier2", "direction": "Use the new API"})
+        with patch.object(self.runner, "run_opencode", AsyncMock()) as flash, \
+             patch.object(self.runner, "publish", AsyncMock()) as publish:
+            self.assertEqual(await self.runner.dispatch_queued(), [issue])
+            await asyncio.wait_for(self.runner.task_jobs[issue], 10)
             flash.assert_not_awaited()
+            publish.assert_awaited_once_with(issue)
         self.assertIn("Use the new API", self.runner.escalator.run_escalation_worker.await_args.args[2])
-        self.assertEqual(self.runner.task("ADHOC-1")["escalated"], 0)
+        self.assertEqual(self.runner.task(issue)["escalated"], 0)
 
     async def test_both_tiers_failing_pushes_parked_branch_and_unblocks_next_queued_task(self):
         self.seed_agy_token()

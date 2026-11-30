@@ -2491,6 +2491,29 @@ class ChatBrowserTests(unittest.TestCase):
                          "/thinking", "/show-thinking", "/show-tools", "/interrupt", "/login", "/continue", "/retry "],
         })
 
+    def test_reopening_repo_file_dialog_clears_the_close_animation(self):
+        self.page.evaluate("""() => {
+          window.fetch = async (path) => ({
+            ok: true, json: async () => path.startsWith("/api/repo-file?")
+              ? {path: "Guide.md", text: "# Guide", kind: "markdown", html: "<h1 id='guide'>Guide</h1>",
+                 outline: [{label: "Guide", id: "guide"}]} : {},
+          });
+          insertMessage({id: 1, role: "assistant",
+            html: `<p><a href="#" data-file-repo="owner/a" data-repo-file="Guide.md">Guide</a></p>`});
+        }""")
+        link = self.page.get_by_role("link", name="Guide", exact=True)
+        dialog = self.page.locator("#repo-file-dialog[open]")
+        for _ in range(2):
+            link.click()
+            dialog.get_by_role("heading", name="Contents").wait_for(timeout=2000)
+            self.page.wait_for_function("""() => {
+              const dialog = document.querySelector("#repo-file-dialog[open]");
+              return dialog?.matches(":modal") && getComputedStyle(dialog).opacity === "1"
+                && !dialog.getAnimations().some(animation => animation.playState === "running");
+            }""", timeout=2000)
+            self.page.keyboard.press("Escape")
+            dialog.wait_for(state="detached", timeout=2000)
+
     def test_plan_proposal_accept_button_in_chat_and_card_details(self):
         hash1 = "1" * 64
         hash2 = "2" * 64
@@ -2503,7 +2526,8 @@ class ChatBrowserTests(unittest.TestCase):
               identifier: "KIAN-50", title: "Accept card", url: "https://example.test/50",
               state: {name: "Backlog", type: "backlog", color: "#999"},
               priority: 2, priorityLabel: "High", estimate: 2, dueDate: null,
-              labels: [], plan: "### Plan v2", planHtml: "<p>Plan v2</p>", planHash: hash2,
+              labels: [{name: "Preview", color: "#7893a0"}], plan: "### Plan v2",
+              planHtml: "<p>Plan v2</p>", planHash: hash2,
             }],
           }];
           window.fetch = async (path, options = {}) => {
@@ -2539,9 +2563,9 @@ class ChatBrowserTests(unittest.TestCase):
         inline_btns = self.page.locator("#messages .plan-accept-button")
         self.assertEqual(inline_btns.nth(0).text_content(), "Superseded")
         self.assertTrue(inline_btns.nth(0).is_disabled())
-        self.assertEqual(inline_btns.nth(1).text_content(), "Accept plan for KIAN-50 · Tier 1")
-        self.assertEqual(self.page.locator("#backlog .plan-accept-button").text_content(), "Accept plan for KIAN-50 · Tier 1")
-        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50 · Tier 1")
+        self.assertEqual(inline_btns.nth(1).text_content(), "Accept plan for KIAN-50")
+        self.assertEqual(self.page.locator("#backlog .plan-accept-button").text_content(), "Accept plan for KIAN-50")
+        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50")
         pending_btn.hover()
         popup = self.page.locator("#plan-card-popup")
         popup.wait_for(state="visible", timeout=2000)
@@ -2562,6 +2586,15 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.locator("#issue-dialog").is_visible())
         self.assertEqual(popup.count(), 0)
         self.page.locator("#issue-close").click()
+        inline_preview = self.page.locator("#messages .plan-preview-input:visible")
+        pending_preview = self.page.locator("#pending-plan-actions .plan-preview-input")
+        card_preview = self.page.locator("#backlog .plan-preview-input")
+        for toggle in (inline_preview, pending_preview, card_preview):
+            self.assertTrue(toggle.is_checked())
+        card_preview.uncheck()
+        for toggle in (inline_preview, pending_preview, card_preview):
+            self.assertFalse(toggle.is_checked())
+        self.assertEqual(self.page.locator(".plan-dispatch-option").count(), 0)
         # The trailing button shares errors with the inline button and retries after a failure.
         pending_btn.click()
         self.page.wait_for_function(
@@ -2569,7 +2602,8 @@ class ChatBrowserTests(unittest.TestCase):
         self.page.wait_for_function(
             "document.querySelector('#pending-plan-actions .plan-accept-error').textContent.includes('Plan hash changed.')")
         self.assertFalse(pending_btn.is_disabled())
-        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50 · Tier 1")
+        self.assertFalse(pending_preview.is_checked())
+        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50")
         pending_btn.click()
         self.page.wait_for_function(
             "document.querySelectorAll('#messages .plan-accept-button')[1].textContent === 'Approved'")
@@ -2579,8 +2613,8 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.locator("#pending-plan-actions").is_hidden())
         self.assertEqual(self.page.locator("#pending-plan-actions .plan-accept-button").count(), 0)
         self.assertEqual(self.page.evaluate("window.__approveCalls"), [
-            {"issue": "KIAN-50", "planHash": hash2, "dispatchTarget": "tier1"},
-            {"issue": "KIAN-50", "planHash": hash2, "dispatchTarget": "tier1"},
+            {"issue": "KIAN-50", "planHash": hash2, "preview": False},
+            {"issue": "KIAN-50", "planHash": hash2, "preview": False},
         ])
 
     def test_plan_batch_preserves_draft_and_paused_plan_can_be_resumed(self):
@@ -2622,14 +2656,15 @@ class ChatBrowserTests(unittest.TestCase):
 
         self.page.evaluate("""issue => {
           insertMessage({id: 5, role: "system", text: "Revised plan", meta: {
-            kind: "plan_proposal", issue: issue.identifier, planHash: issue.planHash,
+            kind: "plan_proposal", issue: issue.identifier, planHash: issue.planHash, preview: true,
           }});
           syncApproveButtons();
         }""", issue)
+        self.assertTrue(self.page.locator("#messages .plan-preview-input:visible").is_checked())
         self.page.locator("#messages .plan-pause-button:visible").click()
         self.page.wait_for_function("window.planRequests.length === 2", timeout=2000)
         self.assertEqual(self.page.evaluate("window.planRequests[1].body"),
-                         {"issue": "KIAN-50", "planHash": "a" * 64, "pause": True})
+                         {"issue": "KIAN-50", "planHash": "a" * 64, "pause": True, "preview": True})
         self.page.evaluate("""issue => {
           heldIssues = new Set([issue.identifier]);
           updateProjects([{id: issue.projectId, name: "Repo", repo: "owner/a", issues: [

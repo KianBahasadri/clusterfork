@@ -318,14 +318,14 @@ worker = 32;
 focus.enable();
 const progress = (...args) => focus._handleCall(connection, ':1.32', 'Progress',
     new Variant('(suussa(sss))', args), {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
-await progress('req-1', 1, 4, 'Queued:\n<script>\x07first', 'active', []);
+await progress('req-1', 1, 4, '<script>\x07first', 'active', []);
 const mainBox = focus._toastBox;
 const rows = focus._toastList;
 const first = focus._toasts.get('req-1');
 assert.equal(chromeCalls[0].actor, mainBox);
 assert.match(mainBox.style, /background-color: rgba\(21, 29, 33, 0\.72\)/);
 assert.equal(mainBox.children[0], rows);
-assert.equal(first.textLabel.text, 'Queued: <script> first');
+assert.equal(first.textLabel.text, '<script> first');
 assert.equal(first.textLabel.clutter_text.ellipsize, Pango.EllipsizeMode.END);
 assert.equal(first.total, 4);
 assert.ok(timers.has(first.progressId));
@@ -347,16 +347,16 @@ focus._syncToastVisibility();
 assert.equal(mainBox.visible, true);
 
 const url = 'https://linear.app/fixture/issue/KIAN-1';
-await progress('req-1', 4, 4, 'Created KIAN-1', 'done', [
+await progress('req-1', 4, 4, '', 'done', [
     ['KIAN-1', 'Created the first issue', url], ['Invalid', 'Skip this', 'file:///tmp/secret'],
 ]);
 assert.equal(first.progressId, 0);
 assert.ok(timers.has(first.ttlId));
 assert.equal(first.bar.visible, false);
-assert.equal(first.statusLabel.text, 'Created KIAN-1');
-assert.equal(first.links.children[0].text, 'Created the first issue');
-assert.equal(first.links.children.length, 2);
-first.links.children[1].signals.clicked[0]();
+assert.equal(first.statusLabel.visible, false);
+assert.equal(first.links.children.length, 1);
+assert.equal(first.links.children[0].label, 'Open KIAN-1');
+first.links.children[0].signals.clicked[0]();
 await Promise.resolve();
 assert.deepEqual(launchedUrls, [url]);
 const fade = timers.get(first.ttlId);
@@ -364,6 +364,14 @@ timers.delete(first.ttlId);
 assert.equal(fade(), GLib.SOURCE_REMOVE);
 assert.equal(focus._toasts.has('req-1'), false);
 assert.equal(rows.children.length, 1);
+
+await progress('req-2', 4, 4, 'Linear request failed', 'error', [
+    ['Partial result', 'One issue still needs attention', 'https://linear.app/fixture/project/example'],
+]);
+const error = focus._toasts.get('req-2');
+assert.equal(error.statusLabel.text, 'Linear request failed');
+assert.equal(error.links.children[0].text, 'One issue still needs attention');
+assert.equal(error.links.children[1].label, 'Open in Linear');
 
 // Extra entries remain available in the scroll view. Disabling clears timers.
 for (let i = 0; i < 10; i++) {

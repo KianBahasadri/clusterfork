@@ -16,6 +16,7 @@
   --danger: #9a332f;
   --radius: 6px;
   --radius-sm: 4px;
+  --radius-lg: 8px;
   --small-overlay-shadow: 0 2px 6px rgb(23 32 39 / .08);
   --overlay-shadow: 0 16px 36px rgba(23, 32, 39, 0.12);
   --ui: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -518,7 +519,16 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   font: 500 14px/1 var(--ui);
 }
 .plan-secondary-button:disabled, .queued-remove-button:disabled { opacity: .45; cursor: not-allowed; }
-.plan-recommended { border-color: var(--action-primary); }
+.plan-preview-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.plan-preview-toggle input { margin: 0; accent-color: var(--focus); }
+.plan-preview-toggle:has(input:disabled) { color: var(--muted); cursor: not-allowed; }
 .plan-card-popup {
   position: fixed;
   inset: auto;
@@ -544,9 +554,39 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
 }
 #repo-file-dialog {
   width: min(1080px, calc(100vw - 32px));
-  max-height: calc(100dvh - 32px);
   padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--canvas);
+  --syntax-keyword: light-dark(#644d78, #bba8d2);
+  --syntax-string: light-dark(#345e49, #abc6ac);
+  --syntax-number: light-dark(#795335, #d0ae89);
+  --syntax-comment: var(--muted);
+  --syntax-name: light-dark(#375d73, #9fc3d4);
+  --syntax-operator: light-dark(#655668, #c4afc8);
 }
+:root[data-syntax-theme="github"] #repo-file-dialog {
+  --syntax-keyword: light-dark(#a12d40, #ef9d9f);
+  --syntax-string: light-dark(#244e7e, #a5c6eb);
+  --syntax-number: light-dark(#1f5b87, #95bcdf);
+  --syntax-comment: light-dark(#576471, #a0a8b0);
+  --syntax-name: light-dark(#623993, #c6acec);
+  --syntax-operator: light-dark(#863441, #e2a9aa);
+}
+:root[data-syntax-theme="nord"] #repo-file-dialog {
+  --syntax-keyword: light-dark(#3e5974, #9eb7cf);
+  --syntax-string: light-dark(#4a633a, #aec5a0);
+  --syntax-number: light-dark(#765474, #c5add0);
+  --syntax-comment: light-dark(#5b6678, #9daac0);
+  --syntax-name: light-dark(#305f68, #a0c6cc);
+  --syntax-operator: light-dark(#3c5f76, #a4c0d6);
+}
+#repo-file-content :is([class^="tok-k"], .tok-gh, .tok-gu) { color: var(--syntax-keyword); }
+#repo-file-content [class^="tok-s"] { color: var(--syntax-string); }
+#repo-file-content [class^="tok-m"] { color: var(--syntax-number); }
+#repo-file-content [class^="tok-c"] { color: var(--syntax-comment); }
+#repo-file-content :is(.tok-nb, .tok-nc, .tok-nf, .tok-na, .tok-nt, .tok-nd) { color: var(--syntax-name); }
+#repo-file-content [class^="tok-o"] { color: var(--syntax-operator); }
 .repo-file-header {
   display: flex;
   justify-content: space-between;
@@ -1522,19 +1562,23 @@ button.editor-primary:hover:not(:disabled) {
 .config-agents-content ol,
 .config-agents-content pre { margin-block: 8px; }
 .config-agents-content > :last-child { margin-bottom: 0; }
-#issue-dialog {
-  width: min(1200px, calc(100vw - 32px));
+#issue-dialog,
+#repo-file-dialog {
   max-height: calc(100dvh - 32px);
-  padding: 24px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  background: var(--surface-raised);
   color: var(--ink);
   box-shadow: var(--overlay-shadow);
+}
+#issue-dialog::backdrop,
+#repo-file-dialog::backdrop { background: rgba(0, 0, 0, .65); }
+#issue-dialog {
+  width: min(1200px, calc(100vw - 32px));
+  padding: 24px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
   overflow: hidden;
 }
 #issue-dialog[open] { display: flex; flex-direction: column; }
-#issue-dialog::backdrop { background: rgba(0, 0, 0, .65); }
 .issue-dialog-header { display: flex; justify-content: space-between; align-items: center; gap: 24px; margin-bottom: 24px; }
 .issue-dialog-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: end; gap: 12px; }
 #issue-dialog-title { margin-bottom: 28px; font-size: 24px; line-height: 1.35; font-weight: 600; overflow-wrap: anywhere; }

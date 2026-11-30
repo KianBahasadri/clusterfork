@@ -634,6 +634,10 @@ class Runner:
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)", values.items())
 
+    def clear_setting(self, key):
+        with self.db:
+            self.db.execute("DELETE FROM settings WHERE key=?", (key,))
+
     def auto_update_enabled(self):
         return self.setting("auto_update") != "0"
 
@@ -647,8 +651,7 @@ class Runner:
         if held:
             self.save_setting(key, "1")
         else:
-            with self.db:
-                self.db.execute("DELETE FROM settings WHERE key=?", (key,))
+            self.clear_setting(key)
             self.wake.set()
 
     def repo_buttons(self, repo):
@@ -1655,11 +1658,12 @@ class Runner:
             }
             for identifier, (project_id, repo, title, plan, priority, estimate) in live_todos.items():
                 current = existing.get(identifier)
+                preview = identifier in preview_issues
                 if current is None:
                     self.db.execute(
-                        """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, estimate, updated)
-                           VALUES (?,?,?,?,?,'queued',?,?,?)""",
-                        (identifier, project_id, repo, title, plan, priority, estimate, now),
+                        """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, estimate, preview, updated)
+                           VALUES (?,?,?,?,?,'queued',?,?,?,?)""",
+                        (identifier, project_id, repo, title, plan, priority, estimate, preview, now),
                     )
                     queued_new.append(identifier)
                 elif current["phase"] == "done":
@@ -1668,16 +1672,17 @@ class Runner:
                         """UPDATE tasks
                            SET project=?, repo=?, title=?, plan=?, phase='queued',
                                tier='', escalated=0, trigger='', branch='', detail=NULL,
-                               preview=0, preview_revision='', preview_feedback=NULL,
+                               preview=?, preview_revision='', preview_feedback=NULL,
                                priority=?, estimate=?, updated=?
                            WHERE issue=?""",
-                        (project_id, repo, title, plan, priority, estimate, now, identifier),
+                        (project_id, repo, title, plan, preview, priority, estimate, now, identifier),
                     )
                     queued_new.append(identifier)
                 elif current["phase"] == "queued":
                     self.db.execute(
-                        "UPDATE tasks SET project=?, repo=?, title=?, priority=?, estimate=? WHERE issue=?",
-                        (project_id, repo, title, priority, estimate, identifier),
+                        """UPDATE tasks SET project=?, repo=?, title=?, priority=?, estimate=?,
+                                   preview=CASE WHEN attempts=0 THEN ? ELSE preview END WHERE issue=?""",
+                        (project_id, repo, title, priority, estimate, preview, identifier),
                     )
             for identifier, row in existing.items():
                 if row["phase"] != "queued" or not row["project"] or identifier in live_todos:
@@ -1695,7 +1700,7 @@ class Runner:
 
     def drop_queued_linear_task(self, row, *, closed=False):
         issue = row["issue"]
-        if row["preview"]:
+        if row["preview"] and row["attempts"]:
             detail = CLOSED_IN_LINEAR_DETAIL if closed else "Issue left the Symphony queue."
             dropped = self.db.execute(
                 "UPDATE tasks SET phase='preview_cleanup', detail=? WHERE issue=? AND phase='queued'", (detail, issue),
@@ -1704,7 +1709,8 @@ class Runner:
         else:
             dropped = self.db.execute("DELETE FROM tasks WHERE issue=? AND phase='queued'", (issue,))
         if dropped.rowcount:
-            self.db.execute("DELETE FROM settings WHERE key=?", (PLAN_HOLD_PREFIX + issue,))
+            self.db.execute("DELETE FROM settings WHERE key IN (?, ?, ?)",
+                            (PLAN_HOLD_PREFIX + issue, DISPATCH_TIER_PREFIX + issue, RETRY_DIRECTION_PREFIX + issue))
 
     def preview_action(self, issue, revision, action, feedback=None):
         if not isinstance(issue, str) or not TASK_ID_RE.fullmatch(issue):
@@ -1827,7 +1833,7 @@ class Runner:
                     desc = (live.get("description") or "").strip()
                     title = (live.get("title") or title).strip()
                     full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
-                    preview = bool(row["preview"] or row["preview_revision"]) or has_preview_label(live)
+                    preview = bool(row["preview_revision"] or (row["attempts"] and row["preview"])) or has_preview_label(live)
                 estimate = live.get("estimate", estimate)
                 if not follow_up and todo:
                     try:
@@ -2003,11 +2009,12 @@ class Runner:
 
     async def run_worker(self, issue):
         row = self.task(issue)
-        # Feedback stays on the reviewed branch. Other retries start on current main,
-        # while the previous preview revision remains the lease for replacing the ref.
+        # Feedback starts from the reviewed revision. Explicit timeout retries can
+        # resume saved WIP. Publication still checks the original preview revision.
         start_revision = row["preview_revision"] if row["preview_feedback"] else ""
+        parked_branch = row["branch"] if row["branch"] == f"symphony/parked-{issue}" else ""
         if row["tier"] == "agy":
-            return await self.run_tier_two(issue, start_revision)
+            return await self.run_tier_two(issue, start_revision, parked_branch=parked_branch)
         timeout = worker_timeout_seconds(row["estimate"])
         worktree, artifacts = self.worktree(issue), self.artifacts(issue)
         log_path = artifacts / "worker.log"
@@ -2024,8 +2031,8 @@ class Runner:
             self.mark_attempt_notes_ready(issue, attempt_id)
             repo_path = await self.checkout(row["repo"])
             base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=start_revision, parked_branch=row["branch"])
-            self.change(issue, base=base, revision=None, workflows=None)
+                                                    preview_revision=start_revision, parked_branch=parked_branch)
+            self.change(issue, base=base, branch="", revision=None, workflows=None)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
             await self.park(issue, str(error))
             return
@@ -2115,7 +2122,7 @@ class Runner:
         receipt = await self._failure_receipt(worktree, base, log_path, trigger, reason)
         await self.run_tier_two(issue, start_revision, trigger, receipt)
 
-    async def run_tier_two(self, issue, start_revision, trigger="", receipt=""):
+    async def run_tier_two(self, issue, start_revision, trigger="", receipt="", *, parked_branch=""):
         row = self.task(issue)
         worktree, artifacts = self.worktree(issue), self.artifacts(issue)
         log_path = artifacts / "worker.log"
@@ -2142,8 +2149,8 @@ class Runner:
             self.mark_attempt_notes_ready(issue, esc_attempt_id)
             repo_path = await self.checkout(row["repo"])
             base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=start_revision, parked_branch=row["branch"])
-            self.change(issue, base=base, revision=None, workflows=None)
+                                                    preview_revision=start_revision, parked_branch=parked_branch)
+            self.change(issue, base=base, branch="", revision=None, workflows=None)
             self.open_execution(issue, "worker", detail=f"Tier-2 escalation ({ESCALATION_MODEL}) started.",
                                 data={"attempt": esc_attempt, "attemptId": esc_attempt_id, "tier": "agy"})
             with log_path.open("ab") as log:

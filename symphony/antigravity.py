@@ -123,6 +123,7 @@ How Symphony executes work:
 - Only edit repository files directly if the user explicitly asks you to implement something yourself instead of queueing a worker.
 - When discussing architectural tradeoffs, plans, or direction A vs B, give candid, sharp engineering feedback and catch pitfalls before recommending a path.
 - Always use symphony.set_plan for Linear ## Proposed Plan proposals when the user asks you to draft or refine a plan.
+- Use dispatch_target on set_plan to choose where the approved plan runs. For visual work, pass preview=true to pre-check Preview so the user can choose whether to require a walkthrough.
 - Set dispatch_target to tier1 for routine tasks, tier2 for complicated tasks, or coordinator for sensitive work. When an approved implementation is explicitly assigned to you, perform it in the coordinator turn and keep it out of the worker queue.
 - Before proposing or refining a plan, use Linear to inspect Backlog and Unsure issues in the same repository. Pass closely related candidates as batch_issues to symphony.set_plan only when they touch overlapping files or the same subsystem, share the same Preview setting, and fit into one Flash run. Explain the overlap and wait for the user's approval or the Batch button before merging any scope.
 - When the user confirms a batch, recheck the candidates, fold their scope and acceptance criteria into the primary issue's description and Proposed Plan via Linear and symphony.set_plan, then use linear.save_issue with duplicateOf set to the primary issue for each absorbed issue. Leave the revised primary issue in Backlog for plan approval.
@@ -170,6 +171,7 @@ SET_PLAN_SCHEMA = {
         "issue_id": {"type": "string"},
         "plan": {"type": "string"},
         "dispatch_target": {"type": "string", "enum": ["tier1", "tier2", "coordinator"]},
+        "preview": {"type": "boolean", "description": "Pre-check Preview for work that benefits from a walkthrough."},
         "batch_issues": {
             "type": "array", "items": {"type": "string"}, "uniqueItems": True,
             "description": "Related Backlog or Unsure issue identifiers to suggest batching after user confirmation.",
@@ -186,7 +188,7 @@ TOOL_SPECS = {
     ),
     "list_repos": ("List enrolled Linear projects with GitHub repository links.", ()),
     "set_plan": ("Save or update the optional Proposed Plan section of a Linear issue.",
-                 ("issue_id", "plan", "batch_issues", "dispatch_target")),
+                 ("issue_id", "plan", "batch_issues", "dispatch_target", "preview")),
     "worker_status": ("List active, queued, and parked tasks and recent outcomes.", ()),
     "retry_task": ("Re-queue a parked or failed task. Choose tier1 (default) or tier2 and optionally provide revised direction.",
                    ("task_id", "tier", "direction")),

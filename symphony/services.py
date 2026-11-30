@@ -25,6 +25,7 @@ FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ISSUE_FIELDS = """
     id identifier title url description priority estimate updatedAt
     state { id name type color } team { id } project { id }
+    labels(first: 50) { nodes { id name } }
 """
 ISSUE_RELATIONS = """
     inverseRelations(first: 50) {
@@ -34,7 +35,6 @@ ISSUE_RELATIONS = """
         }
     }
 """
-ISSUE_BLOCKER_FIELDS = "labels(first: 50) { nodes { name } }\n" + ISSUE_RELATIONS
 HISTORY_FIELDS = """
     history(first: 100) {
         nodes {
@@ -332,7 +332,7 @@ class Linear:
         if not ISSUE_ID.fullmatch(identifier):
             raise ValueError("Use a Linear issue ID such as KIAN-1077.")
         data = await self.query(
-            "query($id: String!) { issue(id: $id) { " + ISSUE_FIELDS + ISSUE_BLOCKER_FIELDS + " } }",
+            "query($id: String!) { issue(id: $id) { " + ISSUE_FIELDS + ISSUE_RELATIONS + " } }",
             id=identifier,
         )
         if data["issue"] is None:
@@ -519,9 +519,10 @@ class Linear:
             raise RuntimeError("Linear returned a mismatched blocking link.")
         return relation
 
-    async def set_state(self, identifier, name, kind):
+    async def set_state(self, identifier, name, kind, *, preview=None):
         issue = await self.issue(identifier)
-        if (issue["state"].get("name"), issue["state"].get("type")) == (name, kind):
+        if ((issue["state"].get("name"), issue["state"].get("type")) == (name, kind)
+                and (preview is None or preview == has_preview_label(issue))):
             return
         if issue["state"]["type"] in CLOSED_STATES:
             raise ValueError(f"{identifier} is already {issue['state']['name']}.")
@@ -532,9 +533,21 @@ class Linear:
                   if state["name"] == name and state["type"] == kind]
         if len(states) != 1:
             raise RuntimeError(f"The Linear team must have one {name} state.")
-        updated = await self.update(issue["id"], stateId=states[0])
+        fields = {"stateId": states[0]}
+        if preview is True and not has_preview_label(issue):
+            labels = await self.team_labels(issue["team"]["id"])
+            matches = [label["id"] for label in labels if label["name"] == "Preview"]
+            if len(matches) != 1:
+                raise ValueError("The Linear team must have one accessible Preview label.")
+            fields["addedLabelIds"] = matches
+        elif preview is False and has_preview_label(issue):
+            fields["removedLabelIds"] = [label["id"] for label in issue["labels"]["nodes"]
+                                         if label["name"] == "Preview"]
+        updated = await self.update(issue["id"], **fields)
         if (updated["state"].get("name"), updated["state"].get("type")) != (name, kind):
             raise RuntimeError(f"Linear did not move {identifier} to {name}.")
+        if preview is not None and has_preview_label(updated) != preview:
+            raise RuntimeError(f"Linear did not save the Preview choice for {identifier}.")
 
     async def set_issue_state(self, identifier, state_id):
         issue = await self.issue(identifier)

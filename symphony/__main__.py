@@ -57,6 +57,7 @@ APPROVE_BODY_LIMIT = 1024
 PREVIEW_BODY_LIMIT = 24576
 TOOL_BODY_LIMIT = 256 * 1024
 TEXT_LIMIT = 23000
+SYNTAX_THEMES = {"neutral", "github", "nord"}
 ISSUE_TITLE_LIMIT = 255
 ISSUE_DESCRIPTION_LIMIT = 24000
 LABEL_NAME_LIMIT = 80
@@ -378,9 +379,10 @@ class Symphony:
             stage = card_stage(row, history_summary(row, record, now))
             summary = issue_summary(row, stage)
             if summary["planHash"]:
-                plan_hash, _, target = (self.runner.setting("plan_target:" + row["identifier"]) or "").partition(":")
-                if target and plan_hash == summary["planHash"]:
-                    summary["dispatchTarget"] = target
+                options = self.plan_options(row["identifier"], summary["planHash"])
+                summary["planPreview"] = options.get("preview", False)
+                if batch := options.get("batchIssues"):
+                    summary["batchIssues"] = batch
             rows_by_project[project].append(summary)
         self.history_cache = {
             key: value for key, value in self.history_cache.items() if key in keep
@@ -681,9 +683,9 @@ class Symphony:
             return self.runner.enqueue_adhoc(repo, str(args["prompt"]), str(args.get("title") or ""),
                                              preview=args.get("preview", False))
         keys = set(TOOL_SPECS[name][1])
-        required = keys - {"batch_issues", "dispatch_target", "tier", "direction"}
+        required = keys - {"batch_issues", "dispatch_target", "preview", "tier", "direction"}
         if (not isinstance(args, dict) or not required <= set(args) <= keys
-                or any(not isinstance(value, str) for key, value in args.items() if key != "batch_issues")):
+                or any(not isinstance(value, str) for key, value in args.items() if key not in {"batch_issues", "preview"})):
             raise ValueError("Invalid tool arguments.")
         issue_id = args.get("issue_id")
         if issue_id is not None and not ISSUE_ID.fullmatch(issue_id):
@@ -695,6 +697,9 @@ class Symphony:
         if name == "set_plan":
             batch = args.get("batch_issues", [])
             target = args.get("dispatch_target")
+            preview = args.get("preview", False)
+            if not isinstance(preview, bool):
+                raise ValueError("preview must be a boolean.")
             if target not in {None, "tier1", "tier2", "coordinator"}:
                 raise ValueError("Choose tier1, tier2, or coordinator.")
             if (not isinstance(batch, list) or any(not isinstance(identifier, str)
@@ -724,17 +729,19 @@ class Symphony:
             saved_plan = proposed_plan((updated or {}).get("description") or "") or plan
             plan_hash = hashlib.sha256(saved_plan.encode()).hexdigest()
             label = f": {title}" if title else ""
-            meta = {"kind": "plan_proposal", "issue": issue_id, "title": title, "planHash": plan_hash}
+            options = {"planHash": plan_hash}
             if target:
-                meta["dispatchTarget"] = target
-            self.runner.save_setting("plan_target:" + issue_id, f"{plan_hash}:{target or 'tier1'}")
+                options["dispatchTarget"] = target
+            if preview:
+                options["preview"] = True
             if batch:
-                meta["batchIssues"] = batch
+                options["batchIssues"] = batch
+            self.runner.save_setting("plan_options:" + issue_id, json.dumps(options))
             self.runner.chat(
                 "system",
                 f"Proposed plan for {issue_id}{label}",
                 repo=repo,
-                meta=meta,
+                meta={"kind": "plan_proposal", "issue": issue_id, "title": title, **options},
             )
             return f"Saved the Proposed Plan section for {issue_id}."
         if name == "worker_status":
@@ -742,7 +749,7 @@ class Symphony:
         if name == "retry_task":
             return self.runner.retry(args["task_id"], args.get("tier", "tier1"), args.get("direction", ""))
         if name == "request_preview_changes":
-            task_id = args["task_id"]
+            task_id = (args["task_id"] or "").strip().upper()
             if not TASK_ID_RE.fullmatch(task_id):
                 raise ValueError("Enter a valid task ID.")
             preview = self.preview_details(task_id)
@@ -779,6 +786,8 @@ class Symphony:
 
     async def set_draining(self, draining):
         target = bool(draining and self.updates.pending)
+        if target and not self.update_allowed():
+            raise BusyError("Allow the pending update before holding work.")
         if target and self._manual_pause() and self.any_queued():
             raise BusyError("Resume Symphony or cancel the queued chat messages before holding work for an update.")
         self.runner.draining = target
@@ -803,6 +812,10 @@ class Symphony:
         allowed = self.update_allowed()
         return {"idle": allowed and await self.idle(), "updateAllowed": allowed}
 
+    def plan_options(self, issue, plan_hash):
+        options = json.loads(self.runner.setting("plan_options:" + issue, "{}"))
+        return options if options.get("planHash") == plan_hash else {}
+
     async def approve_plan(self, body):
         if (not isinstance(body, dict) or not isinstance(body.get("issue"), str)
                 or not ISSUE_ID.fullmatch(body["issue"])):
@@ -819,13 +832,11 @@ class Symphony:
     async def apply_plan_action(self, issue_id, body):
         resume = set(body) == {"issue", "action"} and body["action"] == "resume"
         pause = body.get("pause", False)
-        target = body.get("dispatchTarget", "tier1")
-        if not resume and (not set(body) <= {"issue", "planHash", "pause", "dispatchTarget"}
-                           or not isinstance(pause, bool) or target not in ("tier1", "tier2", "coordinator")
-                           or (pause and "dispatchTarget" in body)):
+        if not resume and (not set(body) <= {"issue", "planHash", "pause", "preview"}
+                           or not isinstance(pause, bool) or not isinstance(body.get("preview", False), bool)):
             raise ValueError("Expected an issue identifier and a plan action.")
         plan_hash = body.get("planHash")
-        if (pause or "dispatchTarget" in body) and not plan_hash:
+        if not resume and (not isinstance(plan_hash, str) or not plan_hash):
             raise ValueError("Expected the proposed plan hash.")
         issue, repo = await self.live_issue(issue_id)
         state = issue["state"]
@@ -838,37 +849,47 @@ class Symphony:
             return {"resumed": issue_id}
         if state["type"] != "backlog":
             raise BusyError(f"{issue_id} is already {state['name']}.")
-        if plan_hash:
-            plan = proposed_plan(issue.get("description") or "")
-            if not plan:
-                raise BusyError(f"{issue_id} no longer has a proposed plan.")
-            live_hash = hashlib.sha256(plan.encode()).hexdigest()
-            if not hmac.compare_digest(live_hash, str(plan_hash)):
-                raise BusyError(f"The proposed plan for {issue_id} changed since it was proposed.")
+        plan = proposed_plan(issue.get("description") or "")
+        if not plan:
+            raise BusyError(f"{issue_id} no longer has a proposed plan.")
+        live_hash = hashlib.sha256(plan.encode()).hexdigest()
+        if not hmac.compare_digest(live_hash, plan_hash):
+            raise BusyError(f"The proposed plan for {issue_id} changed since it was proposed.")
+        options = self.plan_options(issue_id, live_hash)
+        target = "tier1" if pause else options.get("dispatchTarget", "tier1")
+        preview = body.get("preview", options.get("preview"))
+        state_fields = {"preview": preview} if preview is not None else {}
+        dispatch_key = DISPATCH_TIER_PREFIX + issue_id
         if target == "coordinator":
             if self.runner.draining:
                 raise BusyError("Symphony is holding new work for an update.")
-            await self.linear.set_state(issue_id, "In Progress", "started")
+            await self.linear.set_state(issue_id, "In Progress", "started", **state_fields)
+            self.runner.clear_setting(dispatch_key)
             self.request_issue_refresh()
             self.runner.chat("system", f"Accepted {issue_id} for coordinator implementation.", repo=repo)
+            prompt = (f"The user approved you to implement {issue_id} directly. Read the issue and its approved "
+                      "Proposed Plan, then implement it in this repo. Keep the work with the coordinator and "
+                      "follow its review requirements.")
+            if preview or (preview is None and has_preview_label(issue)):
+                prompt += " Record a visual walkthrough and wait for the user's approval before publishing the changes."
             self.queue_for(repo).append({"repo": repo, "issue": issue_id, "images": [], "deferred": False,
-                                         "text": f"The user approved you to implement {issue_id} directly. Read the issue "
-                                                 "and its approved Proposed Plan, then implement it in this repo. Keep this "
-                                                 "work with the coordinator and honor its review requirements.\n\n" + plan})
+                                         "text": prompt + "\n\n" + plan})
             self.runner.wake.set()
             return {"approved": issue_id, "repo": repo, "dispatchTarget": target}
-        # Install the hold before moving to Todo so even a fast webhook cannot dispatch it.
+        # Set the dispatch choice and hold before moving to Todo.
         if pause:
             self.runner.set_plan_hold(issue_id, True)
         if target == "tier2":
-            self.runner.save_setting(DISPATCH_TIER_PREFIX + issue_id, target)
+            self.runner.save_setting(dispatch_key, target)
+        else:
+            self.runner.clear_setting(dispatch_key)
         try:
-            await self.linear.set_state(issue_id, "Todo", "unstarted")
+            await self.linear.set_state(issue_id, "Todo", "unstarted", **state_fields)
         except (Exception, asyncio.CancelledError):
             if pause:
                 self.runner.set_plan_hold(issue_id, False)
             if target == "tier2":
-                self.runner.save_setting(DISPATCH_TIER_PREFIX + issue_id, "")
+                self.runner.clear_setting(dispatch_key)
             raise
         self.request_issue_refresh()
         if pause:
@@ -1132,9 +1153,11 @@ class Symphony:
         theme = self.runner.setting("appearance_theme", "system")
         if theme not in {"system", "light", "dark"}:
             theme = "system"
+        syntax_theme = self.runner.setting("appearance_syntax_theme", "neutral")
         return {
             "showTimestamps": self.runner.setting("appearance_timestamps") == "1",
             "theme": theme,
+            "syntaxTheme": syntax_theme if syntax_theme in SYNTAX_THEMES else "neutral",
         }
 
     async def config_state(self):
@@ -1225,18 +1248,25 @@ class Symphony:
             async with asyncio.timeout(30):
                 await self.hard_stop_symphony()
         elif action == "set_appearance":
-            allowed = {"action", "showTimestamps", "theme"}
+            allowed = {"action", "showTimestamps", "theme", "syntaxTheme"}
             if not set(body) <= allowed or len(body) < 2:
                 raise ValueError("Unsupported config fields.")
+            settings = {}
             if "showTimestamps" in body:
                 if not isinstance(body["showTimestamps"], bool):
                     raise ValueError("showTimestamps must be a boolean.")
-                self.runner.save_setting("appearance_timestamps", "1" if body["showTimestamps"] else "0")
+                settings["appearance_timestamps"] = "1" if body["showTimestamps"] else "0"
             if "theme" in body:
                 theme = body["theme"]
-                if theme not in {"system", "light", "dark"}:
+                if theme not in ("system", "light", "dark"):
                     raise ValueError("theme must be system, light, or dark.")
-                self.runner.save_setting("appearance_theme", theme)
+                settings["appearance_theme"] = theme
+            if "syntaxTheme" in body:
+                syntax_theme = body["syntaxTheme"]
+                if not isinstance(syntax_theme, str) or syntax_theme not in SYNTAX_THEMES:
+                    raise ValueError("syntaxTheme must be neutral, github, or nord.")
+                settings["appearance_syntax_theme"] = syntax_theme
+            self.runner.save_settings(settings)
         elif action == "set_auto_update":
             if set(body) != {"action", "autoUpdate"} or not isinstance(body["autoUpdate"], bool):
                 raise ValueError("Expected an autoUpdate boolean.")
@@ -1441,7 +1471,8 @@ class Symphony:
     async def repo_file(self, repo, path):
         if repo not in self.repos:
             raise ValueError("Select an enrolled repository.")
-        return await asyncio.to_thread(read_repo_file, self.runner.repo_dir(repo), path)
+        return await asyncio.to_thread(read_repo_file, self.runner.repo_dir(repo), path,
+                                       data_root=self.runner.directory)
 
     async def metrics(self):
         return render_metrics(self)

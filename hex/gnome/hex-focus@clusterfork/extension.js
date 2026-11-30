@@ -1,3 +1,4 @@
+import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -39,6 +40,15 @@ const INTERFACE = `<node>
     <method name="ProgressClear"><arg type="s" direction="in"/></method>
   </interface>
 </node>`;
+
+function pillPath(cr, width, height) {
+    const radius = Math.min(width, height) / 2;
+    const center = height / 2;
+    cr.newSubPath();
+    cr.arc(radius, center, radius, Math.PI / 2, Math.PI * 1.5);
+    cr.arc(width - radius, center, radius, -Math.PI / 2, Math.PI / 2);
+    cr.closePath();
+}
 
 function readReply(connection, name, path, iface, method, parameters, replyType) {
     return new Promise((resolve, reject) => {
@@ -338,7 +348,7 @@ export default class HexFocus extends Extension {
         const total = Math.max(1, Math.min(MAX_STEPS, Number(rawTotal) || 1));
         const step = Math.max(0, Math.min(total, Number(rawStep) || 0));
         const state = TOAST_STATES.has(rawState) ? rawState : 'active';
-        const label = this._sanitizeText(rawLabel, MAX_LABEL_LEN) || 'Agents processing request';
+        const label = this._sanitizeText(rawLabel, MAX_LABEL_LEN);
 
         this._watchToastOwner(sender);
         this._ensureToastBox();
@@ -350,14 +360,14 @@ export default class HexFocus extends Extension {
                 style: 'spacing: 4px;',
             });
             const textLabel = new St.Label({
-                text: label,
+                text: label || 'Linear request',
                 style: 'font-size: 13px; font-weight: 600;',
             });
             textLabel.clutter_text.single_line_mode = true;
             textLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             const statusLabel = new St.Label({style: 'font-size: 12px; color: #dbe3e6;'});
             statusLabel.clutter_text.line_wrap = true;
-            const bar = new St.DrawingArea({style: 'height: 5px;'});
+            const bar = new St.DrawingArea({style: 'height: 8px;'});
             const links = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style: 'spacing: 4px;'});
             card.add_child(textLabel);
             card.add_child(statusLabel);
@@ -369,15 +379,20 @@ export default class HexFocus extends Extension {
             bar.connect('repaint', () => {
                 const [width, height] = bar.get_surface_size();
                 const cr = bar.get_context();
-                cr.setSourceRGBA(1, 1, 1, 0.18);
-                cr.rectangle(0, 0, width, height);
+                cr.setSourceRGBA(1, 1, 1, 0.16);
+                pillPath(cr, width, height);
                 cr.fill();
-                cr.setSourceRGB(0.52, 0.62, 0.65);
-                cr.rectangle(0, 0, width * entry.fraction, height);
-                cr.fill();
-                cr.setSourceRGBA(0.08, 0.12, 0.13, 0.6);
+                if (entry.fraction > 0 && height > 0) {
+                    const fill = new Cairo.LinearGradient(0, 0, 0, height);
+                    fill.addColorStopRGB(0, 0.66, 0.77, 0.78);
+                    fill.addColorStopRGB(1, 0.46, 0.60, 0.62);
+                    cr.setSource(fill);
+                    pillPath(cr, width * entry.fraction, height);
+                    cr.fill();
+                }
+                cr.setSourceRGBA(0.04, 0.08, 0.09, 0.42);
                 for (let index = 1; index < entry.total; index++)
-                    cr.rectangle(Math.round(width * index / entry.total), 0, 1, height);
+                    cr.rectangle(Math.round(width * index / entry.total), 2, 1, Math.max(0, height - 4));
                 cr.fill();
                 cr.$dispose();
             });
@@ -407,17 +422,20 @@ export default class HexFocus extends Extension {
             });
         }
 
-        for (const [title, message, url] of results) {
+        for (const [, message, url] of results) {
             if (entry.urls.has(url) || !/^https:\/\/linear\.app\/[^/\s]+\/(?:issue|project)\/[^\s]+$/.test(url))
                 continue;
             entry.urls.add(url);
-            const text = new St.Label({text: this._sanitizeText(message, 480), style: 'font-size: 13px;'});
-            text.clutter_text.line_wrap = true;
-            const link = new St.Button({label: this._sanitizeText(title, 64) || 'Open in Linear',
+            if (state === 'error' && message) {
+                const text = new St.Label({text: this._sanitizeText(message, 480), style: 'font-size: 13px;'});
+                text.clutter_text.line_wrap = true;
+                entry.links.add_child(text);
+            }
+            const issue = url.match(/\/issue\/([a-z][a-z0-9]*-\d+)(?=[/?#]|$)/i)?.[1];
+            const link = new St.Button({label: issue ? `Open ${issue.toUpperCase()}` : 'Open in Linear',
                 x_align: Clutter.ActorAlign.START, can_focus: true, style_class: 'button',
                 style: 'padding: 3px 8px; font-size: 12px; min-height: 0; min-width: 0;'});
             link.connect('clicked', () => this._openLinearResult(url));
-            entry.links.add_child(text);
             entry.links.add_child(link);
         }
         entry.links.visible = entry.urls.size > 0;

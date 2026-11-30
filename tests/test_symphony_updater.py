@@ -501,6 +501,26 @@ class DrainHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.runner.draining)
         self.assertTrue(self.runner.wake.is_set())
 
+    async def test_held_update_rejects_draining_until_allowed(self):
+        self.app.updates.available = True
+        for auto_update in (True, False):
+            with self.subTest(auto_update=auto_update):
+                await self.app.update_config({"action": "set_auto_update", "autoUpdate": auto_update})
+                if auto_update:
+                    self.assertEqual((await self.send({"updateAllowed": False}))[0], 200)
+
+                status, body = await self.send({"draining": True})
+                self.assertEqual(status, 409)
+                self.assertIn("Allow the pending update", body["error"])
+                self.assertFalse(self.runner.draining)
+                self.assertEqual(await self.app.update_gate(), {"idle": False, "updateAllowed": False})
+
+                self.assertEqual((await self.send({"updateAllowed": True}))[0], 200)
+                self.assertEqual(await self.send({"draining": True}), (200, {"draining": True}))
+                self.assertEqual(await self.app.update_gate(), {"idle": True, "updateAllowed": True})
+                self.assertEqual(await self.send({"updateAllowed": False}),
+                                 (200, {"updateAllowed": False, "draining": False}))
+
     async def test_malformed_drain_requests_are_rejected_without_changing_state(self):
         payloads = [
             {}, {"draining": 1}, {"draining": "true"}, {"draining": None},

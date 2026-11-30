@@ -10,6 +10,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from emoji import emojize, is_emoji
 import mistune
+from pygments import highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import get_lexer_by_name
+from pygments.util import ClassNotFound
 
 from .services import ISSUE_ID
 from .execution import redact
@@ -71,6 +75,22 @@ REPO_FILE_LINE_LIMIT = 4000
 LINE_ANCHOR = re.compile(r"L([1-9][0-9]{0,5})(?:-L([1-9][0-9]{0,5}))?")
 FILE_SYMBOL = re.compile(r"^\s*(?:(?:export|default|public|pub|async)\s+)*(?:def|class|function|func|fn|"
                          r"interface|struct|enum|type)\s+([A-Za-z_$][\w$]*)\b")
+CODE_LEXERS = {
+    "py": "python", "python": "python", "js": "javascript", "mjs": "javascript", "cjs": "javascript",
+    "javascript": "javascript", "jsx": "jsx", "ts": "typescript", "tsx": "tsx", "typescript": "typescript",
+    "json": "json", "yaml": "yaml", "yml": "yaml", "html": "html", "css": "css", "sh": "bash", "bash": "bash",
+    "go": "go", "rs": "rust", "rust": "rust", "sql": "sql", "md": "markdown", "markdown": "markdown",
+}
+
+
+def highlighted_code(source, language):
+    if language not in CODE_LEXERS:
+        return None
+    try:
+        lexer = get_lexer_by_name(CODE_LEXERS[language], stripnl=False, ensurenl=False)
+        return highlight(source, lexer, HtmlFormatter(nowrap=True, classprefix="tok-"))
+    except (ClassNotFound, RecursionError):
+        return None
 
 
 def safe_repo_path(value):
@@ -133,6 +153,12 @@ class IssueMarkdown(mistune.HTMLRenderer):
             attrs["id"] = identifier
         return super().heading(text, level, **attrs)
 
+    def block_code(self, code, info=None):
+        if self.outline is not None and info and info.strip():
+            if (rendered := highlighted_code(code, info.split()[0].lower())) is not None:
+                return f"<pre><code>{rendered}</code></pre>\n"
+        return super().block_code(code, info)
+
     def table_cell(self, text, align=None, head=False):
         tag = "th" if head else "td"
         attrs = self.render_attrs({"class": "table-align-" + align}) if align else ""
@@ -152,12 +178,18 @@ def coordinator_markdown(text, repo_roots=None):
     return markdown(text)
 
 
-def read_repo_file(repo_root, raw_path):
+def read_repo_file(repo_root, raw_path, *, data_root):
     relative = safe_repo_path(raw_path)
     try:
-        root = repo_root.resolve(strict=True)
-        path = root / relative
-        if root != repo_root.absolute() or path.resolve(strict=True) != path or not path.is_file():
+        mount = data_root.resolve(strict=True)
+        checkout = repo_root.relative_to(data_root)
+        root = mount / checkout
+        file_path = checkout / relative
+        path = mount / file_path
+        git_dir = root / ".git"
+        if (path.resolve(strict=True) != path or not path.is_file()
+                or any((mount / part).is_symlink() for part in (file_path, *file_path.parents))
+                or git_dir.is_symlink() or not git_dir.is_dir()):
             raise ValueError("Only regular repository files are available.")
 
         def git_read(*args):
@@ -176,7 +208,8 @@ def read_repo_file(repo_root, raw_path):
     if (redact(text) != text or " PRIVATE KEY-----" in text
             or re.search(r"(?im)^\s*kind:\s*Secret\s*$", text)):
         raise ValueError("This file contains credential or secret material.")
-    lines = text.splitlines()
+    source = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = source.removesuffix("\n").split("\n")
     if len(lines) > REPO_FILE_LINE_LIMIT:
         raise ValueError("This file exceeds the 4,000-line preview limit.")
     language = relative.suffix.lstrip(".").lower() or "text"
@@ -185,6 +218,10 @@ def read_repo_file(repo_root, raw_path):
     if language in {"md", "markdown"}:
         result.update(kind="markdown", html=markdown_renderer(outline=outline)(text))
     else:
+        if (markup := highlighted_code(source, language)) is not None:
+            colored_lines = markup.removesuffix("\n").split("\n")
+            if len(colored_lines) == len(lines):
+                result["codeHtml"] = colored_lines
         for number, line in enumerate(lines, 1):
             if match := FILE_SYMBOL.match(line):
                 outline.append({"label": match[1], "line": number})

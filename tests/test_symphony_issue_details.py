@@ -1,8 +1,10 @@
 """Issue context pagination, Markdown safety, and Linear upload authorization."""
 
 from copy import deepcopy
+from html import unescape
 from io import BytesIO
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,7 +15,8 @@ from urllib.request import Request
 
 from symphony.__main__ import Handler, Symphony
 from symphony.issue_details import (
-    AssetRedirect, CONNECTIONS, asset_url, coordinator_markdown, issue_details, markdown, open_asset, read_repo_file,
+    AssetRedirect, CONNECTIONS, asset_url, coordinator_markdown, highlighted_code, issue_details, markdown,
+    open_asset, read_repo_file,
 )
 
 
@@ -24,24 +27,33 @@ class RepoFileTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / "checkout"
-        self.root.mkdir()
+        self.data_root = Path(temporary.name) / "data"
+        self.root = self.data_root / "repos/owner/repo"
         for path, data in {
             "app.py": b"class Service:\n    def run(self):\n        return 42\n",
-            "Guide.md": b"# Getting started\n\n## Run it\n\n<script>unsafe</script>\n",
+            "src/nested.py": b"answer = 42\n",
+            "Guide.md": b"# Getting started\n\n## Run it\n\n<script>unsafe</script>\n\n"
+                        b"```python\nprint('<example>')\n```\n",
+            "example.py": "\r\ndef hello():\r\n    return '''<script>\r\ncafé</script>'''\r\n\r\n".encode(),
             ".env": b"KEY=fixture-untracked-or-committed-secret",
             "private-key.pem": b"fixture key",
             "manifest.yaml": b"kind: Secret\ndata:\n  token: fixture\n",
             "binary": b"ascii\x00data",
             "large": b"a" * (128 * 1024 + 1),
         }.items():
-            (self.root / path).write_bytes(data)
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
         (self.root.parent / "outside.txt").write_text("outside")
         (self.root / "symlink.txt").symlink_to(self.root.parent / "outside.txt")
         for args in (("init", "--quiet"), ("add", "-A"), ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
                      "commit", "--quiet", "-m", "Fixture")):
             subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, timeout=5)
         (self.root / "untracked.txt").write_text("Untracked")
+
+    def app(self, data_root):
+        runner = SimpleNamespace(directory=data_root, repo_dir=lambda repo: data_root / "repos" / repo)
+        return SimpleNamespace(repos={"owner/repo": []}, runner=runner)
 
     def test_coordinator_renders_only_safe_enrolled_links_with_valid_anchors(self):
         root = self.root.as_uri()
@@ -55,7 +67,7 @@ class RepoFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('href="https://example.test"', result)
 
     async def test_endpoint_rejects_unenrolled_paths_secrets_symlinks_and_untracked_files(self):
-        app = SimpleNamespace(repos={"owner/repo": []}, runner=SimpleNamespace(repo_dir=lambda repo: self.root))
+        app = self.app(self.data_root)
         with self.assertRaisesRegex(ValueError, "enrolled repository"):
             await Symphony.repo_file(app, "unknown/repo", "app.py")
         for path in ("../outside.txt", str(self.root / "app.py"), ".env", ".git/config", "symlink.txt", "untracked.txt",
@@ -66,10 +78,51 @@ class RepoFileTests(unittest.IsolatedAsyncioTestCase):
         code = await Symphony.repo_file(app, "owner/repo", "app.py")
         self.assertEqual(code["text"], "class Service:\n    def run(self):\n        return 42\n")
         self.assertEqual(code["outline"], [{"label": "Service", "line": 1}, {"label": "run", "line": 2}])
-        document = read_repo_file(self.root, "Guide.md")
+        document = read_repo_file(self.root, "Guide.md", data_root=self.data_root)
         self.assertEqual([item["label"] for item in document["outline"]], ["Getting started", "Run it"])
         self.assertIn('id="repo-file-heading-2"', document["html"])
         self.assertNotIn("<script>", document["html"])
+        self.assertIn('class="tok-s', document["html"])
+
+    def test_code_tokens_preserve_lines_whitespace_and_escape_source(self):
+        file = read_repo_file(self.root, "example.py", data_root=self.data_root)
+        colors = file["codeHtml"]
+        self.assertEqual([unescape(re.sub(r"<[^>]*>", "", line)) for line in colors], file["text"].splitlines())
+        self.assertEqual(file["outline"], [{"label": "hello", "line": 2}])
+        self.assertIn('class="tok-k"', colors[1])
+        self.assertIn('&lt;script&gt;', colors[2])
+        self.assertIn('class="tok-s', colors[3])
+        self.assertNotIn("<script>", "".join(colors))
+
+    def test_common_repo_languages_have_highlighting(self):
+        samples = {
+            "js": "const answer = 42;", "ts": "const answer: number = 42;", "json": '{"answer": 42}',
+            "yaml": "answer: 42", "html": "<strong>answer</strong>", "css": "p { color: #123456; }",
+            "sh": "echo 'answer'", "go": "func answer() int { return 42 }",
+            "rs": "fn answer() -> i32 { 42 }", "sql": "SELECT 42;", "md": "# Answer\n",
+        }
+        for language, source in samples.items():
+            with self.subTest(language=language):
+                self.assertIn('class="tok-', highlighted_code(source, language))
+
+    async def test_endpoint_allows_a_symlinked_mount_above_data_and_rejects_links_inside(self):
+        parent = self.data_root.parent
+        mount = parent / "mount"
+        mount.symlink_to(parent, target_is_directory=True)
+        app = self.app(mount / self.data_root.name)
+        self.assertEqual((await Symphony.repo_file(app, "owner/repo", "src/nested.py"))["text"], "answer = 42\n")
+
+        source = self.root / "src"
+        renamed = source.rename(self.root / "real-src")
+        source.symlink_to(renamed, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular repository files"):
+            await Symphony.repo_file(app, "owner/repo", "src/nested.py")
+
+        owner = self.root.parent
+        outside = owner.rename(parent / "other-owner")
+        owner.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular repository files"):
+            await Symphony.repo_file(app, "owner/repo", "app.py")
 
 
 class IssueDetailsTests(unittest.IsolatedAsyncioTestCase):

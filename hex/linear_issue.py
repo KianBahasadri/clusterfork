@@ -244,7 +244,7 @@ def record_history(dictation, notifications):
         if not isinstance(item, dict):
             continue
         result = {key: str(item.get(key) or "") for key in ("title", "message", "url")}
-        for key in ("project", "status"):
+        for key in ("issueTitle", "project", "status"):
             if isinstance(item.get(key), str) and item[key].strip():
                 result[key] = item[key].strip()[:200]
         if project := result.get("project"):
@@ -255,9 +255,15 @@ def record_history(dictation, notifications):
         estimate = item.get("estimate")
         if type(estimate) in (int, float) and 0 <= estimate < float("inf"):
             result["estimate"] = estimate
+        if item.get("statusType") in ("triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"):
+            result["statusType"] = item["statusType"]
         if isinstance(item.get("labels"), list):
             result["labels"] = [label.strip()[:100] for label in item["labels"][:30]
                                 if isinstance(label, str) and label.strip()]
+            if isinstance(colors := item.get("labelColors"), dict):
+                result["labelColors"] = {label: color for label in result["labels"]
+                                         if isinstance(color := colors.get(label), str)
+                                         and re.fullmatch(r"#[\da-fA-F]{6}", color)}
         issues.append(result)
     entry = {
         "id": dictation.issue_id,

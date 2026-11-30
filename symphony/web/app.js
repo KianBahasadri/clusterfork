@@ -38,6 +38,7 @@ const configControlOutcome = byId("config-control-outcome");
 const configControlFeedback = byId("config-control-feedback");
 const configAppearanceTimestamps = byId("config-appearance-timestamps");
 const configAppearanceTheme = byId("config-appearance-theme");
+const configAppearanceSyntaxTheme = byId("config-appearance-syntax-theme");
 const configAppearanceFeedback = byId("config-appearance-feedback");
 const configAutoUpdate = byId("config-auto-update");
 const hardStopDialog = byId("hard-stop-dialog");
@@ -84,6 +85,7 @@ const savedIssueDisclosures = loadIssueDisclosures();
 const expandedPlans = new Set(savedIssueDisclosures.plans);
 const collapsedGroups = new Set(savedIssueDisclosures.groups);
 const pendingPlans = new Set();
+const planPreviewChoices = new Map();
 const approvingPlans = new Set();
 const approvedPlans = new Set();
 const submittedBatches = new Set();
@@ -259,6 +261,7 @@ function springAnimate(el, keyframes, options = {}, onDone = null, cleanupProps 
     elementMotion.delete(el);
     clearMotionStyles(el, cleanupProps);
     onDone?.(reason);
+    if (reason === "finish" && options.fill === "forwards") animation.cancel();
   };
   animation.onfinish = () => settle("finish");
   animation.oncancel = () => settle("cancel");
@@ -506,14 +509,16 @@ function saveSelectedProject(project) {
 }
 
 function loadCachedAppearance() {
+  const defaults = {showTimestamps: false, theme: "system", syntaxTheme: "neutral"};
   try {
     const raw = globalThis.localStorage?.getItem(APPEARANCE_KEY);
-    if (!raw) return {showTimestamps: false, theme: "system"};
+    if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     const theme = ["system", "light", "dark"].includes(parsed?.theme) ? parsed.theme : "system";
-    return {showTimestamps: Boolean(parsed?.showTimestamps), theme};
+    const syntaxTheme = ["neutral", "github", "nord"].includes(parsed?.syntaxTheme) ? parsed.syntaxTheme : "neutral";
+    return {showTimestamps: Boolean(parsed?.showTimestamps), theme, syntaxTheme};
   } catch {
-    return {showTimestamps: false, theme: "system"};
+    return defaults;
   }
 }
 
@@ -540,7 +545,9 @@ function applyAppearance(next, persistLocal = true) {
   const theme = ["system", "light", "dark"].includes(next.theme) ? next.theme : appearanceState.theme;
   const showTimestamps = typeof next.showTimestamps === "boolean"
     ? next.showTimestamps : appearanceState.showTimestamps;
-  appearanceState = {showTimestamps, theme};
+  const syntaxTheme = ["neutral", "github", "nord"].includes(next.syntaxTheme)
+    ? next.syntaxTheme : appearanceState.syntaxTheme;
+  appearanceState = {showTimestamps, theme, syntaxTheme};
   if (persistLocal) {
     try {
       globalThis.localStorage?.setItem(APPEARANCE_KEY, JSON.stringify(appearanceState));
@@ -552,12 +559,14 @@ function applyAppearance(next, persistLocal = true) {
   if (root?.dataset) {
     if (theme === "light" || theme === "dark") root.dataset.theme = theme;
     else delete root.dataset.theme;
+    root.dataset.syntaxTheme = syntaxTheme;
   }
   if (chatLog?.dataset) {
     chatLog.dataset.showTimestamps = showTimestamps ? "true" : "false";
   }
   if (configAppearanceTimestamps) configAppearanceTimestamps.checked = showTimestamps;
   if (configAppearanceTheme) configAppearanceTheme.value = theme;
+  if (configAppearanceSyntaxTheme) configAppearanceSyntaxTheme.value = syntaxTheme;
 }
 
 applyAppearance(appearanceState, false);
@@ -760,6 +769,7 @@ function renderConfigProviders() {
   if (data?.appearance) applyAppearance(data.appearance);
   if (configAppearanceTimestamps) configAppearanceTimestamps.disabled = configPending;
   if (configAppearanceTheme) configAppearanceTheme.disabled = configPending;
+  if (configAppearanceSyntaxTheme) configAppearanceSyntaxTheme.disabled = configPending;
   if (configAutoUpdate) {
     configAutoUpdate.checked = data?.autoUpdate !== false;
     configAutoUpdate.disabled = !data || configPending;
@@ -1322,13 +1332,15 @@ function renderIssue(issue, today, cardOnly = false) {
         accept.textContent = alreadyApproved ? "Approved" : busy ? "Approving…" : acceptPlanLabel(issue.identifier);
         accept.disabled = alreadyApproved || busy;
         accept.dataset.state = alreadyApproved ? "approved" : busy ? "pending" : "active";
-        accept.addEventListener("click", () => acceptPlan(issue.identifier, issue.planHash, key));
         const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
         err.setAttribute("role", "status");
         err.hidden = !proposalErrors.has(key);
-        actions.append(accept, ...planDispatchButtons(issue.identifier, issue.planHash, key,
-          issue.dispatchTarget, alreadyApproved || busy),
-        pausePlanButton(issue.identifier, issue.planHash, key, alreadyApproved || busy), err);
+        actions.append(accept);
+        const preview = appendPlanOptions(actions, issue.identifier, issue.planHash, key,
+          issue.planPreview || hasLinearPreview(issue), alreadyApproved || busy,
+          issue.state?.name === "Backlog" && !queuedMessages.length ? issue.batchIssues : []);
+        accept.addEventListener("click", () => acceptPlan(issue.identifier, issue.planHash, key, false, preview.checked));
+        actions.append(err);
         plan.append(actions);
       }
     }
@@ -1337,7 +1349,7 @@ function renderIssue(issue, today, cardOnly = false) {
   return row;
 }
 
-async function acceptPlan(issueId, planHash, errorKey, pause = false, dispatchTarget = "tier1") {
+async function acceptPlan(issueId, planHash, errorKey, pause = false, preview = false) {
   if (!issueId || !planHash || approvingPlans.has(issueId) || approvedPlans.has(issueId)) return;
   approvingPlans.add(issueId);
   proposalErrors.delete(errorKey);
@@ -1347,9 +1359,11 @@ async function acceptPlan(issueId, planHash, errorKey, pause = false, dispatchTa
     await api("/api/approve", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({issue: issueId, planHash, ...(pause ? {pause} : {dispatchTarget})}),
+      signal: AbortSignal.timeout(55000),
+      body: JSON.stringify({issue: issueId, planHash, preview, ...(pause ? {pause} : {})}),
     });
     approvedPlans.add(issueId);
+    planPreviewChoices.delete(issueId + ":" + planHash);
     wakePoll();
   } catch (error) {
     proposalErrors.set(errorKey, error.message);
@@ -1377,26 +1391,37 @@ async function resumePlan(issue, button) {
   wakePoll();
 }
 
-function pausePlanButton(issue, planHash, key, disabled = false) {
-  const button = element("button", "Accept plan and pause", "plan-secondary-button plan-pause-button");
-  button.type = "button";
-  button.disabled = disabled;
-  button.addEventListener("click", () => acceptPlan(issue, planHash, key, true));
-  return button;
+function hasLinearPreview(issue) {
+  return issue?.labels?.some((label) => label.name === "Preview") || false;
 }
 
-function planDispatchButtons(issue, planHash, key, recommendation, disabled = false) {
-  return [["tier2", "Tier 2"], ["coordinator", "Coordinator"]].map(([target, label]) => {
-    const button = element("button", `Accept & dispatch · ${label}`, "plan-secondary-button plan-dispatch-option");
-    button.type = "button";
-    button.disabled = disabled;
-    if (target === recommendation) {
-      button.classList.add("plan-recommended");
-      button.title = "Recommended dispatch target";
+function appendPlanOptions(actions, issue, planHash, errorKey, preview, disabled = false, candidates = []) {
+  const planKey = issue + ":" + planHash;
+  const input = element("input", "", "plan-preview-input");
+  input.type = "checkbox";
+  input.checked = planPreviewChoices.get(planKey) ?? Boolean(preview);
+  input.disabled = disabled;
+  input.dataset.planKey = planKey;
+  input.addEventListener("change", () => {
+    planPreviewChoices.set(planKey, input.checked);
+    for (const peer of document.querySelectorAll(".plan-preview-input")) {
+      if (peer.dataset.planKey === planKey) peer.checked = input.checked;
     }
-    button.addEventListener("click", () => acceptPlan(issue, planHash, key, false, target));
-    return button;
   });
+  const pause = element("button", "Accept plan and pause", "plan-secondary-button plan-pause-button");
+  pause.type = "button";
+  pause.disabled = disabled;
+  pause.addEventListener("click", () => acceptPlan(issue, planHash, errorKey, true, input.checked));
+  actions.append(pause);
+  if (candidates.length && !submittedBatches.has(planKey)) {
+    const batch = batchPlanButton(issue, candidates, planKey);
+    batch.disabled = disabled;
+    actions.append(batch);
+  }
+  const toggle = element("label", "", "plan-preview-toggle");
+  toggle.append(input, element("span", "Preview"));
+  actions.append(toggle);
+  return input;
 }
 
 function batchPlanButton(issue, candidates, key) {
@@ -1407,6 +1432,7 @@ function batchPlanButton(issue, candidates, key) {
     if (submittedBatches.has(key)) return;
     submittedBatches.add(key);
     syncApproveButtons();
+    renderPanes();
     const project = liveIssueIndex().get(issue)?.projectId || selected;
     if (!selected && project && projectRepos.has(project)) selectProject(project);
     const result = await submit(
@@ -1415,6 +1441,7 @@ function batchPlanButton(issue, candidates, key) {
     );
     if (!result.ok) submittedBatches.delete(key);
     syncApproveButtons();
+    renderPanes();
   });
   return button;
 }
@@ -1489,7 +1516,7 @@ function bindPlanCardPopup(button, identifiers) {
 }
 
 function acceptPlanLabel(issueId) {
-  return issueId ? `Accept plan for ${issueId} · Tier 1` : "Accept & dispatch · Tier 1";
+  return issueId ? `Accept plan for ${issueId}` : "Accept plan";
 }
 
 function positionPopover(trigger, popup) {
@@ -1567,8 +1594,9 @@ function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
       msgId,
       box.dataset.planHash || "",
       liveIssues.get(box.dataset.issue)?.state?.name || "",
+      hasLinearPreview(liveIssues.get(box.dataset.issue)),
       approvingPlans.has(box.dataset.issue) ? 1 : 0,
-      submittedBatches.has(key) ? 1 : 0,
+      submittedBatches.has(box.dataset.issue + ":" + box.dataset.planHash) ? 1 : 0,
       proposalErrors.get(key) || "",
     ];
   });
@@ -1587,19 +1615,16 @@ function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
     accept.type = "button";
     accept.disabled = busy;
     accept.dataset.state = busy ? "pending" : "active";
-    accept.addEventListener("click", () => acceptPlan(issue, planHash, key));
     bindPlanCardPopup(accept, issue);
     const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
     err.setAttribute("role", "status");
     err.hidden = !proposalErrors.has(key);
-    actions.append(accept, ...planDispatchButtons(issue, planHash, key, box.dataset.dispatchTarget, busy),
-      pausePlanButton(issue, planHash, key, busy));
-    const candidates = (box.dataset.batchIssues || "").split(" ").filter(Boolean);
-    if (candidates.length && liveIssues.get(issue)?.state?.name === "Backlog" && !submittedBatches.has(key)) {
-      const batch = batchPlanButton(issue, candidates, key);
-      batch.disabled = busy;
-      actions.append(batch);
-    }
+    actions.append(accept);
+    const live = liveIssues.get(issue);
+    const candidates = live?.state?.name === "Backlog" ? (box.dataset.batchIssues || "").split(" ").filter(Boolean) : [];
+    const preview = appendPlanOptions(actions, issue, planHash, key,
+      box.dataset.planPreview === "true" || hasLinearPreview(live), busy, candidates);
+    accept.addEventListener("click", () => acceptPlan(issue, planHash, key, false, preview.checked));
     actions.append(err);
     return actions;
   });
@@ -1640,15 +1665,19 @@ function syncApproveButtons() {
       pause.hidden = state !== "active";
       pause.disabled = busy;
     }
-    for (const option of box.querySelectorAll(".plan-dispatch-option")) {
-      option.hidden = state !== "active";
-      option.disabled = busy;
+    const toggle = box.querySelector(".plan-preview-toggle");
+    const preview = toggle?.querySelector(".plan-preview-input");
+    if (preview) {
+      toggle.hidden = state !== "active";
+      preview.disabled = busy;
+      preview.checked = planPreviewChoices.get(issue + ":" + planHash)
+        ?? (box.dataset.planPreview === "true" || hasLinearPreview(liveIssues.get(issue)));
     }
     const batch = box.querySelector(".plan-batch-button");
     if (batch) {
       batch.hidden = state !== "active" || liveIssues.get(issue)?.state?.name !== "Backlog"
         || msgId <= latestUser || box.dataset.collapsedSession === "1"
-        || queuedMessages.length > 0 || submittedBatches.has(key);
+        || queuedMessages.length > 0 || submittedBatches.has(issue + ":" + planHash);
       batch.disabled = busy;
     }
     if (state !== "active") proposalErrors.delete(key);
@@ -1657,7 +1686,7 @@ function syncApproveButtons() {
     err.hidden = !errText;
     if (planHash && state === "active" && button.dataset.bound !== "1") {
       button.dataset.bound = "1";
-      button.addEventListener("click", () => acceptPlan(issue, planHash, key));
+      button.addEventListener("click", () => acceptPlan(issue, planHash, key, false, preview?.checked ?? false));
     }
   }
   renderPendingPlanActions(containers, latestByIssue, liveIssues);
@@ -2967,7 +2996,7 @@ async function showRepoFile(link) {
     if (isMarkdown) {
       repoFileContent.innerHTML = file.html;
     } else {
-      const lines = file.text.split(/\r?\n/);
+      const lines = file.text.split(/\r\n?|\n/);
       if (lines.length > 1 && lines.at(-1) === "") lines.pop();
       const fragment = document.createDocumentFragment();
       for (const [index, line] of lines.entries()) {
@@ -2977,7 +3006,9 @@ async function showRepoFile(link) {
         row.toggleAttribute("data-selected-line", number >= first && number <= last);
         const label = element("span", String(number), "repo-file-line-number");
         label.setAttribute("aria-hidden", "true");
-        row.append(label, element("code", line || " "));
+        const code = element("code", line || " ");
+        if (file.codeHtml?.[index]) code.innerHTML = file.codeHtml[index];
+        row.append(label, code);
         fragment.append(row);
       }
       repoFileContent.append(fragment);
@@ -3226,7 +3257,7 @@ function createMessage(item) {
     const actions = element("div", "", "plan-proposal-actions");
     actions.dataset.issue = item.meta.issue;
     actions.dataset.planHash = item.meta.planHash;
-    actions.dataset.dispatchTarget = item.meta.dispatchTarget || "tier1";
+    actions.dataset.planPreview = String(item.meta.preview === true);
     actions.dataset.messageId = String(item.id || 0);
     const key = "chat:" + actions.dataset.messageId;
     const accept = element("button", acceptPlanLabel(item.meta.issue), "plan-accept-button");
@@ -3235,12 +3266,10 @@ function createMessage(item) {
     const err = element("p", "", "plan-accept-error");
     err.setAttribute("role", "status");
     err.hidden = true;
-    actions.append(accept, ...planDispatchButtons(item.meta.issue, item.meta.planHash, key, item.meta.dispatchTarget),
-      pausePlanButton(item.meta.issue, item.meta.planHash, key));
-    if (Array.isArray(item.meta.batchIssues) && item.meta.batchIssues.length) {
-      actions.dataset.batchIssues = item.meta.batchIssues.join(" ");
-      actions.append(batchPlanButton(item.meta.issue, item.meta.batchIssues, key));
-    }
+    const candidates = Array.isArray(item.meta.batchIssues) ? item.meta.batchIssues : [];
+    if (candidates.length) actions.dataset.batchIssues = candidates.join(" ");
+    actions.append(accept);
+    appendPlanOptions(actions, item.meta.issue, item.meta.planHash, key, item.meta.preview === true, false, candidates);
     actions.append(err);
     entry.append(actions);
   }
@@ -4000,7 +4029,7 @@ function renderUpdateNotice() {
     }
   }
   action.textContent = updateState.draining ? "Cancel" : (updateState.updateBuilding ? "Hold work" : "Update");
-  action.disabled = updatePending;
+  action.disabled = updatePending || !allowed;
   if (permission) {
     permission.textContent = auto ? "Don't update" : "Send update";
     permission.setAttribute("aria-pressed", String(auto ? !allowed : allowed));
@@ -4033,7 +4062,7 @@ async function toggleUpdatePermission() {
 }
 
 async function toggleDrain() {
-  if (updatePending) return;
+  if (updatePending || updateState.updateAllowed === false) return;
   const draining = !updateState.draining;
   updatePending = true;
   updateError = "";
@@ -4042,6 +4071,7 @@ async function toggleDrain() {
     const result = await api("/api/drain", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      signal: AbortSignal.timeout(10000),
       body: JSON.stringify({draining}),
     });
     if (draining && result.draining !== true) {
@@ -5187,6 +5217,7 @@ async function saveAppearanceChange(patch) {
     const result = await api("/api/config", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      signal: AbortSignal.timeout(10000),
       body: JSON.stringify({action: "set_appearance", ...patch}),
     });
     configData = result;
@@ -5207,6 +5238,9 @@ configAppearanceTimestamps?.addEventListener("change", () => {
 configAppearanceTheme?.addEventListener("change", () => {
   springPop(configAppearanceTheme, {scale: 1.03, duration: 220});
   saveAppearanceChange({theme: configAppearanceTheme.value});
+});
+configAppearanceSyntaxTheme?.addEventListener("change", () => {
+  saveAppearanceChange({syntaxTheme: configAppearanceSyntaxTheme.value});
 });
 configAutoUpdate?.addEventListener("change", () => {
   mutateConfig({action: "set_auto_update", autoUpdate: configAutoUpdate.checked},

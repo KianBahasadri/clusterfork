@@ -17,19 +17,21 @@ class LinearDialogTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gtk4-broadwayd") and Path(SYSTEM_PYTHON).is_file(),
                          "GTK 4 Broadway and system Python are required.")
     def test_project_suggestion_accept_skip_and_linear_window_dimensions(self):
-        probe = subprocess.run([SYSTEM_PYTHON, "-c", "import gi, PIL"],
+        probe = subprocess.run([SYSTEM_PYTHON, "-c", "import cairo, gi, PIL; gi.require_version('Adw', '1'); "
+                                                     "from gi.repository import Adw; assert Adw.WrapBox"],
                                capture_output=True, text=True, timeout=3)
         if probe.returncode:
-            self.skipTest("GTK GI and Pillow are required in system Python.")
+            self.skipTest("GTK, Adwaita, Cairo and Pillow are required in system Python.")
 
         script = r'''
 import time
 from unittest.mock import patch
 import linear_reply as reply
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk
 
 projects = [{"name": name, "icon": icon} for name, icon in
             (("Clusterfork Tools", "🧰"), ("Hex", "🎙️"), ("Clusterfork", "🪐"))]
+projects.extend({"name": f"Project for workstream {i:02d}", "icon": "📁"} for i in range(23))
 assert reply.best_project([item["name"] for item in projects], "clu") == "Clusterfork"
 assert reply.best_project([item["name"] for item in projects], "CLUSTERFORK T") == "Clusterfork Tools"
 assert reply.best_project([item["name"] for item in projects], "missing") is None
@@ -57,6 +59,12 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     present = reply.open_request("linear", None, lambda *args: submitted.append(args), lambda: None)
     window = Gtk.Window.list_toplevels()[0]
     assert tuple(window.get_default_size()) == (640, 480), window.get_default_size()
+    tray = next(widget for widget in walk(window) if widget.has_css_class("hex-project-tray"))
+    assert tray.get_max_content_height() == 132
+    assert tray.get_policy() == (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    wrap = tray.get_child().get_child()
+    assert isinstance(wrap, Adw.WrapBox)
+    assert sum(isinstance(widget, Gtk.ToggleButton) for widget in walk(wrap)) == 27
     entry = next(widget for widget in walk(window) if widget.get_name() == "hex-project-name")
     editor = next(widget for widget in walk(window) if isinstance(widget, Gtk.TextView))
     assert isinstance(entry.get_parent().get_parent(), Gtk.Overlay)
@@ -90,10 +98,15 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     editor.get_buffer().set_text("File this issue")
     assert keys.emit("key-pressed", Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
     assert submitted == [("linear", "File this issue", (), "Clusterfork")], submitted
-    assert reply.history_metadata({"project": "Hex", "projectIcon": "🎙️", "priority": 3,
-                                   "estimate": 3, "status": "Backlog", "labels": ["Bug"]}) == (
-        "🎙️ Hex · Medium · 3 points · Backlog · Bug")
-    assert reply.history_metadata({"title": "Created KIAN-1"}) == ""
+    card = reply.history_issue_card({"issueTitle": "Fix queue <state>", "title": "Created KIAN-1",
+        "url": "https://linear.app/fixture/issue/KIAN-1/fix-queue", "project": "Hex", "projectIcon": "🎙️",
+        "priority": 3, "estimate": 3, "status": "Backlog", "labels": ["Bug"], "labelColors": {"Bug": "#dd4444"}})
+    widgets = list(walk(card))
+    assert [widget.get_text() for widget in widgets if isinstance(widget, Gtk.Label)] == [
+        "KIAN-1", "Fix queue <state>", "3", "Bug", "🎙️ Hex"]
+    assert [widget.get_tooltip_text() for widget in widgets if isinstance(widget, Gtk.DrawingArea)] == [
+        "Backlog", "Medium", "Estimate 3", "Bug"]
+    assert sum(widget.has_css_class("hex-history-pill") for widget in widgets) == 4
 '''
         with TemporaryDirectory() as directory:
             env = {**os.environ, "XDG_RUNTIME_DIR": directory, "GDK_BACKEND": "broadway",

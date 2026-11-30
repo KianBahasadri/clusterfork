@@ -96,10 +96,11 @@ The shared dialog and training work as soon as the worker starts. The Typing
 tab explains when the destination is unavailable and keeps the draft editable.
 The extension identifies and restores the destination window and guards key
 delivery inside Mutter. It also renders one translucent progress panel in
-the bottom-right corner. Each request has a single-line title and a continuous
-progress bar with dividers for the four stages. New requests appear above older
-ones, and the panel scrolls when it fills. Completed results and their Linear
-links fade after about six seconds. Errors stay visible for about twenty seconds.
+the bottom-right corner. Each title shows the single-line request text with
+an ellipsis when needed. A rounded progress bar has dividers for the four
+stages. New requests appear above older ones, and the panel scrolls when it
+fills. Completed results show an **Open KIAN-…** button for each issue and
+fade after about six seconds. Errors stay visible for about twenty seconds.
 The panel hides on the
 lock screen and clears when the worker exits. All extension D-Bus methods
 (`Get`, `Activate`, `Ready`, `Key`, `End`,
@@ -148,8 +149,9 @@ with at most 350 ms between them. A single tap leaves the current window alone.
 
 The Linear tab opens with focus on **Project Name**, at the top-left edge of
 the draft editor. Click a project chip or type a project prefix to see the best
-matching completion. The chips and completion display the project emoji and
-reflect the same selection. **Auto** clears it.
+matching completion. Project chips wrap across multiple visible rows in a
+vertically scrollable tray. The chips and completion display the project
+emoji and reflect the same selection. **Auto** clears it.
 Press **Tab** or **Enter** to accept it and focus the draft. Press either key
 with the field empty to skip project selection. A selected project is passed
 as a non-binding `Suggested project` hint. Cached projects load immediately from
@@ -167,15 +169,16 @@ reference.
 
 Select **History** on the Linear tab to browse recent Linear requests, their
 timestamps, original transcripts, direct Linear links and attached screenshots.
-Each saved result shows its project emoji and name, priority, estimate, status
-and labels when Linear returned them. History is
+Issue cards show the identifier and linked title with a workflow icon, priority
+and estimate icons, colored labels, and a project pill when those fields are
+available. History is
 saved under `~/.local/state/hex/linear/history.json` and `history-images/` (up
 to 50 entries, pruning orphaned screenshots on eviction). The helper also passes
 up to five non-expired prior requests (under 1 hour old, bounded to 1500
 characters) as reference-only background context when drafting new requests.
 
 One request can contain several independent issue requests. Each result in
-the progress panel includes its issue link and any confirmed dependencies.
+the progress panel includes its issue link.
 If you request an issue under a new project, the assistant can create the
 project first when its name, team and purpose are clear.
 
@@ -205,7 +208,7 @@ literally instead of entity codes.
 The integration uses the Global Shortcuts portal and its host app registry. On
 GNOME, approve **Linear Dictation** and its numpad slash binding if the desktop
 prompts. The installed `hex-linear-issue.service` runs in the graphical user
-session and uses system Python with Gio, `notify-send`, GTK 4, Pillow, and
+session and uses system Python with Gio, `notify-send`, GTK 4, libadwaita, Cairo, Pillow, and
 OpenCode Go and Linear credentials. For each request the helper reads the shared
 Linear credential from `~/.config/clusterfork/.env`, honoring an environment
 override, and starts a short-lived private OpenCode server with it. Before

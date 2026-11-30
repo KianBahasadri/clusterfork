@@ -127,7 +127,7 @@ def offer_reply(jobs, dictation, error):
             answers = (*dictation.answers, (question, answer)) if answer.strip() else dictation.answers
             updated = replace(dictation, answers=answers,
                               images=(*dictation.images, *images), image_use="attach" if (images or dictation.images) else dictation.image_use)
-            progress_update(dictation.issue_id, 1, 4, progress_excerpt(dictation.transcript, "Resuming"), "active")
+            progress_update(dictation.issue_id, 1, 4, progress_excerpt(dictation.transcript), "active")
             jobs.put(updated)
     except FilingError as failure:
         notify("Linear dictation", str(failure))
@@ -136,11 +136,9 @@ def offer_reply(jobs, dictation, error):
         notify("Linear dictation", "Could not open the reply. Check that notify-send and GTK 4 are installed.")
 
 
-def progress_excerpt(text, prefix):
+def progress_excerpt(text):
     summary = " ".join(text.split())
-    if not summary:
-        return prefix
-    return f"{prefix}: {summary}"[:120]
+    return summary[:119].rstrip() + "…" if len(summary) > 120 else summary
 
 
 def request_from_text(transcript, title, request_id, images=(), suggested_project=None):
@@ -154,7 +152,7 @@ def submit_linear(jobs, stopping, text, title, images, suggested_project=None):
     try:
         if not stopping.is_set() and text.strip():
             request = request_from_text(text, title, request_id, images, suggested_project=suggested_project)
-            progress_update(request_id, 1, 4, progress_excerpt(text, "Queued"), "active")
+            progress_update(request_id, 1, 4, progress_excerpt(text), "active")
             jobs.put(request)
             print(f"Hex Linear request {request_id} typed and queued.")
     except FilingError as error:
@@ -278,10 +276,7 @@ def process_jobs(jobs, dry_run, stopping):
                 print(saved.text)
                 notify("Linear dictation preview", saved.text[:1000])
             else:
-                count = len(saved.notifications)
-                done_label = saved.notifications[0]["title"] if count == 1 else (
-                    f"Saved {count} issues" if count > 1 else "Done"
-                )
+                done_label = "" if saved.notifications else "Done"
                 progress_update(dictation.issue_id, 4, 4, done_label, "done", results=saved.notifications)
 
 

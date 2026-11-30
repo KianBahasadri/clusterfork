@@ -318,13 +318,15 @@ class LinearDictationTests(unittest.TestCase):
         self.assertEqual(fallback, projects)
 
     def test_history_saves_verified_issue_metadata_and_uses_cached_project_emoji(self):
-        item = {**NOTICE, "project": "Clusterfork", "status": "Backlog", "priority": 3,
-                "estimate": 3, "labels": ["Bug"], "unknown": "ignored"}
+        item = {**NOTICE, "issueTitle": "Repair a queue", "project": "Clusterfork", "status": "Backlog",
+                "statusType": "backlog", "priority": 3, "estimate": 3, "labels": ["Bug", "UI"],
+                "labelColors": {"Bug": "#c74a54", "UI": "invalid", "Other": "#ffffff"}, "unknown": "ignored"}
         with patch.object(issue, "load_cached_projects", return_value=[{"name": "Clusterfork", "icon": "🪐"}]):
             issue.record_history(DICTATION, (item,))
         self.assertEqual(issue.load_history()[0]["issues"], [{
-            **NOTICE, "project": "Clusterfork", "projectIcon": "🪐", "status": "Backlog",
-            "priority": 3, "estimate": 3, "labels": ["Bug"],
+            **NOTICE, "issueTitle": "Repair a queue", "project": "Clusterfork", "projectIcon": "🪐",
+            "status": "Backlog", "statusType": "backlog", "priority": 3, "estimate": 3,
+            "labels": ["Bug", "UI"], "labelColors": {"Bug": "#c74a54"},
         }])
 
     def test_history_persistence_dedupes_evicts_and_prunes_orphaned_screenshots(self):
@@ -459,7 +461,7 @@ class LinearDictationTests(unittest.TestCase):
               patch.object(shortcut, "progress_update") as update,
               self.assertRaises(StopIteration)):
             shortcut.process_jobs(jobs, False, Event())
-        self.assertEqual(update.call_args_list[0].args, (DICTATION.issue_id, 4, 4, "Created KIAN-3", "done"))
+        self.assertEqual(update.call_args_list[0].args, (DICTATION.issue_id, 4, 4, "", "done"))
         self.assertEqual(update.call_args_list[1].args, (DICTATION.issue_id, 4, 4, "Linear request failed", "error"))
 
     def test_workspace_tools_keep_project_context_and_upload_signed_image_bytes(self):

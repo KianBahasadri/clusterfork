@@ -313,7 +313,7 @@ class TypedDictationTests(unittest.TestCase):
             shortcut.capture(released, stopping, playback, linear_jobs=jobs)
         request = jobs.get_nowait()
         self.assertEqual((request.transcript, request.title), ("Create the issue.", "Original window"))
-        progress.assert_called_once_with(request.issue_id, 1, 4, "Queued: Create the issue.", "active")
+        progress.assert_called_once_with(request.issue_id, 1, 4, "Create the issue.", "active")
         self.assertEqual(command.call_args.args, ("dictation", "stop", "--print"))
         playback.type.assert_not_called()
 
@@ -353,6 +353,11 @@ class TypedDictationTests(unittest.TestCase):
 
 
 class TypedRequestTests(unittest.TestCase):
+    def test_progress_excerpt_compacts_whitespace_and_uses_one_ellipsis(self):
+        self.assertEqual(shortcut.progress_excerpt(" \n Write a test. "), "Write a test.")
+        self.assertEqual(shortcut.progress_excerpt("x" * 120), "x" * 120)
+        self.assertEqual(shortcut.progress_excerpt("x" * 118 + "  café"), "x" * 118 + "…")
+
     def test_completion_keeps_all_results_in_progress_and_skips_desktop_notification(self):
         jobs, stopping = SimpleQueue(), Event()
         request = shortcut.Dictation("Create two issues", "Editor", "fixture-request")
@@ -369,7 +374,7 @@ class TypedRequestTests(unittest.TestCase):
               patch.object(shortcut, "progress_update") as progress,
               patch.object(shortcut, "notify") as notify):
             shortcut.process_jobs(jobs, False, stopping)
-        progress.assert_called_once_with(request.issue_id, 4, 4, "Saved 2 issues", "done", results=results)
+        progress.assert_called_once_with(request.issue_id, 4, 4, "", "done", results=results)
         history.assert_called_once_with(request, results)
         notify.assert_not_called()
 
@@ -386,7 +391,7 @@ class TypedRequestTests(unittest.TestCase):
         self.assertEqual(UUID(request.issue_id).version, 4)
         self.assertIsNone(request.session_id)
         progress.assert_called_once_with(request.issue_id, 1, 4,
-                                         "Queued: Create two independent issues. Keep the café details.", "active")
+                                         "Create two independent issues. Keep the café details.", "active")
         hex_command.assert_not_called()
         self.assertTrue(jobs.empty())
 

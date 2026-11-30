@@ -98,19 +98,28 @@ recreating the issue.
 Planning in Backlog remains optional. A round arrow on an unstarted Backlog card
 asks the coordinator for a proposed plan in chat while preserving the composer
 draft. When `set_plan` saves a `## Proposed Plan` section, Symphony posts a
-proposal entry in chat with controls to accept and dispatch to Tier 1 Flash,
-Tier 2 Hydrogen, or the coordinator. The coordinator can highlight its
-recommended target. Symphony repeats the controls for unapproved Backlog
+proposal in chat with one **Accept plan for …** button. The coordinator's
+`dispatch_target` selects Tier 1 Flash, Tier 2 Hydrogen, or the coordinator.
+Tier 1 is the default. Symphony repeats the controls for unapproved Backlog
 proposals from the current turn (clearing it once accepted, moved out of
 Backlog, or followed by a newer user turn), and shows the same controls inside
 unstarted Backlog cards' `Proposed plan` dropdown, backed by same-origin
 `POST /api/approve` with live `planHash` verification. Worker assignments
-move to `Todo`. Coordinator assignments move to `In Progress` and queue an
-implementation turn in that repository's chat. Hover or focus the Tier 1
-accept button in chat to open the same card shown in Backlog. The popup closes
-when chat scrolls or the issue details open. **Accept plan and pause** moves the
-issue to `Todo` and holds its dispatch across restarts. Use **Resume** on its
-queue card to release it, or move the issue out of `Todo` to clear the hold.
+move to `Todo`. A Tier 2 selection applies to that queue entry and clears
+when the issue leaves Todo before dispatch. Coordinator assignments move to
+`In Progress` and queue an implementation turn in that repository's chat.
+Hover or focus the Tier 1 accept button in chat to open the same card shown in
+Backlog. The popup closes when chat scrolls or the issue details open.
+**Accept plan and pause** moves the issue to `Todo` and holds Flash dispatch
+across restarts. Use **Resume** on its queue card to release it, or move the
+issue out of `Todo` to clear the hold.
+
+**Preview** starts checked for an existing `Preview` label or a coordinator
+proposal with `preview: true`. Check or clear it before accepting or pausing.
+Approval saves the label choice with the state change. Worker assignments
+use the preview workflow when checked. The coordinator receives a walkthrough
+and review requirement for work it implements directly.
+
 When the coordinator finds closely
 related Backlog or Unsure issues in the same repository with the same Preview
 setting, hovering or focusing **Batch with …** shows the candidate cards.
@@ -178,9 +187,10 @@ unset. The bridge forwards Antigravity tool calls to loopback
 `POST http://127.0.0.1:8080/internal/tool` authenticated by a per-process bearer
 token (`SYMPHONY_INTERNAL_TOKEN`). Exposed `symphony` MCP tools are
 `enqueue_task`, `list_repos`, `set_plan`, `worker_status`, `retry_task`,
-`create_issue`, `set_issue_state`, `list_repo_buttons`, `set_repo_button`,
-`delete_repo_button`, `render_diagram`, and `kubectl`. The coordinator uses `linear` for
-reading/searching issues, projects, milestones, labels, comments, relations, and
+`request_preview_changes`, `create_issue`, `set_issue_state`, `list_repo_buttons`,
+`set_repo_button`, `delete_repo_button`, `render_diagram`, and `kubectl`.
+The coordinator uses `linear` for reading and searching issues, projects,
+milestones, labels, comments, and relations, and for
 editing issue fields; it falls back to `https://api.linear.app/graphql` with
 `$LINEAR_API_KEY` (never printed or logged) for mutations Linear MCP does not
 expose, such as updating or deleting a project external link via
@@ -221,8 +231,11 @@ schemes blocked. User and worker messages remain plain text.
 Coordinator file links into enrolled checkouts show a short snippet on hover
 or focus. Click to open committed UTF-8 files with line highlights, an outline,
 and copy controls. Markdown files use formatted headings and a table of contents.
+Code and supported Markdown code blocks have syntax highlighting. Choose
+Neutral, GitHub, or Nord under **Config → Appearance → Code syntax theme**.
+Each palette follows the application's light or dark appearance.
 File previews exclude credentials, Git internals, symlinks and files over
-128 KiB or 4,000 lines.
+128 KiB or 4,000 lines. The data volume can be mounted through a symlink.
 Live Antigravity CLI activity (tool starts/inputs/outputs, retries, warnings, errors,
 thinking, and reply text) streams in chronological order and is retained on
 completed coordinator turns; tools are visible by default and thinking is hidden
@@ -381,13 +394,15 @@ shorter than four characters are excluded from masking.
    `runs/<id>/checks.sh` is optional (run when present; omitted cleanly when no
    local checks apply).
 2. **Tier 2 (Hydrogen):** An explicit Tier-2 assignment starts Hydrogen
-   directly. If Flash reports `check_failed`, `worker_error`, or `blocked`, Symphony cold-resets the
-   worktree to `origin/main`, builds a compact failure receipt (`git diff --stat`
+   directly. If Flash reports `check_failed`, `worker_error`, or `blocked`,
+   Symphony resets the worktree to `origin/main` or the reviewed preview revision
+   for feedback, builds a compact failure receipt (`git diff --stat`
    + redacted `worker.log` tail + trigger), and runs one fresh headless
    `agy --model gemini-4-hydrogen-high` worker with secrets stripped. A Flash
    timeout parks the task and sends the coordinator its failure receipt and
-   saved WIP details. The coordinator can explicitly retry on either tier with
-   updated instructions. Two guards protect automatic escalation quota:
+   saved WIP details. An explicit retry on either tier can resume saved WIP
+   with updated instructions. A Flash retry that escalates uses the same
+   clean reset. Two quota checks apply to automatic escalation.
    - If Antigravity is signed out, has an active usage error, or a current 5-hour
      or weekly quota window has at most 20% remaining, auto-escalation is skipped
      and the task parks with the quota reason. The reserve check ignores quota
@@ -458,9 +473,10 @@ repository lock is free, and the preview survives restarts without holding
 up auto-updates. Watch in chat or use **Open preview** on the issue card to jump
 to the walkthrough in the issue modal's Execution tab. Ad hoc previews have an
 **Open preview** shortcut above the composer that also opens collapsed sessions.
-**Request changes** queues a fresh worker turn on the preview branch and
-replaces the walkthrough. You can also give the coordinator preview feedback
-in chat.
+**Request changes** queues a fresh worker turn and checks that the remote
+preview branch still matches the reviewed revision before starting. The new
+walkthrough replaces the previous recording. You can also give the coordinator
+preview feedback in chat.
 **Approve & merge** queues the reviewed commit for rebase, optional checks, a
 squash push to `main`, and GitHub Actions. Symphony deletes the preview branch
 after verification, then marks the Linear issue `Done`. After a conflict or CI
@@ -540,20 +556,20 @@ Each image bakes its source commit as `SYMPHONY_COMMIT`. Symphony checks GHCR
 and GitHub Actions `main` builds (`test` / `image`) every 60 seconds, showing
 the update banner with compare link and commit summary both while a newer image
 is building (`building`) and once its GHCR `:main` digest publishes (`ready`).
-Clicking **Hold work** / **Update** holds worker dispatch and rejects new chat
-submissions while active work and already-queued chat messages finish. Draining
-enables while an update is building or ready and clears
-automatically if the build fails or no update remains pending (**Cancel**
-restores dispatch immediately; draining resets on restart). Browser tabs automatically
-reload when a newer server `version` is detected once the composer and modals
-are idle.
+When the pending update is allowed, **Hold work** / **Update** holds worker
+dispatch and rejects new chat submissions while active work and already-queued
+chat messages finish. Draining is available while the update is building or
+ready and clears automatically if the build fails or no update remains pending.
+**Cancel** restores dispatch immediately. Draining resets on restart. Browser
+tabs automatically reload after detecting a newer server `version` once the
+composer and modals are idle.
 
 **Config → Updates** controls automatic updates and is on by default. With
 automatic updates on, **Don't update** holds the pending release. With them
 off, **Send update** allows the pending release when Symphony is idle. Click
-the pressed button again to reverse the choice. Holding the release also
-resumes work if dispatch was held. The choice resets when the pending release
-clears or Symphony restarts.
+the pressed button again to reverse the choice. Holding the release disables
+**Hold work** / **Update** and resumes dispatch if work was held. The choice
+resets when the pending release clears or Symphony restarts.
 
 Kubernetes NetworkPolicy enforces default-deny in the namespace, allowing the
 Symphony pod DNS, public TCP 443 egress, Kubernetes API egress on
