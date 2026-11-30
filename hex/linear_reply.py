@@ -24,6 +24,7 @@ TABBED_SHORTCUTS = (
     ("Ctrl+Enter", "Send request / Type text"),
     ("Enter", "New line"),
     ("Ctrl+V / Ctrl+Shift+V", "Paste text or image (Linear tab)"),
+    ("Hold numpad /", "Dictate and send a Linear request"),
     ("Double-tap numpad /", "Open or switch to Linear tab"),
     ("Tab / Enter in Project Name", "Use the suggested project or skip to the draft"),
     ("Hold numpad 9", "Dictate and type"),

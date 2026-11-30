@@ -1,4 +1,4 @@
-"""Double-tap keypad slash for Linear requests, or hold/double-tap keypad 9 to type."""
+"""Hold or double-tap keypad slash for Linear requests and keypad 9 for typing."""
 
 import argparse
 import base64
@@ -33,6 +33,7 @@ NOTIFY = ["notify-send", "--app-name", "Linear Dictation", "--icon", "accessorie
 HOLD_MS = 250
 DOUBLE_TAP_MS = 350
 REPLY_TIMEOUT_SECONDS = 300
+RECORDING_LIMIT_SECONDS = 300
 
 
 def hex_command(*arguments, timeout=15):
@@ -178,21 +179,32 @@ def submit_typing(playback, stopping, text, destination, *, restore):
         notify("Hex typing", "Could not replay the text. Check the Hex service journal.")
 
 
-def capture(released, stopping, playback):
+def capture(released, stopping, playback, *, linear_jobs=None):
     dictation_id = str(uuid4())
-    label = "Typed dictation"
+    label = "Typed dictation" if linear_jobs is None else "Linear dictation"
     try:
+        if stopping.is_set():
+            return
         status = hex_command("status")
         if status["capture"]["state"] not in {"idle", "transcribing"}:
             raise FilingError("Hex is already recording or is not ready. Release that shortcut and try again.")
-        destination = capture_destination()
+        if linear_jobs is None:
+            destination = capture_destination()
+        else:
+            try:
+                title = on_main_thread(focused_title)
+            except TypingError:
+                title = None
         hex_command("dictation", "start")
         submitted = False
+        deadline = time.monotonic() + RECORDING_LIMIT_SECONDS
         try:
             print(f"Hex {label} {dictation_id} started recording.")
             while not released.wait(0.25):
                 if stopping.is_set():
                     return
+                if time.monotonic() >= deadline:
+                    raise FilingError("Recording reached the five-minute limit.")
             if stopping.is_set():
                 return
             print(f"Hex {label} {dictation_id} requested transcription after release.")
@@ -206,7 +218,10 @@ def capture(released, stopping, playback):
                     pass
         transcript = result["text"]
         if transcript:
-            submit_typing(playback, stopping, transcript, destination, restore=False)
+            if linear_jobs is None:
+                submit_typing(playback, stopping, transcript, destination, restore=False)
+            else:
+                submit_linear(linear_jobs, stopping, transcript, title, ())
         print(f"Hex {label} {dictation_id} finished.")
     except (FilingError, TypingError) as error:
         print(f"Hex {label} {dictation_id} failed. {error}")
@@ -362,10 +377,11 @@ def listen(dry_run):
         if released is None or stopping.is_set():
             return GLib.SOURCE_REMOVE
         if recording is not None and recording.is_alive():
-            Thread(target=notify, args=("Typed dictation", "Hex is still processing the previous recording."),
+            Thread(target=notify, args=("Hex dictation", "Hex is still processing the previous recording."),
                    daemon=True).start()
         else:
-            recording = Thread(target=capture, args=(released, stopping, playback), daemon=True)
+            options = {"linear_jobs": jobs} if active_shortcut == SHORTCUT else {}
+            recording = Thread(target=capture, args=(released, stopping, playback), kwargs=options, daemon=True)
             recording.start()
         return GLib.SOURCE_REMOVE
 
@@ -381,27 +397,29 @@ def listen(dry_run):
             if name == TYPING_SHORTCUT and playback.cancel():
                 last_tap = None
                 return
-            if composing is not None:
-                composing("typing" if name == TYPING_SHORTCUT else "linear", activation_token)
+            if composing is not None and name == TYPING_SHORTCUT:
+                composing("typing", activation_token)
                 last_tap = None
                 return
-            if name == TYPING_SHORTCUT:
-                hold_timer = GLib.timeout_add(HOLD_MS, begin_capture)
+            hold_timer = GLib.timeout_add(HOLD_MS, begin_capture)
         if member == "Deactivated" and released is not None and name == active_shortcut:
             released.set()
             released = None
             active_shortcut = None
-            if hold_timer is not None:
-                GLib.source_remove(hold_timer)
-                hold_timer = None
-            elif name == TYPING_SHORTCUT:
+            if hold_timer is None:
                 return
+            GLib.source_remove(hold_timer)
+            hold_timer = None
             if timestamp - pressed_at >= HOLD_MS:
                 last_tap = None
             elif last_tap is not None and last_tap[0] == name and pressed_at - last_tap[1] <= DOUBLE_TAP_MS:
                 last_tap = None
                 token = options.get("activation_token") or activation_token
-                show_dialog("typing" if name == TYPING_SHORTCUT else "linear", token)
+                tab = "typing" if name == TYPING_SHORTCUT else "linear"
+                if composing is None:
+                    show_dialog(tab, token)
+                else:
+                    composing(tab, token)
             else:
                 last_tap = name, timestamp
 
@@ -429,7 +447,7 @@ def listen(dry_run):
         if created is None:
             return 0
         session = created["session_handle"]
-        binding = [(SHORTCUT, {"description": GLib.Variant("s", "Double-tap to open the Linear request window"),
+        binding = [(SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate a Linear request; double-tap for the window"),
                                "preferred_trigger": GLib.Variant("s", "KP_Divide")}),
                    (TYPING_SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate and type; double-tap for Typing"),
                                       "preferred_trigger": GLib.Variant("s", "KP_Prior")})]

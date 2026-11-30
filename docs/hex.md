@@ -67,8 +67,9 @@ entry. **Double-tap numpad `9`** to open the shared dialog on Typing, or
 **double-tap numpad `/`** to open it on Linear. Both numpad 9 gestures work
 with Num Lock on or off. Numpad minus runs Hex's regular paste action.
 
-The tabs share one draft. Press either keypad shortcut while the dialog is
-open to select its tab in the same window. Enter adds a line. **Ctrl+Enter**
+The tabs share one draft. Press numpad `9` or double-tap numpad `/` while the
+dialog is open to select the corresponding tab in the same window. In the
+draft editor, Enter adds a line. **Ctrl+Enter**
 closes the dialog and submits to the active tab. Typing restores the original
 window and field. Use the two-option toggle to select a profile, then choose
 **Train BioCadence** to open its training window. **Thinking typing** rotates
@@ -94,14 +95,14 @@ Shell 51. The shell loads new or changed extension code at the next sign-in.
 The shared dialog and training work as soon as the worker starts. The Typing
 tab explains when the destination is unavailable and keeps the draft editable.
 The extension identifies and restores the destination window and guards key
-delivery inside Mutter. It also renders bottom-right stacked, four-step
-segmented progress bars (`Queued`, `Connecting to Linear`, `Creating Linear issue`,
-and completion/error auto-dismiss) while Linear requests run, stacking newer
-requests above older ones and hiding automatically on the lock screen or worker
-exit. All extension D-Bus methods (`Get`, `Activate`, `Ready`, `Key`, `End`,
+delivery inside Mutter. It also renders one translucent progress panel in
+the bottom-right corner. New requests appear above older ones, and the panel
+scrolls when it fills. After a request completes, its messages and clickable
+Linear links stay in the same panel until dismissed. The panel hides on the
+lock screen and clears when the worker exits. All extension D-Bus methods
+(`Get`, `Activate`, `Ready`, `Key`, `End`,
 `Progress`, `ProgressClear`) accept calls only from the main process of
-`hex-linear-issue.service`, and progress labels use plain sanitized text with
-non-reactive click-through chrome. Key events travel over the local session
+`hex-linear-issue.service`. The panel renders messages as plain text. Key events travel over the local session
 bus and are visible to processes with bus monitoring access. Field-level
 focus tracking uses AT-SPI when the target exposes its editor. The worker
 shares its Global Shortcuts registration with Linear dictation and requests
@@ -138,27 +139,20 @@ Linear projects and issue fields. Actual task execution happens outside this
 bot. The underlying draft or implementation details are unnecessary when the
 request already supplies enough context to record the task.
 
-**Double-tap numpad `/`** to open the Linear tab. Hold **numpad `/`** or do a single
-quick tap does nothing. Inside the Linear tab, type or use **Typing** (e.g.
-numpad `9`) to dictate the request, choose an optional project suggestion chip
-(**Auto** by default), and select **Send request**. **Ctrl+Enter** also sends
-the request; Enter adds a new line. Both taps must be shorter than a quarter
-second, with at most 350 ms between them. Repeated double-taps while the
-window is open bring the existing window forward on the Linear tab without
-creating additional windows. Cancel, Escape, or closing the box discards an
-unsent request.
+**Hold numpad `/`** to record a Linear request. Release it to transcribe and
+queue the request. **Double-tap numpad `/`** to open the larger Linear tab or
+bring the existing dialog forward. Both taps must be shorter than 250 ms,
+with at most 350 ms between them. A single tap leaves the current window alone.
 
-The text entry grows as you write up to a scrollable height cap. Select the
-top-right **`?`** button to open a separate keyboard-shortcuts window. **Auto**
-project selection lets the assistant pick the project from Linear, while
-selecting a project chip passes it as a non-binding hint (`Suggested project`).
-Chips display Linear's project emoji when available. Hex ships a local emoji
-table derived from `emoji` 2.16.0, the version used by Symphony.
-It groups English names and aliases from `EMOJI_DATA` by the glyph returned by
-`emojize(name, language="alias")` and retains all glyphs for Unicode validation.
-Cached projects load immediately from
+The Linear tab opens with focus on **Project Name**, at the top-left edge of
+the draft editor. Type a project prefix to see the best matching completion.
+Press **Tab** or **Enter** to accept it and focus the draft. Press either key
+with the field empty to skip project selection. A selected project is passed
+as a non-binding `Suggested project` hint. Cached projects load immediately from
 `~/.local/state/hex/linear/projects_cache.json` and refresh in the background
-from Linear's GraphQL API.
+from Linear's GraphQL API. Type or dictate the draft, then choose **Send
+request** or press **Ctrl+Enter**. Cancel, Escape, or closing the dialog
+discards an unsent draft. The **`?`** button shows keyboard shortcuts.
 
 Paste screenshots or images with **Ctrl+V**, **Ctrl+Shift+V**, or **Paste
 image**. Each image has a preview and a remove button. You can paste up to six
@@ -174,13 +168,13 @@ to 50 entries, pruning orphaned screenshots on eviction). The helper also passes
 up to five non-expired prior requests (under 1 hour old, bounded to 1500
 characters) as reference-only background context when drafting new requests.
 
-One request can contain several independent issue requests. Each completion
-notification shows the issue link and any confirmed dependency links.
+One request can contain several independent issue requests. Each result in
+the progress panel includes its issue link and any confirmed dependencies.
 If you request an issue under a new project, the assistant can create the
 project first when its name, team and purpose are clear.
 
 When an existing issue already covers a request to create one, Hex shows a
-**Duplicate of …** notification that links to that issue. If the request adds
+**Duplicate of …** result that links to that issue. If the request adds
 material new information about the same work, the assistant updates the existing
 issue with those details. You can also ask for an edit explicitly.
 
@@ -205,7 +199,7 @@ literally instead of entity codes.
 The integration uses the Global Shortcuts portal and its host app registry. On
 GNOME, approve **Linear Dictation** and its numpad slash binding if the desktop
 prompts. The installed `hex-linear-issue.service` runs in the graphical user
-session and uses system Python with Gio, `notify-send`, GTK 4, Libadwaita, Pillow, and
+session and uses system Python with Gio, `notify-send`, GTK 4, Pillow, and
 OpenCode Go and Linear credentials. For each request the helper reads the shared
 Linear credential from `~/.config/clusterfork/.env`, honoring an environment
 override, and starts a short-lived private OpenCode server with it. Before
@@ -214,10 +208,9 @@ submitting the prompt, the helper waits up to 45 seconds for that server's
 failed, unauthenticated or disabled Linear server produces a specific
 notification and attempt diagnostic instead of sending the request. The private
 server is stopped after success, failure or timeout. Text and image replies use
-GTK 4 (`hex/linear_reply.py`). The separate portal registration for Typing
-uses the same running Hex and selected transcription model (`hex dictation
-start`, followed on release by `hex dictation stop --print`), while Linear
-requests are submitted directly through the GTK 4 dialog.
+GTK 4 (`hex/linear_reply.py`). Both hold gestures use the running Hex instance
+and its selected transcription model (`hex dictation start`, followed after
+release by `hex dictation stop --print`).
 
 The helper sends the request text, foreground-window hint, local date,
 optional project hint, image metadata, bounded recent requests, and follow-up
@@ -305,7 +298,8 @@ remove filler, repetition, unnecessary lead-ins, and abandoned false starts;
 combine overlapping statements; keep a final explicit correction instead of
 its superseded wording. Preserve distinct requests, constraints, meaningful
 uncertainty, quotations, identifiers, and intended numbers. Preserve unresolved
-contradictions instead of guessing. `@HOME@` is expanded during installation
+contradictions instead of guessing. Number formatting can follow the context
+of the draft. `@HOME@` is expanded during installation
 in the personal Guaranine repository reference.
 
 `hex/rewrite.json` selects Claude Haiku 5.5 on OpenCode Go, base variant `none`,

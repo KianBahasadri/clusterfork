@@ -43,6 +43,10 @@ class ShortcutTests(unittest.TestCase):
                 return
             options = parameters.unpack()[-1]
             path = f"{shortcut.DESKTOP}/request/fixture/{options['handle_token'].unpack()}"
+            if method == "BindShortcuts":
+                bindings = dict(parameters.unpack()[1])
+                self.assertEqual(bindings[shortcut.SHORTCUT]["preferred_trigger"].unpack(), "KP_Divide")
+                self.assertIn("Hold to dictate", bindings[shortcut.SHORTCUT]["description"].unpack())
             result = {"session_handle": "/fixture/session"} if method == "CreateSession" else {
                 "shortcuts": [(shortcut.SHORTCUT, {"trigger_description": "KP_Divide"}),
                               (shortcut.TYPING_SHORTCUT, {"trigger_description": "KP_Page_Up or KP_9"})]}
@@ -56,6 +60,7 @@ class ShortcutTests(unittest.TestCase):
         def thread(**kwargs):
             item = Mock()
             item.is_alive.return_value = True
+            item.options = kwargs.get("kwargs", {})
             self.threads.append((kwargs["target"], kwargs["args"], item))
             return item
 
@@ -145,6 +150,8 @@ class ShortcutTests(unittest.TestCase):
                 self.assertEqual(tab, "typing")
                 self.assertEqual(self.open_request.call_args.kwargs["typing_error"], message)
                 self.tap(1300)
+                self.present.assert_not_called()
+                self.tap(1440)
                 self.present.assert_called_once_with("linear", None)
                 close()
                 submit("linear", "Keep this draft.", ())
@@ -171,13 +178,22 @@ class ShortcutTests(unittest.TestCase):
             self.assertFalse(self.calls(shortcut.capture))
         self.run_shortcuts(delayed_timer)
 
-    def test_holding_linear_shortcut_does_not_schedule_or_record(self):
+    def test_holding_linear_shortcut_records_once_and_does_not_open_a_window(self):
         def scenario():
+            self.tap(850)
             self.emit("Activated", 1000)
-            self.assertFalse(self.timers)
+            self.hold()
+            (released, stopping, _playback), recording = self.calls(shortcut.capture)[0]
+            self.assertIsInstance(recording.options["linear_jobs"], SimpleQueue)
+            self.assertFalse(released.is_set())
+            self.emit("Activated", 1250)
+            self.emit("Deactivated", 1275, name=shortcut.TYPING_SHORTCUT)
+            self.assertFalse(released.is_set())
             self.emit("Deactivated", 1300)
+            self.assertTrue(released.is_set())
+            self.assertFalse(stopping.is_set())
             self.tap(1400)
-            self.assertFalse(self.calls(shortcut.capture))
+            self.assertEqual(len(self.calls(shortcut.capture)), 1)
             self.open_request.assert_not_called()
         self.run_shortcuts(scenario)
 
@@ -257,6 +273,9 @@ class ShortcutTests(unittest.TestCase):
                     start_tab, _token, submit, close = self.open_request.call_args.args
                     self.assertEqual(start_tab, initial)
                     self.tap(1450, other)
+                    if other == shortcut.SHORTCUT:
+                        self.present.assert_not_called()
+                        self.tap(1600, other)
                     self.present.assert_called_once_with(final, None)
                     self.open_request.assert_called_once()
                     close()
@@ -283,6 +302,32 @@ class ShortcutTests(unittest.TestCase):
 
 
 class TypedDictationTests(unittest.TestCase):
+    def test_linear_capture_submits_the_transcript_to_the_normal_request_queue(self):
+        jobs, released, stopping = SimpleQueue(), Event(), Event()
+        released.set()
+        playback = Mock()
+        with (patch.object(shortcut, "hex_command", side_effect=[
+                {"capture": {"state": "idle"}}, {}, {"text": "Create the issue."}]) as command,
+              patch.object(shortcut, "focused_title", return_value="Original window"),
+              patch.object(shortcut, "progress_update") as progress):
+            shortcut.capture(released, stopping, playback, linear_jobs=jobs)
+        request = jobs.get_nowait()
+        self.assertEqual((request.transcript, request.title), ("Create the issue.", "Original window"))
+        progress.assert_called_once_with(request.issue_id, 1, 4, "Queued: Create the issue.", "active")
+        self.assertEqual(command.call_args.args, ("dictation", "stop", "--print"))
+        playback.type.assert_not_called()
+
+    def test_missing_release_cancels_a_recording_after_the_deadline(self):
+        jobs, stopping = SimpleQueue(), Event()
+        with (patch.object(shortcut.time, "monotonic", side_effect=[0, shortcut.RECORDING_LIMIT_SECONDS]),
+              patch.object(shortcut, "hex_command", side_effect=[{"capture": {"state": "idle"}}, {}, {}]) as command,
+              patch.object(shortcut, "focused_title", return_value=None),
+              patch.object(shortcut, "notify") as notify):
+            shortcut.capture(Mock(wait=Mock(return_value=False)), stopping, Mock(), linear_jobs=jobs)
+        self.assertEqual(command.call_args.args, ("dictation", "cancel"))
+        self.assertTrue(jobs.empty())
+        self.assertIn("limit", notify.call_args.args[1])
+
     def test_capture_types_the_processed_text_without_copying_or_filing_it(self):
         released, stopping = Event(), Event()
         released.set()
