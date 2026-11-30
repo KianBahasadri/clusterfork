@@ -26,8 +26,7 @@ ISSUE_FIELDS = """
     id identifier title url description priority estimate updatedAt
     state { id name type color } team { id } project { id }
 """
-ISSUE_BLOCKER_FIELDS = """
-    labels(first: 50) { nodes { name } }
+ISSUE_RELATIONS = """
     inverseRelations(first: 50) {
         nodes {
             type
@@ -35,6 +34,7 @@ ISSUE_BLOCKER_FIELDS = """
         }
     }
 """
+ISSUE_BLOCKER_FIELDS = "labels(first: 50) { nodes { name } }\n" + ISSUE_RELATIONS
 HISTORY_FIELDS = """
     history(first: 100) {
         nodes {
@@ -282,7 +282,7 @@ class Linear:
                         state { name type color position }
                         project { id name }
                         labels(first: 50) { nodes { name color } }
-                        """ + HISTORY_FIELDS + """
+                        """ + HISTORY_FIELDS + ISSUE_RELATIONS + """
                     }
                     pageInfo { endCursor hasNextPage }
                 }

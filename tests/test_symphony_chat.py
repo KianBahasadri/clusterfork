@@ -2585,7 +2585,7 @@ class ChatBrowserTests(unittest.TestCase):
 
     def test_plan_batch_preserves_draft_and_paused_plan_can_be_resumed(self):
         issue = self.issue("KIAN-50", plan="Implement", planHtml="<p>Implement</p>", planHash="a" * 64)
-        self.page.evaluate("""issue => {
+        self.page.evaluate("""({issue, candidates}) => {
           window.planRequests = [];
           window.fetch = async (path, options) => {
             const body = JSON.parse(options.body);
@@ -2594,7 +2594,7 @@ class ChatBrowserTests(unittest.TestCase):
               ? {message: {id: 4, role: "user", text: body.text, repo: "owner/a"}}
               : {approved: issue.identifier}};
           };
-          updateProjects([{id: issue.projectId, name: "Repo", repo: "owner/a", issues: [issue]}], true);
+          updateProjects([{id: issue.projectId, name: "Repo", repo: "owner/a", issues: [issue, ...candidates]}], true);
           selectProject(issue.projectId);
           messageField.value = "Leave this draft intact";
           insertMessage({id: 1, role: "user", text: "Propose a plan"});
@@ -2603,9 +2603,15 @@ class ChatBrowserTests(unittest.TestCase):
           }});
           insertMessage({id: 3, role: "assistant", text: "These affect the same files"});
           syncApproveButtons();
-        }""", issue)
+        }""", {"issue": issue, "candidates": [self.issue("KIAN-51"), self.issue("KIAN-52")]})
         button = self.page.locator("#pending-plan-actions .plan-batch-button")
         self.assertEqual(button.inner_text(), "Batch with KIAN-51, KIAN-52")
+        button.hover()
+        popup = self.page.locator("#plan-card-popup")
+        popup.wait_for(timeout=2000)
+        self.assertEqual(popup.locator(".issue-link").all_text_contents(), ["KIAN-51", "KIAN-52"])
+        self.page.mouse.move(0, 0)
+        popup.wait_for(state="detached", timeout=2000)
         button.click()
         self.page.wait_for_function("window.planRequests.length === 1", timeout=2000)
         posted = self.page.evaluate("window.planRequests[0]")

@@ -78,8 +78,10 @@ const imageTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const imageCount = 4;
 const imageBytes = 5 * 1024 * 1024;
 const imagesBytes = 10 * 1024 * 1024;
-const expandedPlans = new Set();
-const collapsedGroups = new Set();
+const ISSUE_DISCLOSURES_KEY = "symphony.issue-disclosures";
+const savedIssueDisclosures = loadIssueDisclosures();
+const expandedPlans = new Set(savedIssueDisclosures.plans);
+const collapsedGroups = new Set(savedIssueDisclosures.groups);
 const pendingPlans = new Set();
 const approvingPlans = new Set();
 const approvedPlans = new Set();
@@ -323,6 +325,7 @@ function openModal(dialog) {
     if (other !== dialog) closeModal(other, {immediate: true});
   }
   if (dialog.dataset) delete dialog.dataset.closing;
+  planCardPopup?.close();
   cancelElementMotion(dialog, ["transform", "opacity"]);
   if (!dialog.open) dialog.showModal?.();
   springAnimate(dialog, [
@@ -507,6 +510,24 @@ function loadCachedAppearance() {
     return {showTimestamps: Boolean(parsed?.showTimestamps), theme};
   } catch {
     return {showTimestamps: false, theme: "system"};
+  }
+}
+
+function loadIssueDisclosures() {
+  try {
+    const saved = JSON.parse(globalThis.localStorage?.getItem(ISSUE_DISCLOSURES_KEY) || "{}");
+    return {plans: Array.isArray(saved?.plans) ? saved.plans : [], groups: Array.isArray(saved?.groups) ? saved.groups : []};
+  } catch {
+    return {plans: [], groups: []};
+  }
+}
+
+function saveIssueDisclosures() {
+  try {
+    globalThis.localStorage?.setItem(ISSUE_DISCLOSURES_KEY,
+      JSON.stringify({plans: [...expandedPlans], groups: [...collapsedGroups]}));
+  } catch {
+    // Keep in-page state when browser storage is unavailable.
   }
 }
 
@@ -1197,6 +1218,13 @@ function renderIssue(issue, today, cardOnly = false) {
   if (issue.priority === 1) priority.dataset.tone = "danger";
   meta.append(priority, issueStagePill(issue));
   if (deadline) meta.append(deadline);
+  if (issue.blockedBy?.length && !["completed", "canceled", "duplicate"].includes(issue.state?.type)) {
+    const [first, ...others] = issue.blockedBy;
+    const pill = issuePill(`Blocked by ${first}${others.length ? ` +${others.length}` : ""}`,
+      `Blocked by ${issue.blockedBy.join(", ")}`);
+    pill.dataset.tone = "caution";
+    meta.append(pill);
+  }
   if (issue.estimate != null) meta.append(issuePill(String(issue.estimate), "Estimate " + issue.estimate, "triangle"));
   for (const label of issue.labels) {
     const pill = issuePill(label.name, label.name);
@@ -1273,6 +1301,7 @@ function renderIssue(issue, today, cardOnly = false) {
     bindBouncyDetails(plan, (opening) => {
       if (opening) expandedPlans.add(issue.identifier);
       else expandedPlans.delete(issue.identifier);
+      saveIssueDisclosures();
     });
     if (!task && (!issue.state?.type || issue.state.type === "backlog")) {
       if (issue.planHash) {
@@ -1365,6 +1394,7 @@ function planDispatchButtons(issue, planHash, key, recommendation, disabled = fa
 function batchPlanButton(issue, candidates, key) {
   const button = element("button", "Batch with " + candidates.join(", "), "plan-secondary-button plan-batch-button");
   button.type = "button";
+  bindPlanCardPopup(button, candidates);
   button.addEventListener("click", async () => {
     if (submittedBatches.has(key)) return;
     submittedBatches.add(key);
@@ -1381,21 +1411,23 @@ function batchPlanButton(issue, candidates, key) {
   return button;
 }
 
-function bindPlanCardPopup(button, issueId) {
+function bindPlanCardPopup(button, identifiers) {
   if (!globalThis.HTMLElement?.prototype.showPopover) return;
+  const issueIds = Array.isArray(identifiers) ? identifiers : [identifiers];
   const open = () => {
     if (button.disabled || planCardPopup?.anchor === button) return;
-    const issue = liveIssueIndex().get(issueId);
-    if (!issue || issue.state?.type !== "backlog") return;
+    const index = liveIssueIndex();
+    const issues = issueIds.map((id) => index.get(id)).filter((issue) => issue?.state?.type === "backlog");
+    if (!issues.length) return;
     planCardPopup?.close();
     const popup = element("div", "", "plan-card-popup");
     popup.id = "plan-card-popup";
     popup.setAttribute("popover", "auto");
     popup.setAttribute("role", "group");
-    popup.setAttribute("aria-label", "Backlog card for " + issueId);
+    popup.setAttribute("aria-label", issues.length === 1 ? "Backlog card for " + issues[0].identifier : "Batch candidates");
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    popup.append(renderIssue(issue, today, true));
+    popup.append(...issues.map((issue) => renderIssue(issue, today, true)));
     button.after(popup);
     popup.showPopover({source: button});
     button.setAttribute("aria-controls", popup.id);
@@ -1412,6 +1444,9 @@ function bindPlanCardPopup(button, issueId) {
     ], {duration: 240}, null, ["transform", "opacity"]);
     let closeTimer;
     const cancelClose = () => clearTimeout(closeTimer);
+    const closeOnScroll = (event) => {
+      if (!popup.contains(event.target)) close();
+    };
     const close = () => {
       if (planCardPopup?.node !== popup) return;
       cancelClose();
@@ -1419,7 +1454,7 @@ function bindPlanCardPopup(button, issueId) {
       button.removeEventListener("pointerleave", maybeClose);
       button.removeEventListener("blur", maybeClose);
       window.removeEventListener("resize", close);
-      chatLog.removeEventListener("scroll", close);
+      document.removeEventListener("scroll", closeOnScroll, true);
       button.removeAttribute("aria-controls");
       button.setAttribute("aria-expanded", "false");
       if (popup.matches(":popover-open")) popup.hidePopover();
@@ -1438,7 +1473,7 @@ function bindPlanCardPopup(button, issueId) {
     popup.addEventListener("focusout", maybeClose);
     popup.addEventListener("pointerenter", cancelClose);
     window.addEventListener("resize", close);
-    chatLog.addEventListener("scroll", close, {passive: true});
+    document.addEventListener("scroll", closeOnScroll, {capture: true, passive: true});
     popup.addEventListener("toggle", (event) => {
       if (event.newState === "closed") close();
     });
@@ -1913,6 +1948,7 @@ function renderIssueGroup(name, rows, today) {
   bindBouncyDetails(group, (opening) => {
     if (opening) collapsedGroups.delete(group.dataset.group);
     else collapsedGroups.add(group.dataset.group);
+    saveIssueDisclosures();
   });
   return group;
 }

@@ -49,8 +49,9 @@ right-hand Queue panel. Each side panel has an independent header control that
 collapses it to a compact rail on desktop or a header row on narrow screens,
 giving the reclaimed space to chat; either panel, both, or neither can be
 collapsed. The choice lasts for the page lifetime, including project switches,
-refreshes, and viewport changes, and resets on reload. Narrow screens stack the
-same panes.
+refreshes, and viewport changes, and resets on reload. Issue groups and
+per-issue plan disclosures remember their open state across reloads in the
+same browser. Narrow screens stack the same panes.
 
 Tasks enter the worker queue with unlimited concurrent coordinators (across
 repositories) and unlimited concurrent workers across repositories—strictly
@@ -108,9 +109,11 @@ issue to `Todo` and holds its dispatch across restarts. Use **Resume** on its
 queue card to release it, or move the issue out of `Todo` to clear the hold.
 When the coordinator finds closely
 related Backlog or Unsure issues in the same repository with the same Preview
-setting, **Batch with …** asks it to fold them into the primary plan and link
+setting, hovering or focusing **Batch with …** shows the candidate cards.
+Clicking asks the coordinator to fold them into the primary plan and link
 the absorbed issues as Linear duplicates. The revised plan awaits approval.
 
+Open cards show their unresolved blockers, with the full list on hover.
 Symphony keeps a shared cache of every mapped project's issues using a batched,
 paginated Linear query. It reconciles every 300 seconds, promptly after a
 successful local Linear write, and after a verified Issue or Project webhook.

@@ -177,6 +177,11 @@ class HistorySnapshotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_snapshot_cards_use_cached_history_per_issue_version(self):
         row = self.row()
+        row["inverseRelations"] = {"nodes": [
+            {"type": "blocks", "issue": {"identifier": "KIAN-51", "state": {"type": "started"}}},
+            {"type": "blocks", "issue": {"identifier": "KIAN-52", "state": {"type": "completed"}}},
+            {"type": "related", "issue": {"identifier": "KIAN-53", "state": {"type": "started"}}},
+        ]}
         self.app.linear.issues = AsyncMock(return_value=[row])
         self.app.linear.issue_history = AsyncMock(return_value={
             "entries": row["history"]["nodes"], "complete": True, "error": "",
@@ -187,6 +192,7 @@ class HistorySnapshotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(card["stage"]["startedAt"], "2026-01-01T01:00:00Z")
             self.assertEqual(card["stage"]["coverage"], "complete")
             self.assertEqual(card["estimate"], 8)
+            self.assertEqual(card["blockedBy"], ["KIAN-51"])
             revision = self.app.issue_revision
 
             await self.app.refresh_issue_snapshot()

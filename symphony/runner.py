@@ -473,7 +473,7 @@ def is_linear_task(row):
 
 
 def open_blockers(live):
-    """Return sorted identifiers of Linear `blockedBy` issues whose state is not completed."""
+    """Return sorted identifiers of open Linear blockers."""
     inverse = (live or {}).get("inverseRelations")
     nodes = inverse.get("nodes") if isinstance(inverse, dict) else (inverse if isinstance(inverse, list) else [])
     blockers = []
@@ -484,7 +484,7 @@ def open_blockers(live):
         if not isinstance(blocker, dict):
             continue
         state = blocker.get("state") or {}
-        if state.get("type") == "completed":
+        if state.get("type") in CLOSED_STATES:
             continue
         identifier = str(blocker.get("identifier") or blocker.get("id") or "").strip()
         if identifier and identifier not in blockers:

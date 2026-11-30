@@ -32,7 +32,7 @@ from .metrics import render_metrics
 from .preview import TASK_ID_RE, byte_range, open_video
 from .runner import (
     BusyError, DISPATCH_TIER_PREFIX, LAST_STOP_OUTCOME_KEY, PREVIEW_CLOSE_PHASES, Runner, STOPPED_PHASES,
-    is_linear_task, rules_state, shared_agents,
+    is_linear_task, open_blockers, rules_state, shared_agents,
 )
 from .services import (
     CLOSED_STATES, ISSUE_ID, CreatedIssueError, Linear, estimate_scale, has_preview_label, proposed_plan, with_plan,
@@ -253,6 +253,8 @@ def issue_summary(row, stage=None):
                "labels": row["labels"]["nodes"],
                "plan": plan, "planHash": hashlib.sha256(plan.encode()).hexdigest() if plan else "",
                "planHtml": markdown(plan)}
+    if (row.get("state") or {}).get("type") not in CLOSED_STATES:
+        summary["blockedBy"] = open_blockers(row)
     if stage is not None:
         summary["stage"] = stage
     return summary
