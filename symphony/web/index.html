@@ -153,6 +153,7 @@
       <div id="update-notice" class="notice" role="status" hidden>
         <span id="update-text"></span>
         <button id="update-action" type="button"></button>
+        <button id="update-permission" type="button" aria-pressed="false">Don't update</button>
         <div id="update-details" class="update-details" hidden></div>
         <p id="update-error" role="alert" hidden></p>
       </div>
@@ -291,6 +292,14 @@
           </label>
         </div>
         <p id="config-appearance-feedback" class="config-feedback muted" role="status"></p>
+      </section>
+      <section class="config-section" aria-labelledby="config-updates-heading">
+        <h2 id="config-updates-heading">Updates</h2>
+        <label class="config-toggle-row" for="config-auto-update">
+          <input id="config-auto-update" type="checkbox" disabled>
+          <span>Install Symphony updates automatically</span>
+        </label>
+        <p id="config-updates-feedback" class="config-feedback muted" role="status"></p>
       </section>
       <section class="config-section config-provider" aria-labelledby="config-opencode-heading">
         <h2 id="config-opencode-heading">OpenCode Go</h2>

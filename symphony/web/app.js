@@ -39,6 +39,7 @@ const configControlFeedback = byId("config-control-feedback");
 const configAppearanceTimestamps = byId("config-appearance-timestamps");
 const configAppearanceTheme = byId("config-appearance-theme");
 const configAppearanceFeedback = byId("config-appearance-feedback");
+const configAutoUpdate = byId("config-auto-update");
 const hardStopDialog = byId("hard-stop-dialog");
 const hardStopWorkList = byId("hard-stop-work-list");
 const hardStopCancel = byId("hard-stop-cancel");
@@ -759,6 +760,10 @@ function renderConfigProviders() {
   if (data?.appearance) applyAppearance(data.appearance);
   if (configAppearanceTimestamps) configAppearanceTimestamps.disabled = configPending;
   if (configAppearanceTheme) configAppearanceTheme.disabled = configPending;
+  if (configAutoUpdate) {
+    configAutoUpdate.checked = data?.autoUpdate !== false;
+    configAutoUpdate.disabled = !data || configPending;
+  }
   const openCode = data?.opencodeGo;
   if (!openCode) {
     configOpenCodeStatus.textContent = "Loading OpenCode Go status…";
@@ -3930,6 +3935,7 @@ function renderUpdateNotice() {
   const text = byId("update-text");
   const details = byId("update-details");
   const action = byId("update-action");
+  const permission = byId("update-permission");
   const error = byId("update-error");
   const visible = updateState.draining || updateState.updateAvailable || updateState.updateBuilding;
   notice.hidden = !visible;
@@ -3949,6 +3955,10 @@ function renderUpdateNotice() {
     : (updateState.updateBuilding
       ? "New Symphony version building…"
       : "New Symphony version available.");
+  const auto = updateState.autoUpdate !== false;
+  const allowed = updateState.updateAllowed !== false;
+  if (!allowed) text.textContent += " Updates are held.";
+  else if (!auto) text.textContent += " Manual update requested.";
   if (details) {
     const release = (updateState.updateAvailable || updateState.updateBuilding) ? updateState.update : null;
     const compareUrl = typeof release?.compareUrl === "string" && SAFE_COMPARE_URL.test(release.compareUrl)
@@ -3991,8 +4001,35 @@ function renderUpdateNotice() {
   }
   action.textContent = updateState.draining ? "Cancel" : (updateState.updateBuilding ? "Hold work" : "Update");
   action.disabled = updatePending;
+  if (permission) {
+    permission.textContent = auto ? "Don't update" : "Send update";
+    permission.setAttribute("aria-pressed", String(auto ? !allowed : allowed));
+    permission.disabled = updatePending;
+  }
   error.textContent = updateError;
   error.hidden = !updateError;
+}
+
+async function toggleUpdatePermission() {
+  if (updatePending) return;
+  updatePending = true;
+  updateError = "";
+  renderUpdateNotice();
+  try {
+    const result = await api("/api/drain", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({updateAllowed: updateState.updateAllowed === false}),
+    });
+    updateState = {...updateState, updateAllowed: result.updateAllowed, draining: result.draining};
+  } catch (error) {
+    updateError = error.message;
+  } finally {
+    updatePending = false;
+    renderUpdateNotice();
+    wakePoll();
+  }
 }
 
 async function toggleDrain() {
@@ -4008,7 +4045,7 @@ async function toggleDrain() {
       body: JSON.stringify({draining}),
     });
     if (draining && result.draining !== true) {
-      updateState = {updateAvailable: false, updateBuilding: false, updateState: "", draining: false, update: null};
+      updateState = {...updateState, updateAvailable: false, updateBuilding: false, updateState: "", draining: false, update: null};
     } else {
       updateState = {...updateState, draining: result.draining === true};
     }
@@ -4308,6 +4345,8 @@ async function poll() {
       updateState: typeof state.updateState === "string" ? state.updateState : "",
       draining: Boolean(state.draining),
       update: state.update || null,
+      autoUpdate: state.autoUpdate !== false,
+      updateAllowed: state.updateAllowed !== false,
     };
     if (choicesChanged || tasksChanged) renderCommands();
     showCoordinatorStatus();
@@ -4658,6 +4697,7 @@ byId("diagram-close").addEventListener("click", () => {
   clearDiagramPanel(true);
 });
 byId("update-action").addEventListener("click", toggleDrain);
+byId("update-permission")?.addEventListener("click", toggleUpdatePermission);
 byId("reload-action").addEventListener("click", triggerReload);
 byId("usage-notify-enable").addEventListener("click", async () => {
   const notifier = globalThis.Notification;
@@ -5167,6 +5207,10 @@ configAppearanceTimestamps?.addEventListener("change", () => {
 configAppearanceTheme?.addEventListener("change", () => {
   springPop(configAppearanceTheme, {scale: 1.03, duration: 220});
   saveAppearanceChange({theme: configAppearanceTheme.value});
+});
+configAutoUpdate?.addEventListener("change", () => {
+  mutateConfig({action: "set_auto_update", autoUpdate: configAutoUpdate.checked},
+    byId("config-updates-feedback"), "Update setting saved.");
 });
 
 byId("copy-context-btn")?.addEventListener("click", () => {

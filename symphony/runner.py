@@ -634,6 +634,9 @@ class Runner:
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)", values.items())
 
+    def auto_update_enabled(self):
+        return self.setting("auto_update") != "0"
+
     def held_plans(self):
         return [row["key"].removeprefix(PLAN_HOLD_PREFIX) for row in self.rows(
             "SELECT key FROM settings WHERE key GLOB ? ORDER BY key", (PLAN_HOLD_PREFIX + "*",),

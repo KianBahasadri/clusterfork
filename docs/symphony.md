@@ -515,7 +515,8 @@ kubectl -n symphony rollout status deployment/symphony-webhook
 limited to `get` and `patch` on `deployment/symphony`. When the published
 `ghcr.io/kianbahasadri/symphony:main` digest changes, the updater checks
 Symphony's internal read-only `/idle` endpoint on port 8081 and patches the
-deployment to the pinned `@sha256:...` digest once no coordinator turn, queued
+deployment to the pinned `@sha256:...` digest when an update is allowed and no
+coordinator turn, queued
 message, or active task (`working`, `publishing`, `ci`, `finishing`, plus
 `finish_failed` while draining) is running. If `deployment/symphony` has zero
 ready replicas while scaled up, the updater rolls forward even when `/idle` is
@@ -546,6 +547,13 @@ automatically if the build fails or no update remains pending (**Cancel**
 restores dispatch immediately; draining resets on restart). Browser tabs automatically
 reload when a newer server `version` is detected once the composer and modals
 are idle.
+
+**Config → Updates** controls automatic updates and is on by default. With
+automatic updates on, **Don't update** holds the pending release. With them
+off, **Send update** allows the pending release when Symphony is idle. Click
+the pressed button again to reverse the choice. Holding the release also
+resumes work if dispatch was held. The choice resets when the pending release
+clears or Symphony restarts.
 
 Kubernetes NetworkPolicy enforces default-deny in the namespace, allowing the
 Symphony pod DNS, public TCP 443 egress, Kubernetes API egress on

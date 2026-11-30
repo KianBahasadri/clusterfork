@@ -312,6 +312,7 @@ class Symphony:
         self.webhook_hits = deque()
         self.webhook_seen = {}
         self.updates = UpdateChecker()
+        self.update_override = None
         self.version = web_version()
 
     async def refresh_projects(self):
@@ -769,9 +770,11 @@ class Symphony:
             except (OSError, RuntimeError, TimeoutError, ValueError):
                 pass
             else:
-                if self.runner.draining and not self.updates.pending:
-                    self.runner.draining = False
-                    self.runner.wake.set()
+                if not self.updates.pending:
+                    self.update_override = None
+                    if self.runner.draining:
+                        self.runner.draining = False
+                        self.runner.wake.set()
             await asyncio.sleep(UPDATE_CHECK_SECONDS)
 
     async def set_draining(self, draining):
@@ -781,6 +784,24 @@ class Symphony:
         self.runner.draining = target
         self.runner.wake.set()
         return {"draining": self.runner.draining}
+
+    def update_allowed(self):
+        if self.update_override is not None:
+            return self.update_override
+        return self.runner.auto_update_enabled()
+
+    async def set_update_allowed(self, allowed):
+        if not self.updates.pending:
+            self.update_override = None
+            raise BusyError("There is no pending update.")
+        self.update_override = allowed if allowed != self.runner.auto_update_enabled() else None
+        if not allowed and self.runner.draining:
+            await self.set_draining(False)
+        return {"updateAllowed": allowed, "draining": self.runner.draining}
+
+    async def update_gate(self):
+        allowed = self.update_allowed()
+        return {"idle": allowed and await self.idle(), "updateAllowed": allowed}
 
     async def approve_plan(self, body):
         if (not isinstance(body, dict) or not isinstance(body.get("issue"), str)
@@ -1122,6 +1143,7 @@ class Symphony:
         return {
             "control": self.control_state(),
             "appearance": self.appearance_state(),
+            "autoUpdate": self.runner.auto_update_enabled(),
             "coordinatorSecrets": sorted(self.coordinator.coordinator_secrets),
             "customMcpServers": self.coordinator.custom_mcp_servers,
             "opencodeGo": {**self.runner.opencode_go_status(), "busy": self.runner.opencode_go_busy()},
@@ -1215,6 +1237,13 @@ class Symphony:
                 if theme not in {"system", "light", "dark"}:
                     raise ValueError("theme must be system, light, or dark.")
                 self.runner.save_setting("appearance_theme", theme)
+        elif action == "set_auto_update":
+            if set(body) != {"action", "autoUpdate"} or not isinstance(body["autoUpdate"], bool):
+                raise ValueError("Expected an autoUpdate boolean.")
+            self.runner.save_setting("auto_update", "1" if body["autoUpdate"] else "0")
+            self.update_override = None
+            if not body["autoUpdate"] and self.runner.draining:
+                await self.set_draining(False)
         else:
             raise ValueError("Unsupported config action.")
         return await self.config_state()
@@ -1388,6 +1417,8 @@ class Symphony:
             "updateBuilding": self.updates.building,
             "updateState": self.updates.state,
             "update": self.updates.details(),
+            "autoUpdate": self.runner.auto_update_enabled(),
+            "updateAllowed": self.update_allowed(),
             "draining": self.runner.draining,
             "control": self.control_state(tasks=tasks),
             "version": self.version,
@@ -2004,10 +2035,14 @@ class Handler(BaseHTTPRequestHandler):
             except (UnicodeDecodeError, json.JSONDecodeError):
                 raise ValueError("Invalid JSON request.") from None
             if self.path == "/api/drain":
-                if (not isinstance(body, dict) or set(body) != {"draining"}
-                        or not isinstance(body["draining"], bool)):
-                    raise ValueError("Expected a draining boolean.")
-                self.json_response(self.run_async(self.server.app.set_draining(body["draining"])))
+                if not isinstance(body, dict) or len(body) != 1 or not isinstance(next(iter(body.values())), bool):
+                    raise ValueError("Expected a draining or updateAllowed boolean.")
+                if "draining" in body:
+                    self.json_response(self.run_async(self.server.app.set_draining(body["draining"])))
+                elif "updateAllowed" in body:
+                    self.json_response(self.run_async(self.server.app.set_update_allowed(body["updateAllowed"])))
+                else:
+                    raise ValueError("Expected a draining or updateAllowed boolean.")
                 return
             if self.path == "/api/config":
                 self.json_response(self.run_async(self.server.app.update_config(body)))
@@ -2053,10 +2088,9 @@ class IdleHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         content_type = "application/json; charset=utf-8"
         if path == "/idle":
-            future = asyncio.run_coroutine_threadsafe(self.server.app.idle(), self.server.loop)
+            future = asyncio.run_coroutine_threadsafe(self.server.app.update_gate(), self.server.loop)
             try:
-                idle = future.result(timeout=5)
-                body, status = json.dumps({"idle": idle}).encode(), 200
+                body, status = json.dumps(future.result(timeout=5)).encode(), 200
             except RequestTimeout:
                 future.cancel()
                 body, status = b'{"error":"Unavailable."}', 503

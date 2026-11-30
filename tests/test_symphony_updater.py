@@ -335,16 +335,44 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         status, body = await asyncio.to_thread(fetch, "/idle")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"idle": True})
+        self.assertEqual(body, {"idle": True, "updateAllowed": True})
 
         self.app.busy_repos.add("owner/repo")
         status, body = await asyncio.to_thread(fetch, "/idle")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"idle": False})
+        self.assertEqual(body, {"idle": False, "updateAllowed": True})
 
         with self.assertRaises(HTTPError) as ctx:
             await asyncio.to_thread(fetch, "/api/state")
         self.assertEqual(ctx.exception.code, 404)
+
+    async def test_auto_update_and_pending_override_gate_the_updater(self):
+        from types import SimpleNamespace
+
+        self.app.updates = SimpleNamespace(pending=True)
+        self.assertTrue((await self.app.config_state())["autoUpdate"])
+        self.assertEqual(await self.app.set_draining(True), {"draining": True})
+        self.assertEqual(await self.app.set_update_allowed(False), {"updateAllowed": False, "draining": False})
+        self.assertTrue(await self.app.idle())
+        self.assertEqual(await self.app.update_gate(), {"idle": False, "updateAllowed": False})
+        await self.app.set_update_allowed(True)
+        self.assertEqual(await self.app.update_gate(), {"idle": True, "updateAllowed": True})
+
+        saved = await self.app.update_config({"action": "set_auto_update", "autoUpdate": False})
+        self.assertFalse(saved["autoUpdate"])
+        reloaded = Runner(self.root, None)
+        self.addCleanup(reloaded.db.close)
+        self.assertFalse(reloaded.auto_update_enabled())
+        self.assertFalse((await self.app.update_gate())["idle"])
+        await self.app.set_update_allowed(True)
+        self.app.busy_repos.add("owner/repo")
+        self.assertEqual(await self.app.update_gate(), {"idle": False, "updateAllowed": True})
+        await self.app.set_update_allowed(False)
+        self.app.busy_repos.clear()
+        self.assertFalse((await self.app.update_gate())["idle"])
+        self.app.updates.pending = False
+        with self.assertRaises(BusyError):
+            await self.app.set_update_allowed(True)
 
     async def test_background_update_check_recovers_after_failure(self):
         calls = []
