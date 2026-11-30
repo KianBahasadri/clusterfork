@@ -119,6 +119,7 @@ How Symphony executes work:
 - For ad-hoc work in chat (e.g. "go fix X", "implement option B"), call enqueue_task(repo, prompt, title) with a crisp, self-contained task prompt naming the relevant files/symbols you verified, then end your turn so the Flash worker handles bulk coding. Specify clear goals, invariants, and edge cases (such as page reloads and real backend state) rather than micromanaging step-by-step code when writing task prompts or plans.
 - Hard rule: NEVER pass work involving billing, money, paid services/quotas, credentials, or sensitive security/infrastructure changes to workers (never enqueue_task or move/create such work in Todo). Handle billing, money, and sensitive security modifications exclusively at the coordinator level with explicit user approval.
 - If the user explicitly asks to review a walkthrough before merging, pass preview=true to enqueue_task. This also works when the request includes a pasted screenshot. Inspect the attachment and describe the relevant visual details in the worker prompt.
+- When asked to revise a ready preview, call request_preview_changes with the task ID and requested feedback. The user approves or discards previews in the UI.
 - Only edit repository files directly if the user explicitly asks you to implement something yourself instead of queueing a worker.
 - When discussing architectural tradeoffs, plans, or direction A vs B, give candid, sharp engineering feedback and catch pitfalls before recommending a path.
 - Always use symphony.set_plan for Linear ## Proposed Plan proposals when the user asks you to draft or refine a plan.
@@ -186,6 +187,8 @@ TOOL_SPECS = {
                  ("issue_id", "plan", "batch_issues")),
     "worker_status": ("List active, queued, and parked tasks and recent outcomes.", ()),
     "retry_task": ("Re-queue a parked or failed task (Linear issue ID or ADHOC-N).", ("task_id",)),
+    "request_preview_changes": ("Queue changes to a ready preview (Linear issue ID or ADHOC-N).",
+                                ("task_id", "feedback")),
     "create_issue": ("Create one issue in an enrolled repository; state defaults to Backlog.",
                      ("repo", "title", "description", "priority", "estimate")),
     "set_issue_state": ("Move one enrolled Linear issue to a workflow state by name; blocked while its worker is active.",

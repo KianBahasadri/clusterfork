@@ -727,6 +727,14 @@ class Symphony:
             return {"tasks": self.runner.status(), "stats": self.runner.stats()}
         if name == "retry_task":
             return self.runner.retry(args["task_id"])
+        if name == "request_preview_changes":
+            task_id = args["task_id"]
+            if not TASK_ID_RE.fullmatch(task_id):
+                raise ValueError("Enter a valid task ID.")
+            preview = self.preview_details(task_id)
+            if preview is None:
+                raise BusyError("This task has no preview ready for feedback.")
+            return self.runner.preview_action(task_id, preview["revision"], "feedback", args["feedback"])
         if name in {"list_repo_buttons", "set_repo_button", "delete_repo_button", "render_diagram"}:
             target_repo = args["repo"].strip().lower()
             if target_repo not in await self.refresh_projects():

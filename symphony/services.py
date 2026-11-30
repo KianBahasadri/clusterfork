@@ -151,7 +151,9 @@ def plan_bounds(description):
 
 
 def has_preview_label(issue):
-    return any(label.get("name") == "Preview" for label in (issue.get("labels") or {}).get("nodes", ()))
+    labels = issue.get("labels") or []
+    return any(label.get("name") == "Preview" for label in
+               (labels.get("nodes", ()) if isinstance(labels, dict) else labels))
 
 
 def proposed_plan(description):
@@ -279,7 +281,7 @@ class Linear:
                         updatedAt completedAt canceledAt
                         state { name type color position }
                         project { id name }
-                        labels(first: 10) { nodes { name color } }
+                        labels(first: 50) { nodes { name color } }
                         """ + HISTORY_FIELDS + """
                     }
                     pageInfo { endCursor hasNextPage }

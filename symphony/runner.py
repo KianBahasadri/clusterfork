@@ -1603,6 +1603,7 @@ class Runner:
         live_todos = {}
         live_started = {}
         closed_issues = set()
+        preview_issues = set()
         for project in snapshot:
             repo = project.get("repo") or ""
             project_id = project.get("id") or ""
@@ -1610,6 +1611,8 @@ class Runner:
                 state = issue.get("state") or {}
                 if state.get("type") in CLOSED_STATES:
                     closed_issues.add(issue["identifier"])
+                elif has_preview_label(issue):
+                    preview_issues.add(issue["identifier"])
                 if not repo or not project_id:
                     continue
                 if state.get("type") == "started":
@@ -1625,6 +1628,10 @@ class Runner:
         queued_new = []
         now = time.time()
         with self.db:
+            self.db.executemany(
+                "UPDATE tasks SET preview=1 WHERE issue=? AND phase IN ('working','publishing') AND revision IS NULL",
+                ((identifier,) for identifier in preview_issues),
+            )
             held = set(self.held_plans())
             existing = {
                 row["issue"]: row
@@ -2219,6 +2226,28 @@ class Runner:
             return
         await self.publish(issue, approved_preview=True)
 
+    async def record_late_preview(self, issue, tree):
+        row = self.task(issue)
+        cwd, artifacts = self.worktree(issue), self.artifacts(issue)
+        env = self.opencode_auth_env()
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(WORKER_CONFIG)
+        model = os.environ.get("SYMPHONY_WORKER_MODEL", WORKER_MODEL)
+        prompt = (f"Record a walkthrough for the already verified changes for {issue}. "
+                  "Keep all repository changes exactly as they are. Use temporary files outside the worktree. "
+                  "Do not push or change Linear.\n"
+                  f"Task context:\n{redact(row['plan'])}\n{preview_direction(row, artifacts)}")
+        args = ["opencode", "run", "--standalone", "--auto", "--format", "json", "--model", model, prompt]
+        async with asyncio.timeout(180):
+            with (artifacts / "worker.log").open("ab") as log:
+                await self.run_opencode(issue, args, cwd, env, log)
+            if (artifacts / "blocked.txt").exists():
+                raise RuntimeError(read_small(artifacts / "blocked.txt", 4000).strip() or "Preview recording was blocked.")
+            await git(cwd, "add", "-A")
+            if await git(cwd, "write-tree") != tree:
+                raise RuntimeError("Recording the preview changed the verified worktree. Review the parked changes.")
+            self.validate_walkthrough(issue)
+        await self.publish_preview(issue)
+
     def start_preview_cleanup(self):
         for row in self.rows("SELECT issue FROM tasks WHERE phase='preview_cleanup'"):
             issue = row["issue"]
@@ -2323,6 +2352,12 @@ class Runner:
                     cwd, "commit-tree", tree, "-p", base, "-m", f"{issue} {row['title']}",
                 )
                 workflows = await ci_workflows(cwd, base, revision)
+                if not approved_preview and is_linear_task(row):
+                    live = await self.linear.issue(issue)
+                    if self.task(issue)["preview"] or has_preview_label(live):
+                        self.change(issue, preview=1, event="Preview label added. Recording the verified changes.")
+                        self.close_execution(publication, detail="Direct publication deferred for preview review.")
+                        return await self.record_late_preview(issue, tree)
                 self.change(issue, revision=revision, tree=tree, workflows=json.dumps(workflows))
                 try:
                     await git(cwd, "push", "origin", f"{revision}:refs/heads/main")

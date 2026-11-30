@@ -422,7 +422,9 @@ recover automatically.
 ### Visual previews
 
 Use `/preview <prompt>` in chat or apply the exact `Preview` label to a Linear
-issue before dispatch from `Todo`. To use a pasted screenshot, ask the coordinator
+issue. If the label arrives during a run, Symphony records a walkthrough of
+the verified worktree before publishing a preview. It checks Linear again
+just before a direct push. To use a pasted screenshot, ask the coordinator
 to make the change and show you a walkthrough before merging. The coordinator
 can pass `preview: true` to `enqueue_task`. Symphony runs targeted `checks.sh`
 with a 60-second timeout when present and asks the worker to record a 5–15 second
@@ -439,7 +441,8 @@ up auto-updates. Watch in chat or use **Open preview** on the issue card to jump
 to the walkthrough in the issue modal's Execution tab. Ad hoc previews have an
 **Open preview** shortcut above the composer that also opens collapsed sessions.
 **Request changes** queues a fresh worker turn on the preview branch and
-replaces the walkthrough.
+replaces the walkthrough. You can also give the coordinator preview feedback
+in chat.
 **Approve & merge** queues the reviewed commit for rebase, optional checks, a
 squash push to `main`, and GitHub Actions. Symphony deletes the preview branch
 after verification, then marks the Linear issue `Done`. After a conflict or CI

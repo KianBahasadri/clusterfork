@@ -3457,6 +3457,57 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         (artifacts / PENDING_VIDEO).write_bytes(WEBM_HEADER + (cwd / "verified.txt").read_bytes())
         (artifacts / "checks.sh").write_text("test -s verified.txt\n")
 
+    async def test_preview_label_added_during_run_routes_verified_changes_to_review(self):
+        for from_refresh in (False, True):
+            issue = ISSUE if not from_refresh else "KIAN-2"
+            self.linear.state = {"name": "Todo", "type": "unstarted"}
+            self.queue_linear_todo(issue)
+            original = self.git(self.remote, "rev-parse", "main")
+
+            async def opencode(_issue, args, cwd, _env, _log):
+                live = await self.linear.issue(issue)
+                if "already verified changes" in args[-1]:
+                    self.assertEqual((cwd / "verified.txt").read_text(), "Verified work\n")
+                    (self.runner.artifacts(issue) / PENDING_VIDEO).write_bytes(WEBM_HEADER + b"fixture")
+                else:
+                    self.assertNotIn("record_video_dir", args[-1])
+                    (cwd / "verified.txt").write_text("Verified work\n")
+                    if from_refresh:
+                        self.runner.sync_todo_issues([{"id": "project", "repo": REPO, "issues": [
+                            {"identifier": issue, "state": {"type": "started"}, "labels": [{"name": "Preview"}]}]}])
+                        self.assertTrue(self.runner.task(issue)["preview"])
+                    else:
+                        live["labels"] = {"nodes": [{"name": "Preview"}]}
+
+            with patch.object(self.runner, "run_opencode", side_effect=opencode) as worker:
+                self.assertEqual(await self.runner.dispatch_queued(), [issue])
+                await self.phase("preview", issue=issue)
+                self.assertEqual(worker.await_count, 2)
+            self.assertEqual(self.git(self.remote, "rev-parse", "main"), original)
+            self.assertEqual(self.git(self.remote, "show", f"symphony/preview-{issue}:verified.txt"), "Verified work")
+            self.assertTrue(self.runner.task(issue)["preview"])
+
+    async def test_coordinator_queues_only_preview_feedback_for_linear_and_adhoc_tasks(self):
+        app = self.app()
+        self.queue_linear_todo()
+        adhoc = self.runner.enqueue_adhoc(REPO, "Preview", preview=True)["issue"]
+        for issue in (ISSUE, adhoc):
+            args = {"task_id": issue, "feedback": "Make the menu wider"}
+            with self.assertRaises(BusyError):
+                await app.tool("request_preview_changes", args)
+            self.runner.change(issue, phase="preview", preview=1, preview_revision="a" * 40)
+            for feedback in ("  ", "x" * 25_000):
+                with self.assertRaises(ValueError):
+                    await app.tool("request_preview_changes", {**args, "feedback": feedback})
+            for action in ("approve", "discard"):
+                with self.assertRaises(ValueError):
+                    await app.tool("request_preview_changes", {**args, "action": action})
+                with self.assertRaisesRegex(ValueError, "Unknown tool"):
+                    await app.tool(f"{action}_preview", args)
+            self.assertEqual(await app.tool("request_preview_changes", args),
+                             {"issue": issue, "phase": "preview_queued"})
+            self.assertEqual(self.runner.task(issue)["preview_feedback"], args["feedback"])
+
     async def test_preview_iteration_persists_releases_lock_and_approves_via_rebase_and_ci(self):
         app = self.app()
         app.repos = {REPO: [{"id": "project", "name": "Fixture"}]}
