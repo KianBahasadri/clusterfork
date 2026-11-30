@@ -34,7 +34,7 @@ class InstallerConvergenceTests(unittest.TestCase):
         self.home.mkdir()
         self.repo = self.root / "repo"
         shutil.copytree(ROOT, self.repo, ignore=shutil.ignore_patterns(
-            ".git", ".env", "__pycache__", ".pytest_cache", ".codeview", ".notify-relay.sock"))
+            ".git", ".env", ".previews", "__pycache__", ".pytest_cache", ".codeview", ".notify-relay.sock"))
         (self.repo / ".env").write_text("CONTEXT7_API_KEY=fixture-context7\nPIXELLAB_API_KEY=fixture-pixellab\n")
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("ROTATE_", "OCC_")) and key not in INPUTS}
@@ -74,6 +74,21 @@ class InstallerConvergenceTests(unittest.TestCase):
             files[str(path.relative_to(self.home))] = (stat.S_IMODE(state.st_mode), value,
                                                         state.st_mtime_ns if timestamps else None)
         return files
+
+    def test_installer_reports_erased_absent_and_installed_paths_without_secrets(self):
+        self.put(".codex/AGENTS.md", "fixture-private-credential")
+        first = self.install().stdout
+        for status, path in (("erased", "~/.codex/AGENTS.md"), ("absent", "~/.claude/CLAUDE.md"),
+                             ("created", "~/.codex/config.toml"), ("created", "~/.codex/skills"),
+                             ("created", "~/.codex/clusterfork-statusline.toml"),
+                             ("created", "~/.config/clusterfork/.env")):
+            self.assertIn(f"  {status:<10} {path}\n", first)
+        self.put(".codex/config.toml", 'model = "fixture-private-credential"')
+        second = self.install().stdout
+        for status, path in (("absent", "~/.codex/AGENTS.md"), ("updated", "~/.codex/config.toml"),
+                             ("unchanged", "~/.codex/skills"),
+                             ("unchanged", "~/.codex/clusterfork-statusline.toml")):
+            self.assertIn(f"  {status:<10} {path}\n", second)
 
     def test_reinstall_converges_all_agents_and_alternate_roots_and_is_idempotent(self):
         runtime_files = (

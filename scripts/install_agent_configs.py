@@ -48,7 +48,7 @@ def check_path(home, path, kind, *, writable=True):
 
 def write_file(path, content, mode):
     if path.exists() and path.read_bytes() == content and stat.S_IMODE(path.stat().st_mode) == mode:
-        return
+        return False
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
@@ -59,6 +59,7 @@ def write_file(path, content, mode):
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
+    return True
 
 
 def remove(path):
@@ -193,6 +194,9 @@ def install(repo):
                 if not project.is_symlink() and project.is_dir():
                     reset(project, names)
 
+    def report(status, path):
+        print(f"  {status:<10} ~/{path.relative_to(home)}")
+
     for relative in ("shell", "bin", "notify", "scripts/codeview"):
         plan_tree(home, root / relative, read_tree(repo / relative), files, directories, drops)
     for relative in ("bash_profile.sh", "bell.mp3", "scripts/rotate_auth.py", "scripts/rotate_usage.py",
@@ -264,7 +268,8 @@ def install(repo):
     shared_status = home / ".local/share/clusterfork-auth/codex/statusline.config.toml"
     status_bytes = (statusline / "codex/statusline.config.toml").read_bytes()
     check_path(home, shared_status, "file", writable=False)
-    if shared_status.parent.exists() and not os.access(shared_status.parent, os.W_OK):
+    shared_read_only = shared_status.parent.exists() and not os.access(shared_status.parent, os.W_OK)
+    if shared_read_only:
         if not shared_status.is_file() or shared_status.read_bytes() != status_bytes:
             raise ValueError("install the canonical Codex statusline on the shared auth store's writable host first")
     else:
@@ -350,28 +355,39 @@ def install(repo):
     for path in sorted(links):
         check_path(home, path, "drop" if path == occ / "skills" else "link")
 
+    print("\n  Cleanup")
     for path in sorted(drops):
         if path.is_symlink() or path.exists():
             remove(path)
-            print(f"  reset  ~/{path.relative_to(home)}")
+            report("erased", path)
+        else:
+            report("absent", path)
+    print("\n  Directories")
     for path in sorted(directories):
+        existed = path.is_dir()
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if stat.S_IMODE(path.stat().st_mode) != 0o700:
+        changed = stat.S_IMODE(path.stat().st_mode) != 0o700
+        if changed:
             path.chmod(0o700)
+        report(("updated" if changed else "unchanged") if existed else "created", path)
+    print("\n  Files")
+    if shared_read_only:
+        report("unchanged", shared_status)
     for path, (content, mode) in sorted(files.items()):
-        write_file(path, content, mode)
-        if path.parent not in directories:
-            print(f"  install  ~/{path.relative_to(home)}")
+        existed = path.exists()
+        changed = write_file(path, content, mode)
+        report(("updated" if existed else "created") if changed else "unchanged", path)
+    print("\n  Links")
     for path, target in sorted(links.items()):
         relative = os.path.relpath(target, path.parent)
         if not path.is_symlink() or os.readlink(path) != relative:
+            existed = path.is_symlink() or path.exists()
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             remove(path)
             path.symlink_to(relative)
-        print(f"  install  ~/{path.relative_to(home)}")
-    for path in sorted(directory for directory in directories
-                       if directory.name == "skills" or directory.parent not in directories):
-        print(f"  install  ~/{path.relative_to(home)}")
+            report("updated" if existed else "created", path)
+        else:
+            report("unchanged", path)
 
 
 if __name__ == "__main__":

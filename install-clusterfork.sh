@@ -265,10 +265,12 @@ timeout 45s python3 -B "$REPO_DIR/scripts/install_agent_configs.py" "$REPO_DIR"
 # and skip if the source line is already present so re-running is idempotent.
 SOURCE_LINE="source \"\$HOME${LOCAL_ENV_DEST#"$HOME"}\""
 if [[ -f "$BASHRC" ]] && grep -qxF "$SOURCE_LINE" "$BASHRC"; then
-  step "bashrc" "already sourced"
+  step "unchanged" "$BASHRC"
 else
+  bashrc_status=created
+  [[ ! -e "$BASHRC" ]] || bashrc_status=updated
   printf '\n# clusterfork\n%s\n' "$SOURCE_LINE" >> "$BASHRC"
-  step "bashrc" "$BASHRC"
+  step "$bashrc_status" "$BASHRC"
 fi
 
 # Shared auth link repair depends on pre-existing home-directory state, so it

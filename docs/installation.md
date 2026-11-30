@@ -110,8 +110,10 @@ Cloud sign-in (`gcp`). Command Code retains its selected auth provider and
 initialization flags. Auth repair and notification runtime state follow the
 [auth rotation](auth-rotation.md#installer-repair) and [notification](notifications.md) rules.
 
-The installer adds its source line to `~/.bashrc` when needed. It checks the
-agent destinations before replacing them and prints managed paths and roster
-names without secret values. Individual rendered files are replaced atomically.
+The installer adds its source line to `~/.bashrc` when needed. Its cleanup
+output shows every reset path it checked and whether it was erased or absent.
+The install output reports each managed directory, file and link as created,
+updated or unchanged. Output shows paths and roster names without secret
+values. Individual rendered files are replaced atomically.
 If a later step fails after earlier work succeeded, fix the reported path and
 rerun the installer.
