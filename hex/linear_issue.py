@@ -28,6 +28,7 @@ from linear_images import EXTENSIONS
 
 WORKSPACE = Path(__file__).resolve().parent
 DOTENV = Path.home() / ".config/clusterfork/.env"
+HEX_SETTINGS = Path.home() / ".local/share/hex/settings.json"
 ISSUE_METADATA_POLICY = """Every Symphony Linear issue, including agent-created and follow-up issues,
 must have an explicit priority (1 Urgent, 2 High, 3 Normal, or 4 Low) and an
 estimate from its team's configured estimate scale. No priority (0) and a
@@ -336,7 +337,32 @@ def recent_context(exclude_id="", now=None):
     return "\n".join(lines)
 
 
-def prompt_for(dictation, *, dry_run=False, image_paths=(), recent=None):
+def vocabulary_hints():
+    try:
+        entries = json.loads(HEX_SETTINGS.read_text(encoding="utf-8")).get("vocabulary", [])
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if not isinstance(entries, list):
+        return ""
+    aliases, terms = [], []
+    for entry in entries:
+        if isinstance(entry, str) and entry.strip():
+            terms.append(entry.strip())
+        elif isinstance(entry, dict) and isinstance(entry.get("term"), str) and entry["term"].strip():
+            term = entry["term"].strip()
+            sounds = [item.strip() for item in (entry.get("sounds_like") or ())
+                      if isinstance(item, str) and item.strip()]
+            if sounds:
+                aliases.append(f"- {term} (may be transcribed as: {', '.join(sounds)})")
+            else:
+                terms.append(term)
+    lines = list(aliases)
+    if terms:
+        lines.append(f"- Terms: {', '.join(terms)}")
+    return "\n".join(lines)
+
+
+def prompt_for(dictation, *, dry_run=False, image_paths=(), recent=None, vocabulary=None):
     lines = [ISSUE_METADATA_POLICY, f"Local date: {date.today().isoformat()}",
              f"Hex request: {dictation.issue_id}", f"Preview only: {str(dry_run).lower()}",
              f"Foreground window: {' '.join((dictation.title or 'unknown').split())}",
@@ -352,6 +378,13 @@ def prompt_for(dictation, *, dry_run=False, image_paths=(), recent=None):
             "\nRecent prior Hex requests (background reference context only; "
             "do not re-create or re-edit them unless explicitly asked):",
             recent_lines,
+        ]
+    vocab_lines = vocabulary_hints() if vocabulary is None else vocabulary
+    if vocab_lines:
+        lines += [
+            "\nHex vocabulary (spelling and speech-to-text reference only; "
+            "use only when context clearly shows the speaker meant that term):",
+            vocab_lines,
         ]
     lines += ["\nLoad the current projects, their summaries and descriptions through Linear MCP before choosing a project.",
               "Use the project catalog already in this session when continuing a reply, refreshing it if needed.",

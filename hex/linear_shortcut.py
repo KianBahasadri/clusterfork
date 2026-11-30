@@ -192,7 +192,7 @@ def capture(released, stopping, playback, *, linear_jobs=None):
                 title = on_main_thread(focused_title)
             except TypingError:
                 title = None
-        hex_command("dictation", "start")
+        hex_command("dictation", "start", *(() if linear_jobs is None else ("--raw",)))
         submitted = False
         deadline = time.monotonic() + RECORDING_LIMIT_SECONDS
         try:

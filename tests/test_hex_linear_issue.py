@@ -46,6 +46,7 @@ class LinearDictationTests(unittest.TestCase):
         credential = Path(state) / "credentials.env"
         credential.write_text('LINEAR_API_KEY="fixture-linear-key"\n')
         self.enterContext(patch.object(issue, "DOTENV", credential))
+        self.enterContext(patch.object(issue, "HEX_SETTINGS", Path(state) / "hex-settings.json"))
         self.attempts = Path(state) / "hex/linear/runs"
         self.server = issue.OpenCodeServer(
             "http://127.0.0.1:4321", "fixture-server-password", Mock(poll=Mock(return_value=None)),
@@ -629,6 +630,31 @@ class LinearInstructionsTests(unittest.TestCase):
         self.assertIn("different due\n  dates, projects, statuses, or priorities, split them into separate issues", instructions)
         self.assertIn("create both\n  issues and link them with `blocks` / `blockedBy` rather than collapsing them", instructions)
         self.assertIn("verify that every distinct issue, update, and due date requested", instructions)
+
+    def test_instructions_handle_raw_voice_transcripts_with_vocabulary_hints(self):
+        instructions = (ROOT / "hex/linear-agent.md").read_text()
+        self.assertIn("raw voice transcript straight from speech", instructions)
+        self.assertIn("`Hex vocabulary` hints to resolve phonetic mishearings", instructions)
+
+    def test_prompt_includes_hex_vocabulary_hints_when_available(self):
+        with TemporaryDirectory() as directory:
+            settings = Path(directory) / "settings.json"
+            with patch.object(issue, "HEX_SETTINGS", settings):
+                self.assertEqual(issue.vocabulary_hints(), "")
+                self.assertNotIn("Hex vocabulary", issue.prompt_for(DICTATION, recent=""))
+                settings.write_text(json.dumps({
+                    "vocabulary": [
+                        {"term": "guaranine", "sounds_like": ["gurney", "burning"]},
+                        {"term": "Kobo Clara"},
+                        "Tailscale",
+                        {"term": "   "},
+                        123,
+                    ]
+                }))
+                prompt = issue.prompt_for(DICTATION, recent="")
+        self.assertIn("Hex vocabulary (spelling and speech-to-text reference only;", prompt)
+        self.assertIn("- guaranine (may be transcribed as: gurney, burning)", prompt)
+        self.assertIn("- Terms: Kobo Clara, Tailscale", prompt)
 
 
 if __name__ == "__main__":

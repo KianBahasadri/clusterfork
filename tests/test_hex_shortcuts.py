@@ -314,7 +314,8 @@ class TypedDictationTests(unittest.TestCase):
         request = jobs.get_nowait()
         self.assertEqual((request.transcript, request.title), ("Create the issue.", "Original window"))
         progress.assert_called_once_with(request.issue_id, 1, 4, "Create the issue.", "active")
-        self.assertEqual(command.call_args.args, ("dictation", "stop", "--print"))
+        self.assertEqual([call.args for call in command.call_args_list],
+                         [("status",), ("dictation", "start", "--raw"), ("dictation", "stop", "--print")])
         playback.type.assert_not_called()
 
     def test_missing_release_cancels_a_recording_after_the_deadline(self):

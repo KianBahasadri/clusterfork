@@ -221,11 +221,16 @@ failed, unauthenticated or disabled Linear server produces a specific
 notification and attempt diagnostic instead of sending the request. The private
 server is stopped after success, failure or timeout. Text and image replies use
 GTK 4 (`hex/linear_reply.py`). Both hold gestures use the running Hex instance
-and its selected transcription model (`hex dictation start`, followed after
-release by `hex dictation stop --print`).
+and its selected transcription model: holding numpad `/` runs
+`hex dictation start --raw` followed after release by
+`hex dictation stop --print` so the Linear assistant receives the raw
+speech-to-text transcript directly without an intermediate rewrite pass, while
+holding numpad `9` uses `hex dictation start` so Typing keeps Hex's Output
+rewrite.
 
 The helper sends the request text, foreground-window hint, local date,
-optional project hint, image metadata, bounded recent requests, and follow-up
+optional project hint, image metadata, bounded recent requests, Hex vocabulary
+spelling/phonetic hints from `~/.local/share/hex/settings.json`, and follow-up
 answers. OpenCode Go runs
 `deepseek-v4.1-flash#max` in an archived session with `hex/linear-agent.md` as
 its instructions. The workspace plugin removes the skill loader; this bot uses
