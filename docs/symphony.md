@@ -93,13 +93,15 @@ recreating the issue.
 Planning in Backlog remains optional. A round arrow on an unstarted Backlog card
 asks the coordinator for a proposed plan in chat while preserving the composer
 draft. When `set_plan` saves a `## Proposed Plan` section, Symphony posts a
-proposal entry in chat with a one-click `Accept plan for <issue-id>` button,
-repeats the button below the latest chat message for unapproved Backlog
+proposal entry in chat with controls to accept and dispatch to Tier 1 Flash,
+Tier 2 Hydrogen, or the coordinator. The coordinator can highlight its
+recommended target. Symphony repeats the controls for unapproved Backlog
 proposals from the current turn (clearing it once accepted, moved out of
-Backlog, or followed by a newer user turn), and shows the same label inside
+Backlog, or followed by a newer user turn), and shows the same controls inside
 unstarted Backlog cards' `Proposed plan` dropdown, backed by same-origin
-`POST /api/approve` with live `planHash` verification, which moves the issue
-straight to Linear `Todo` for automatic Flash dispatch. Hover or focus the
+`POST /api/approve` with live `planHash` verification. Worker assignments
+move to `Todo`. Coordinator assignments move to `In Progress` and queue an
+implementation turn in that repository's chat. Hover or focus the Tier 1
 accept button in chat to open the same card shown in Backlog. The popup closes
 when chat scrolls or the issue details open. **Accept plan and pause** moves the
 issue to `Todo` and holds its dispatch across restarts. Use **Resume** on its
@@ -354,9 +356,11 @@ shorter than four characters are excluded from masking.
 
 ## 2-tier workers, auto-escalation, and shipping
 
-1. **Tier 1 (Flash):** Every queued Linear `Todo` or `ADHOC-N` task starts on
+1. **Tier 1 (Flash):** Queued Linear `Todo` and `ADHOC-N` tasks default to
    OpenCode Go (`opencode-go/deepseek-v4.1-flash#max`) in a fresh Git worktree
-   reset to `origin/main` with a 30-minute safety timeout. Workers receive
+   reset to `origin/main`. Both worker tiers have 30 minutes by default,
+   45 minutes for 3-point issues, and 60 minutes for issues estimated at
+   5 points or more. Workers receive
    Context7 (`https://mcp.context7.com/mcp`) and Exa (`https://mcp.exa.ai/mcp`)
    remote MCP servers via `OPENCODE_CONFIG_CONTENT`, while built-in `websearch`,
    `git push`, `gh pr create`, and subagents are denied. Worker environments
@@ -364,12 +368,14 @@ shorter than four characters are excluded from masking.
    internal Symphony bridge token variables. Targeted verification in
    `runs/<id>/checks.sh` is optional (run when present; omitted cleanly when no
    local checks apply).
-2. **Tier 2 (Auto-Escalation to Hydrogen):** If Flash fails (`timeout`,
-   `check_failed`, `worker_error`, or `blocked`), Symphony cold-resets the
+2. **Tier 2 (Hydrogen):** An explicit Tier-2 assignment starts Hydrogen
+   directly. If Flash reports `check_failed`, `worker_error`, or `blocked`, Symphony cold-resets the
    worktree to `origin/main`, builds a compact failure receipt (`git diff --stat`
    + redacted `worker.log` tail + trigger), and runs one fresh headless
-   `agy --model gemini-4-hydrogen-high` worker (30-minute timeout, secrets
-   stripped). Two guards protect quota:
+   `agy --model gemini-4-hydrogen-high` worker with secrets stripped. A Flash
+   timeout parks the task and sends the coordinator its failure receipt and
+   saved WIP details. The coordinator can explicitly retry on either tier with
+   updated instructions. Two guards protect automatic escalation quota:
    - If Antigravity is signed out, has an active usage error, or a current 5-hour
      or weekly quota window has at most 20% remaining, auto-escalation is skipped
      and the task parks with the quota reason. The reserve check ignores quota

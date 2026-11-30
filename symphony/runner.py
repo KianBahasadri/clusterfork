@@ -66,6 +66,8 @@ MANUAL_PAUSE_KEY = "manual_pause"
 MANUAL_PAUSE_MODES = {"", "paused", "hard_stopped"}
 LAST_STOP_OUTCOME_KEY = "last_stop_outcome"
 PLAN_HOLD_PREFIX = "plan_hold:"
+DISPATCH_TIER_PREFIX = "dispatch_tier:"
+RETRY_DIRECTION_PREFIX = "retry_direction:"
 
 
 class BusyError(RuntimeError):
@@ -86,7 +88,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     tier TEXT NOT NULL DEFAULT '', escalated INTEGER NOT NULL DEFAULT 0,
     trigger TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
     priority INTEGER NOT NULL DEFAULT 2, preview INTEGER NOT NULL DEFAULT 0,
-    preview_revision TEXT NOT NULL DEFAULT '', preview_feedback TEXT
+    preview_revision TEXT NOT NULL DEFAULT '', preview_feedback TEXT, estimate REAL
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, issue TEXT NOT NULL, detail TEXT NOT NULL,
@@ -241,7 +243,17 @@ Task:
 """
 
 
+def worker_timeout_seconds(estimate):
+    if estimate is not None and estimate >= 5:
+        return 60 * 60
+    if estimate == 3:
+        return 45 * 60
+    return FLASH_TIMEOUT_SECONDS
+
+
 def escalation_prompt(row, artifacts, receipt):
+    if not receipt:
+        return worker_prompt(row, artifacts)
     base = "the existing preview branch" if row.get("preview_feedback") else "origin/main"
     return f"""Implement {row['issue']} ({redact(row['title'])}) in this clean Git worktree reset to {base}.
 Read and follow the repository's AGENTS.md. Do not push, change Linear, or open a pull request.
@@ -562,6 +574,7 @@ class Runner:
                 ("preview", "INTEGER NOT NULL DEFAULT 0"),
                 ("preview_revision", "TEXT NOT NULL DEFAULT ''"),
                 ("preview_feedback", "TEXT"),
+                ("estimate", "REAL"),
             ):
                 if col not in task_cols:
                     self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
@@ -1624,7 +1637,7 @@ class Runner:
                     if not plan:
                         plan = title
                     priority = issue.get("priority") or 4
-                    live_todos[identifier] = (project_id, repo, title, plan, priority)
+                    live_todos[identifier] = (project_id, repo, title, plan, priority, issue.get("estimate"))
         queued_new = []
         now = time.time()
         with self.db:
@@ -1637,13 +1650,13 @@ class Runner:
                 row["issue"]: row
                 for row in self.db.execute("SELECT issue, project, repo, phase, preview, attempts FROM tasks")
             }
-            for identifier, (project_id, repo, title, plan, priority) in live_todos.items():
+            for identifier, (project_id, repo, title, plan, priority, estimate) in live_todos.items():
                 current = existing.get(identifier)
                 if current is None:
                     self.db.execute(
-                        """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, updated)
-                           VALUES (?,?,?,?,?,'queued',?,?)""",
-                        (identifier, project_id, repo, title, plan, priority, now),
+                        """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, estimate, updated)
+                           VALUES (?,?,?,?,?,'queued',?,?,?)""",
+                        (identifier, project_id, repo, title, plan, priority, estimate, now),
                     )
                     queued_new.append(identifier)
                 elif current["phase"] == "done":
@@ -1653,15 +1666,15 @@ class Runner:
                            SET project=?, repo=?, title=?, plan=?, phase='queued',
                                tier='', escalated=0, trigger='', branch='', detail=NULL,
                                preview=0, preview_revision='', preview_feedback=NULL,
-                               priority=?, updated=?
+                               priority=?, estimate=?, updated=?
                            WHERE issue=?""",
-                        (project_id, repo, title, plan, priority, now, identifier),
+                        (project_id, repo, title, plan, priority, estimate, now, identifier),
                     )
                     queued_new.append(identifier)
                 elif current["phase"] == "queued":
                     self.db.execute(
-                        "UPDATE tasks SET project=?, repo=?, title=?, priority=? WHERE issue=?",
-                        (project_id, repo, title, priority, identifier),
+                        "UPDATE tasks SET project=?, repo=?, title=?, priority=?, estimate=? WHERE issue=?",
+                        (project_id, repo, title, priority, estimate, identifier),
                     )
             for identifier, row in existing.items():
                 if row["phase"] != "queued" or not row["project"] or identifier in live_todos:
@@ -1716,10 +1729,12 @@ class Runner:
             self.issue_job(issue, self.retire_preview(issue))
         return {"issue": issue, "phase": phase}
 
-    def retry(self, issue):
+    def retry(self, issue, tier="tier1", direction=""):
         task_id = (issue or "").strip().upper()
         if not TASK_ID_RE.fullmatch(task_id):
             raise ValueError("Enter a valid task ID (e.g. KIAN-123 or ADHOC-1).")
+        if tier not in {"tier1", "tier2"} or len(direction.strip()) > 12_000:
+            raise ValueError("Choose tier1 or tier2 and supply at most 12,000 characters of direction.")
         row = self.task(task_id)
         if row["phase"] == "finish_failed":
             self.change(task_id, phase="finishing", detail=None)
@@ -1727,14 +1742,15 @@ class Runner:
             return {"issue": task_id, "phase": "finishing"}
         if row["phase"] not in {"parked", "blocked"}:
             raise ValueError(f"{task_id} is {row['phase']}, not parked.")
+        self.save_settings({DISPATCH_TIER_PREFIX + task_id: tier, RETRY_DIRECTION_PREFIX + task_id: direction.strip()})
         self.change(
             task_id,
-            event="Re-queued for Flash worker.",
+            event=f"Re-queued for {'Tier-2 Hydrogen' if tier == 'tier2' else 'Flash'} worker.",
             phase="queued",
             tier="",
             escalated=0,
             trigger="",
-            branch="",
+            branch=row["branch"] if row["trigger"] == "timeout" and row["tier"] == "flash" else "",
             detail=None,
             check_exit=None,
             supersede=True,
@@ -1769,13 +1785,15 @@ class Runner:
             if not follow_up and issue in held:
                 continue
             approving = follow_up and row["preview_feedback"] is None
-            if not approving and not has_key:
+            tier2 = self.setting(DISPATCH_TIER_PREFIX + issue) == "tier2"
+            if not approving and not (self.escalator if tier2 else has_key):
                 continue
             if repo in claimed_repos or self._repo_busy(repo):
                 continue
             full_plan = row["plan"]
             title = row["title"]
             preview = row["preview"]
+            estimate = row["estimate"]
             if is_linear_task(row):
                 try:
                     live = await self.linear.issue(issue)
@@ -1806,7 +1824,8 @@ class Runner:
                     desc = (live.get("description") or "").strip()
                     title = (live.get("title") or title).strip()
                     full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
-                    preview = bool(row["preview_revision"]) or has_preview_label(live)
+                    preview = bool(row["preview"] or row["preview_revision"]) or has_preview_label(live)
+                estimate = live.get("estimate", estimate)
                 if not follow_up and todo:
                     try:
                         await self.linear.set_state(issue, "In Progress", "started")
@@ -1828,23 +1847,30 @@ class Runner:
                     dispatched.append(issue)
                     continue
                 attempt = current[0]["attempts"] + 1
+                direction = self.setting(RETRY_DIRECTION_PREFIX + issue)
+                if direction:
+                    full_plan += f"\n\nRetry direction:\n{direction}"
                 self.change(
                     issue,
-                    event="Started Tier-1 worker (deepseek-v4.1-flash).",
+                    event=(f"Started Tier-2 worker ({ESCALATION_MODEL})." if tier2
+                           else "Started Tier-1 worker (deepseek-v4.1-flash)."),
                     phase="working",
-                    tier="flash",
+                    tier="agy" if tier2 else "flash",
                     escalated=0,
                     trigger="",
-                    branch="",
                     title=title,
                     plan=full_plan,
                     preview=preview,
+                    estimate=estimate,
                     attempts=attempt,
                     check_exit=None,
                     tree=None,
                     detail=None,
                     supersede=True,
                 )
+                with self.db:
+                    self.db.execute("DELETE FROM settings WHERE key IN (?, ?)",
+                                    (DISPATCH_TIER_PREFIX + issue, RETRY_DIRECTION_PREFIX + issue))
                 claimed_repos.add(repo)
             self.issue_job(issue, self.run_worker(issue))
             dispatched.append(issue)
@@ -1888,13 +1914,15 @@ class Runner:
 
     async def _failure_receipt(self, worktree, base, log_path, trigger, reason):
         diff_stat = ""
-        with suppress(RuntimeError, OSError):
+        with suppress(RuntimeError, OSError, TimeoutError):
             await git(worktree, "add", "-A")
             diff_stat = (await git(worktree, "diff", "--cached", "--stat", base)).strip()
         log_tail = ""
         if log_path.is_file():
             with suppress(OSError):
-                raw = log_path.read_bytes()[-6000:]
+                with log_path.open("rb") as stream:
+                    stream.seek(max(0, log_path.stat().st_size - 6000))
+                    raw = stream.read(6000)
                 log_tail = redact(raw.decode("utf-8", errors="replace")).strip()[-3500:]
         parts = [f"Trigger: {trigger}", f"Reason: {reason}"]
         if diff_stat:
@@ -1903,15 +1931,15 @@ class Runner:
             parts.append(f"Tail of worker.log:\n{log_tail}")
         return "\n\n".join(parts)
 
-    async def _reset_worktree_clean(self, repo_path, worktree, issue, repo=None, preview_revision=""):
+    async def _reset_worktree_clean(self, repo_path, worktree, issue, repo=None, preview_revision="", parked_branch=""):
         lock = self.cloning.setdefault(repo or str(repo_path), asyncio.Lock())
         async with lock:
-            if preview_revision:
-                branch = f"symphony/preview-{issue}"
+            if parked_branch or preview_revision:
+                branch = parked_branch or f"symphony/preview-{issue}"
                 ref = f"refs/remotes/origin/{branch}"
                 await git(repo_path, "fetch", "origin", f"+refs/heads/{branch}:{ref}")
                 head = await git(repo_path, "rev-parse", ref)
-                if head != preview_revision:
+                if not parked_branch and head != preview_revision:
                     raise RuntimeError(f"The remote preview branch changed: {branch}.")
                 base = await git(repo_path, "rev-parse", f"{head}^")
             else:
@@ -1949,8 +1977,9 @@ class Runner:
                         "commit-tree", tree, "-p", row["base"],
                         "-m", f"WIP {issue} {row['title']}",
                     )
-                    branch = f"symphony/parked-{issue}"
-                    await git(worktree, "push", "-f", "origin", f"{wip_rev}:refs/heads/{branch}")
+                    target = f"symphony/parked-{issue}"
+                    await git(worktree, "push", "-f", "origin", f"{wip_rev}:refs/heads/{target}")
+                    branch = target
                     pushed_branch = True
         if pushed_branch and worktree.exists():
             with suppress(RuntimeError, OSError):
@@ -1974,6 +2003,9 @@ class Runner:
         # Feedback stays on the reviewed branch. Other retries start on current main,
         # while the previous preview revision remains the lease for replacing the ref.
         start_revision = row["preview_revision"] if row["preview_feedback"] else ""
+        if row["tier"] == "agy":
+            return await self.run_tier_two(issue, start_revision)
+        timeout = worker_timeout_seconds(row["estimate"])
         worktree, artifacts = self.worktree(issue), self.artifacts(issue)
         log_path = artifacts / "worker.log"
         attempt_id = self.record_execution(
@@ -1989,7 +2021,7 @@ class Runner:
             self.mark_attempt_notes_ready(issue, attempt_id)
             repo_path = await self.checkout(row["repo"])
             base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=start_revision)
+                                                    preview_revision=start_revision, parked_branch=row["branch"])
             self.change(issue, base=base, revision=None, workflows=None)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
             await self.park(issue, str(error))
@@ -2009,7 +2041,7 @@ class Runner:
         try:
             with log_path.open("ab") as log:
                 log.write(f"\n--- tier 1 flash (attempt {row['attempts']}) ---\n".encode())
-                async with asyncio.timeout(FLASH_TIMEOUT_SECONDS):
+                async with asyncio.timeout(timeout):
                     await self.run_opencode(issue, args + [worker_prompt(row, artifacts)], worktree, env, log)
                     self.close_execution_kind(issue, "worker", detail="Tier-1 Flash worker exited.")
                     if (artifacts / "blocked.txt").exists():
@@ -2026,7 +2058,7 @@ class Runner:
         except TimeoutError:
             self.close_execution_kind(issue, "worker", detail="Tier-1 Flash timed out.")
             trigger = "timeout"
-            reason = f"Flash worker exceeded its {FLASH_TIMEOUT_SECONDS // 60}-minute timeout."
+            reason = f"Flash worker exceeded its {timeout / 60:g}-minute timeout."
         except (RuntimeError, OSError, ValueError) as error:
             self.close_execution_kind(issue, "worker", detail=str(error))
             provider_paused = bool(self.setting("paused"))
@@ -2045,11 +2077,25 @@ class Runner:
                 await self.publish(issue)
             return
 
+        if trigger == "timeout":
+            receipt = await self._failure_receipt(worktree, base, log_path, trigger, reason)
+            notes = ""
+            with suppress(OSError, UnicodeError, RuntimeError):
+                notes = redact(read_small(artifacts / "notes.md", NOTES_BYTES).strip())
+            await self.park(issue, reason, trigger=trigger)
+            branch = self.task(issue)["branch"]
+            saved_work = f"WIP branch: {branch}." if branch else "Check the parked task for any local worktree."
+            self.change(issue, notify=True, event=(
+                f"Flash timed out. {saved_work} Review the failure, then advise whether to retry with updated "
+                "direction on Tier 1, fix the blocker first, or explicitly dispatch Tier 2. "
+                "Use retry_task with the selected tier when asked.\n\n" + receipt
+                + (f"\n\nWorker notes:\n{notes[:3500]}" if notes else "")))
+            return
+
         if provider_paused:
             await self.park(issue, f"Paused on OpenCode Go provider error: {reason}", trigger=trigger)
             return
 
-        # --- Tier 2: Auto-Escalation to Antigravity (gemini-4-hydrogen-high, 20m cap) ---
         if self.escalator is None:
             await self.park(issue, f"Flash failed ({trigger}): {reason}", trigger=trigger)
             return
@@ -2064,28 +2110,37 @@ class Runner:
             return
 
         receipt = await self._failure_receipt(worktree, base, log_path, trigger, reason)
-        esc_attempt = self.task(issue)["attempts"] + 1
+        await self.run_tier_two(issue, start_revision, trigger, receipt)
+
+    async def run_tier_two(self, issue, start_revision, trigger="", receipt=""):
+        row = self.task(issue)
+        worktree, artifacts = self.worktree(issue), self.artifacts(issue)
+        log_path = artifacts / "worker.log"
+        env = self.opencode_auth_env()
+        timeout = worker_timeout_seconds(row["estimate"])
+        esc_attempt = row["attempts"] + bool(trigger)
         esc_attempt_id = self.record_execution(
-            issue, "attempt", detail=f"Tier-2 Antigravity escalation started ({trigger}).",
+            issue, "attempt", detail="Tier-2 Antigravity worker started.",
             data={"attempt": esc_attempt, "tier": "agy", "trigger": trigger, "notesReady": False},
         )
         self.change(
             issue,
-            event=f"Flash failed ({trigger}). Auto-escalating to {ESCALATION_MODEL}.",
+            event=f"Flash failed ({trigger}). Auto-escalating to {ESCALATION_MODEL}." if trigger else None,
             tier="agy",
-            escalated=1,
+            escalated=bool(trigger),
             trigger=trigger,
             attempts=esc_attempt,
             check_exit=None,
         )
         try:
+            artifacts.mkdir(parents=True, exist_ok=True)
             for name in ("checks.sh", "blocked.txt", "notes.md", PENDING_VIDEO):
                 (artifacts / name).unlink(missing_ok=True)
             self.mark_attempt_notes_ready(issue, esc_attempt_id)
             repo_path = await self.checkout(row["repo"])
             base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=start_revision)
-            self.change(issue, base=base)
+                                                    preview_revision=start_revision, parked_branch=row["branch"])
+            self.change(issue, base=base, revision=None, workflows=None)
             self.open_execution(issue, "worker", detail=f"Tier-2 escalation ({ESCALATION_MODEL}) started.",
                                 data={"attempt": esc_attempt, "attemptId": esc_attempt_id, "tier": "agy"})
             with log_path.open("ab") as log:
@@ -2093,7 +2148,7 @@ class Runner:
                 await self.escalator.run_escalation_worker(
                     issue, row["repo"],
                     escalation_prompt(self.task(issue), artifacts, receipt),
-                    worktree, log, timeout=ESCALATION_TIMEOUT_SECONDS,
+                    worktree, log, timeout=timeout,
                 )
                 self.close_execution_kind(issue, "worker", detail="Tier-2 escalation exited.")
                 if (artifacts / "blocked.txt").exists():
@@ -2109,7 +2164,7 @@ class Runner:
             self.finish_attempt(issue, esc_attempt_id, detail="Tier-2 escalation timed out.")
             await self.park(
                 issue,
-                f"Escalation ({ESCALATION_MODEL}) exceeded its {ESCALATION_TIMEOUT_SECONDS // 60}-minute timeout.",
+                f"Tier-2 worker ({ESCALATION_MODEL}) exceeded its {timeout / 60:g}-minute timeout.",
                 trigger=trigger,
             )
             return

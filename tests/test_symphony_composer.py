@@ -643,13 +643,13 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         res = json.loads(run.stdout)
         self.assertEqual(res["before"], [
             {"text": "Superseded", "disabled": True, "state": "superseded"},
-            {"text": "Accept plan for KIAN-1", "disabled": False, "state": "active"},
+            {"text": "Accept plan for KIAN-1 · Tier 1", "disabled": False, "state": "active"},
         ])
         self.assertEqual(res["after"], [
             {"text": "Approved", "disabled": True, "state": "approved"},
             {"text": "Approved", "disabled": True, "state": "approved"},
         ])
-        self.assertEqual(res["approved"], [{"issue": "KIAN-1", "planHash": "2" * 64}])
+        self.assertEqual(res["approved"], [{"issue": "KIAN-1", "planHash": "2" * 64, "dispatchTarget": "tier1"}])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_pending_plan_actions_follow_latest_planning_turn(self):
@@ -747,10 +747,10 @@ const inlineLabels = () => doc.getElementById("messages").querySelectorAll(".pla
         self.assertEqual(res["proposalLast"], {"hidden": True, "labels": []})
         self.assertEqual(res["sameTurn"], {
             "hidden": False,
-            "labels": ["Accept plan for KIAN-1", "Accept plan for KIAN-2"],
+            "labels": ["Accept plan for KIAN-1 · Tier 1", "Accept plan for KIAN-2 · Tier 1"],
         })
-        self.assertEqual(res["nextTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1"]})
-        self.assertEqual(res["inline"], ["Superseded", "Accept plan for KIAN-2", "Accept plan for KIAN-1"])
+        self.assertEqual(res["nextTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1 · Tier 1"]})
+        self.assertEqual(res["inline"], ["Superseded", "Accept plan for KIAN-2 · Tier 1", "Accept plan for KIAN-1 · Tier 1"])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for JavaScript checks.")
     def test_pending_plan_actions_approve_shared_state_and_clear_on_reset(self):
@@ -867,17 +867,17 @@ const inlineLabels = () => doc.getElementById("messages").querySelectorAll(".pla
         self.assertEqual(run.returncode, 0, run.stderr)
         res = json.loads(run.stdout)
         self.assertEqual(res["before"], {
-            "pending": {"hidden": False, "children": 1, "labels": ["Accept plan for KIAN-1"]},
-            "inline": ["Superseded", "Accept plan for KIAN-1"],
+            "pending": {"hidden": False, "children": 1, "labels": ["Accept plan for KIAN-1 · Tier 1"]},
+            "inline": ["Superseded", "Accept plan for KIAN-1 · Tier 1"],
         })
         self.assertEqual(res["after"], {
             "pending": {"hidden": True, "children": 0, "labels": []},
             "inline": ["Approved", "Approved"],
-            "approved": [{"issue": "KIAN-1", "planHash": "2" * 64}],
+            "approved": [{"issue": "KIAN-1", "planHash": "2" * 64, "dispatchTarget": "tier1"}],
             "pendingPlanKey": "",
         })
         self.assertEqual(res["beforeReset"], {
-            "hidden": False, "children": 1, "labels": ["Accept plan for KIAN-7"],
+            "hidden": False, "children": 1, "labels": ["Accept plan for KIAN-7 · Tier 1"],
         })
         self.assertEqual(res["afterReset"], {
             "pending": {"hidden": True, "children": 0, "labels": []},
@@ -1013,10 +1013,10 @@ console.log(JSON.stringify({activeInTurn, whileQueued, duringNextTurnStream, aft
         run = subprocess.run(["node", "-e", probe, str(panes), str(app)], text=True, capture_output=True, check=False, timeout=15)
         self.assertEqual(run.returncode, 0, run.stderr)
         res = json.loads(run.stdout)
-        self.assertEqual(res["activeInTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1197"]})
+        self.assertEqual(res["activeInTurn"], {"hidden": False, "labels": ["Accept plan for KIAN-1197 · Tier 1"]})
         self.assertEqual(res["whileQueued"], {"hidden": True, "labels": []})
         self.assertEqual(res["duringNextTurnStream"], {"hidden": True, "labels": []})
-        self.assertEqual(res["afterNextPlan"], {"hidden": False, "labels": ["Accept plan for KIAN-1209"]})
+        self.assertEqual(res["afterNextPlan"], {"hidden": False, "labels": ["Accept plan for KIAN-1209 · Tier 1"]})
         self.assertEqual(res["afterReload"], {
             "pending": {"hidden": True, "labels": []},
             "inline": [

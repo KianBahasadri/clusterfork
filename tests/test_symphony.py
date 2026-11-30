@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from email.message import Message
 import hashlib
@@ -3145,6 +3144,34 @@ else:
         set_state.assert_awaited_once_with(ISSUE, "Todo", "unstarted")
         coord_respond.assert_not_awaited()
 
+    async def test_coordinator_plan_recommendation_and_explicit_dispatch(self):
+        app = self.app()
+        app.linear = self.linear
+        app.repos[REPO] = [{"id": "project", "name": "Fixture"}]
+        issue = await self.linear.issue(ISSUE)
+        issue["id"] = "lin-101"
+        issue["state"] = {"name": "Backlog", "type": "backlog"}
+
+        async def update(_id, *, description):
+            issue["description"] = description
+            return issue
+
+        with (patch.object(app, "refresh_projects", AsyncMock(return_value=app.repos)),
+              patch.object(self.linear, "update", AsyncMock(side_effect=update), create=True)):
+            await app.tool("set_plan", {"issue_id": ISSUE, "plan": "Check the permissions.",
+                                        "dispatch_target": "coordinator"})
+            meta = (await app.state(0, project="project"))["messages"][-1]["meta"]
+            self.assertEqual(meta["dispatchTarget"], "coordinator")
+            result = await app.approve_plan({"issue": ISSUE, "planHash": meta["planHash"],
+                                             "dispatchTarget": "coordinator"})
+        self.assertEqual(result["dispatchTarget"], "coordinator")
+        self.assertEqual(self.linear.state_calls[-1], (ISSUE, "In Progress", "started"))
+        self.assertEqual(await self.runner.dispatch_queued(), [])
+        with patch.object(app, "respond", AsyncMock()) as respond:
+            await asyncio.wait_for(app._drain_repo(REPO), 3)
+        self.assertIn("Check the permissions.", respond.await_args.args[1])
+        self.assertEqual(respond.await_args.args[2], (ISSUE,))
+
     async def test_set_plan_validates_and_records_batch_candidates(self):
         app = self.app()
         schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == "set_plan")
@@ -3827,15 +3854,11 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         for index, (env_patch, expected_trigger) in enumerate([
             ({"FIXTURE_CHECKS_FAIL": "1", "FIXTURE_DIRTY_FILE": "1"}, "check_failed"),
             ({"FIXTURE_BLOCK": "Need deeper reasoning", "FIXTURE_DIRTY_FILE": "1"}, "blocked"),
-            ({"FIXTURE_FLASH_SLEEP": "5"}, "timeout"),
         ], start=1):
             with self.subTest(trigger=expected_trigger):
                 task_id = f"ADHOC-{index}"
                 self.runner.enqueue_adhoc(REPO, f"Task {index}")
-                timeout_patch = (patch("symphony.runner.FLASH_TIMEOUT_SECONDS", 0.25)
-                                 if expected_trigger == "timeout" else nullcontext())
-                with timeout_patch, \
-                     patch.dict(os.environ, env_patch), \
+                with patch.dict(os.environ, env_patch), \
                      patch("symphony.runner.ci_runs", AsyncMock(return_value=[
                          {"path": ".github/workflows/test.yml", "status": "completed", "conclusion": "success"}])):
                     await self.runner.dispatch_queued()
@@ -3853,12 +3876,64 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 
         # Verify worker escalation agy call used ESCALATION_MODEL and stripped secrets.
         calls = [json.loads(line) for line in (self.root / "agy-calls.jsonl").read_text().splitlines()]
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)
         for call_rec in calls:
             self.assertEqual(call_rec["args"][call_rec["args"].index("--model") + 1], ESCALATION_MODEL)
             self.assertFalse(call_rec["github"])
             self.assertFalse(call_rec["linear"])
             self.assertFalse(call_rec["internal"])
+
+    async def test_flash_timeout_parks_wip_and_hands_back_without_escalating(self):
+        app = self.app()
+        self.runner.enqueue_adhoc(REPO, "Slow task")
+        self.runner.escalator = Mock()
+        with patch("symphony.runner.FLASH_TIMEOUT_SECONDS", 0.5), patch.dict(os.environ, {"FIXTURE_FLASH_SLEEP": "5"}):
+            await self.runner.dispatch_queued()
+            await self.phase("parked", issue="ADHOC-1")
+        parked = self.runner.task("ADHOC-1")
+        self.assertEqual((parked["tier"], parked["trigger"], parked["attempts"]), ("flash", "timeout", 1))
+        self.assertEqual(self.git(self.remote, "show", "symphony/parked-ADHOC-1:flash-dirty.txt"), "dirty-from-flash")
+        self.runner.escalator.run_escalation_worker.assert_not_called()
+        event, = self.runner.rows("SELECT detail FROM events WHERE delivered=0 AND issue='ADHOC-1'")
+        self.assertIn("explicitly dispatch Tier 2", event["detail"])
+        self.assertIn("flash-dirty.txt", event["detail"])
+        with patch.object(app, "respond", AsyncMock()) as respond:
+            self.runner.wake.set()
+            pump = asyncio.create_task(app.pump())
+            try:
+                async with asyncio.timeout(3):
+                    while not respond.await_count:
+                        await asyncio.sleep(.01)
+                self.assertEqual(respond.await_args.args[0], REPO)
+                self.assertIn("WIP branch: symphony/parked-ADHOC-1", respond.await_args.args[1])
+            finally:
+                pump.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(pump, 3)
+
+    async def test_worker_timeout_uses_linear_estimate(self):
+        from symphony.runner import worker_timeout_seconds
+
+        self.assertEqual([worker_timeout_seconds(size) for size in (None, 1, 2, 3, 5, 8)],
+                         [1800, 1800, 1800, 2700, 3600, 3600])
+        self.queue_linear_todo()
+        (await self.linear.issue(ISSUE))["estimate"] = 5
+        with patch.object(self.runner, "run_worker", AsyncMock()):
+            self.assertEqual(await self.runner.dispatch_queued(), [ISSUE])
+        self.assertEqual(self.runner.task(ISSUE)["estimate"], 5)
+
+    async def test_explicit_tier_two_retry_skips_flash(self):
+        app = self.app()
+        self.runner.enqueue_adhoc(REPO, "Parked task")
+        self.runner.change("ADHOC-1", phase="parked")
+        self.runner.escalator = Mock(run_escalation_worker=AsyncMock())
+        await app.tool("retry_task", {"task_id": "ADHOC-1", "tier": "tier2", "direction": "Use the new API"})
+        with patch.object(self.runner, "run_opencode", AsyncMock()) as flash:
+            self.assertEqual(await self.runner.dispatch_queued(), ["ADHOC-1"])
+            await self.phase("done", issue="ADHOC-1")
+            flash.assert_not_awaited()
+        self.assertIn("Use the new API", self.runner.escalator.run_escalation_worker.await_args.args[2])
+        self.assertEqual(self.runner.task("ADHOC-1")["escalated"], 0)
 
     async def test_both_tiers_failing_pushes_parked_branch_and_unblocks_next_queued_task(self):
         self.seed_agy_token()

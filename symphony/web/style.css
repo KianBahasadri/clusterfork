@@ -512,6 +512,7 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   font: 500 14px/1 var(--ui);
 }
 .plan-secondary-button:disabled, .queued-remove-button:disabled { opacity: .45; cursor: not-allowed; }
+.plan-recommended { border-color: var(--action-primary); }
 .plan-card-popup {
   position: fixed;
   inset: auto;

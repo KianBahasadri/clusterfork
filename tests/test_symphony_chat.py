@@ -2539,9 +2539,9 @@ class ChatBrowserTests(unittest.TestCase):
         inline_btns = self.page.locator("#messages .plan-accept-button")
         self.assertEqual(inline_btns.nth(0).text_content(), "Superseded")
         self.assertTrue(inline_btns.nth(0).is_disabled())
-        self.assertEqual(inline_btns.nth(1).text_content(), "Accept plan for KIAN-50")
-        self.assertEqual(self.page.locator("#backlog .plan-accept-button").text_content(), "Accept plan for KIAN-50")
-        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50")
+        self.assertEqual(inline_btns.nth(1).text_content(), "Accept plan for KIAN-50 · Tier 1")
+        self.assertEqual(self.page.locator("#backlog .plan-accept-button").text_content(), "Accept plan for KIAN-50 · Tier 1")
+        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50 · Tier 1")
         pending_btn.hover()
         popup = self.page.locator("#plan-card-popup")
         popup.wait_for(state="visible", timeout=2000)
@@ -2569,7 +2569,7 @@ class ChatBrowserTests(unittest.TestCase):
         self.page.wait_for_function(
             "document.querySelector('#pending-plan-actions .plan-accept-error').textContent.includes('Plan hash changed.')")
         self.assertFalse(pending_btn.is_disabled())
-        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50")
+        self.assertEqual(pending_btn.text_content(), "Accept plan for KIAN-50 · Tier 1")
         pending_btn.click()
         self.page.wait_for_function(
             "document.querySelectorAll('#messages .plan-accept-button')[1].textContent === 'Approved'")
@@ -2579,8 +2579,8 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.locator("#pending-plan-actions").is_hidden())
         self.assertEqual(self.page.locator("#pending-plan-actions .plan-accept-button").count(), 0)
         self.assertEqual(self.page.evaluate("window.__approveCalls"), [
-            {"issue": "KIAN-50", "planHash": hash2},
-            {"issue": "KIAN-50", "planHash": hash2},
+            {"issue": "KIAN-50", "planHash": hash2, "dispatchTarget": "tier1"},
+            {"issue": "KIAN-50", "planHash": hash2, "dispatchTarget": "tier1"},
         ])
 
     def test_plan_batch_preserves_draft_and_paused_plan_can_be_resumed(self):

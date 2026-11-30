@@ -31,7 +31,7 @@ from .issue_details import issue_details, markdown, open_asset
 from .metrics import render_metrics
 from .preview import TASK_ID_RE, byte_range, open_video
 from .runner import (
-    BusyError, LAST_STOP_OUTCOME_KEY, PREVIEW_CLOSE_PHASES, Runner, STOPPED_PHASES,
+    BusyError, DISPATCH_TIER_PREFIX, LAST_STOP_OUTCOME_KEY, PREVIEW_CLOSE_PHASES, Runner, STOPPED_PHASES,
     is_linear_task, rules_state, shared_agents,
 )
 from .services import (
@@ -373,7 +373,12 @@ class Symphony:
             key = self.history_key(row)
             keep.add(key)
             stage = card_stage(row, history_summary(row, record, now))
-            rows_by_project[project].append(issue_summary(row, stage))
+            summary = issue_summary(row, stage)
+            if summary["planHash"]:
+                plan_hash, _, target = (self.runner.setting("plan_target:" + row["identifier"]) or "").partition(":")
+                if target and plan_hash == summary["planHash"]:
+                    summary["dispatchTarget"] = target
+            rows_by_project[project].append(summary)
         self.history_cache = {
             key: value for key, value in self.history_cache.items() if key in keep
         }
@@ -673,9 +678,9 @@ class Symphony:
             return self.runner.enqueue_adhoc(repo, str(args["prompt"]), str(args.get("title") or ""),
                                              preview=args.get("preview", False))
         keys = set(TOOL_SPECS[name][1])
-        required = keys - {"batch_issues"}
+        required = keys - {"batch_issues", "dispatch_target", "tier", "direction"}
         if (not isinstance(args, dict) or not required <= set(args) <= keys
-                or any(not isinstance(args[key], str) for key in required)):
+                or any(not isinstance(value, str) for key, value in args.items() if key != "batch_issues")):
             raise ValueError("Invalid tool arguments.")
         issue_id = args.get("issue_id")
         if issue_id is not None and not ISSUE_ID.fullmatch(issue_id):
@@ -686,6 +691,9 @@ class Symphony:
             return await self.set_issue_state(issue_id, args["state"])
         if name == "set_plan":
             batch = args.get("batch_issues", [])
+            target = args.get("dispatch_target")
+            if target not in {None, "tier1", "tier2", "coordinator"}:
+                raise ValueError("Choose tier1, tier2, or coordinator.")
             if (not isinstance(batch, list) or any(not isinstance(identifier, str)
                     or not ISSUE_ID.fullmatch(identifier) or identifier == issue_id for identifier in batch)
                     or len(set(batch)) != len(batch)):
@@ -714,6 +722,9 @@ class Symphony:
             plan_hash = hashlib.sha256(saved_plan.encode()).hexdigest()
             label = f": {title}" if title else ""
             meta = {"kind": "plan_proposal", "issue": issue_id, "title": title, "planHash": plan_hash}
+            if target:
+                meta["dispatchTarget"] = target
+            self.runner.save_setting("plan_target:" + issue_id, f"{plan_hash}:{target or 'tier1'}")
             if batch:
                 meta["batchIssues"] = batch
             self.runner.chat(
@@ -726,7 +737,7 @@ class Symphony:
         if name == "worker_status":
             return {"tasks": self.runner.status(), "stats": self.runner.stats()}
         if name == "retry_task":
-            return self.runner.retry(args["task_id"])
+            return self.runner.retry(args["task_id"], args.get("tier", "tier1"), args.get("direction", ""))
         if name == "request_preview_changes":
             task_id = args["task_id"]
             if not TASK_ID_RE.fullmatch(task_id):
@@ -785,10 +796,13 @@ class Symphony:
     async def apply_plan_action(self, issue_id, body):
         resume = set(body) == {"issue", "action"} and body["action"] == "resume"
         pause = body.get("pause", False)
-        if not resume and (not set(body) <= {"issue", "planHash", "pause"} or not isinstance(pause, bool)):
+        target = body.get("dispatchTarget", "tier1")
+        if not resume and (not set(body) <= {"issue", "planHash", "pause", "dispatchTarget"}
+                           or not isinstance(pause, bool) or target not in ("tier1", "tier2", "coordinator")
+                           or (pause and "dispatchTarget" in body)):
             raise ValueError("Expected an issue identifier and a plan action.")
         plan_hash = body.get("planHash")
-        if pause and not plan_hash:
+        if (pause or "dispatchTarget" in body) and not plan_hash:
             raise ValueError("Expected the proposed plan hash.")
         issue, repo = await self.live_issue(issue_id)
         state = issue["state"]
@@ -808,20 +822,39 @@ class Symphony:
             live_hash = hashlib.sha256(plan.encode()).hexdigest()
             if not hmac.compare_digest(live_hash, str(plan_hash)):
                 raise BusyError(f"The proposed plan for {issue_id} changed since it was proposed.")
+        if target == "coordinator":
+            if self.runner.draining:
+                raise BusyError("Symphony is holding new work for an update.")
+            await self.linear.set_state(issue_id, "In Progress", "started")
+            self.request_issue_refresh()
+            self.runner.chat("system", f"Accepted {issue_id} for coordinator implementation.", repo=repo)
+            self.queue_for(repo).append({"repo": repo, "issue": issue_id, "images": [], "deferred": False,
+                                         "text": f"The user approved you to implement {issue_id} directly. Read the issue "
+                                                 "and its approved Proposed Plan, then implement it in this repo. Keep this "
+                                                 "work with the coordinator and honor its review requirements.\n\n" + plan})
+            self.runner.wake.set()
+            return {"approved": issue_id, "repo": repo, "dispatchTarget": target}
         # Install the hold before moving to Todo so even a fast webhook cannot dispatch it.
         if pause:
             self.runner.set_plan_hold(issue_id, True)
+        if target == "tier2":
+            self.runner.save_setting(DISPATCH_TIER_PREFIX + issue_id, target)
         try:
             await self.linear.set_state(issue_id, "Todo", "unstarted")
         except (Exception, asyncio.CancelledError):
             if pause:
                 self.runner.set_plan_hold(issue_id, False)
+            if target == "tier2":
+                self.runner.save_setting(DISPATCH_TIER_PREFIX + issue_id, "")
             raise
         self.request_issue_refresh()
         if pause:
             self.runner.chat("system", f"Moved {issue_id} to Todo and paused its dispatch.", repo=repo)
             return {"approved": issue_id, "repo": repo, "paused": True}
         self.runner.set_plan_hold(issue_id, False)
+        if target == "tier2":
+            self.runner.chat("system", f"Moved {issue_id} to Todo for Tier-2 dispatch.", repo=repo)
+            return {"approved": issue_id, "repo": repo, "dispatchTarget": target}
         self.runner.chat("system", f"Moved {issue_id} to Todo for automatic Flash dispatch.", repo=repo)
         return {"approved": issue_id, "repo": repo}
 
@@ -1667,7 +1700,10 @@ class Symphony:
                 try:
                     if entry["deferred"]:
                         self.runner.chat("user", entry["message"], entry["images"], repo=entry["repo"])
-                    await self.handle(entry["repo"], entry["text"], entry["message"], entry["images"])
+                    if entry.get("issue"):
+                        await self.respond(repo, entry["text"], (entry["issue"],))
+                    else:
+                        await self.handle(entry["repo"], entry["text"], entry["message"], entry["images"])
                 except (ValueError, RuntimeError, OSError, TimeoutError) as error:
                     if is_usage_error(error):
                         posted = self.coordinator.record_usage_error(str(error), repo=entry["repo"])
@@ -1687,6 +1723,12 @@ class Symphony:
             self.runner.wake.clear()
             self.runner.start_preview_cleanup()
             if not self._manual_pause():
+                if not self.runner.draining:
+                    for row in self.runner.rows("""SELECT e.issue,e.detail,t.repo FROM events e JOIN tasks t ON t.issue=e.issue
+                            WHERE e.delivered=0 AND e.phase='parked' AND t.phase='parked' AND t.trigger='timeout'"""):
+                        self.queue_for(row["repo"]).append({"repo": row["repo"], "issue": row["issue"],
+                            "images": [], "deferred": False, "text": f"Worker timeout for {row['issue']}.\n\n{row['detail']}"})
+                        self.runner.acknowledge_events(row["issue"])
                 for repo, queue in list(self.repo_queues.items()):
                     if queue and repo not in self.repo_workers:
                         task = asyncio.create_task(self._drain_repo(repo))

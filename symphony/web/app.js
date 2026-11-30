@@ -1289,17 +1289,18 @@ function renderIssue(issue, today, cardOnly = false) {
         const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
         err.setAttribute("role", "status");
         err.hidden = !proposalErrors.has(key);
-        actions.append(accept, pausePlanButton(issue.identifier, issue.planHash, key, alreadyApproved || busy), err);
+        actions.append(accept, ...planDispatchButtons(issue.identifier, issue.planHash, key,
+          issue.dispatchTarget, alreadyApproved || busy),
+        pausePlanButton(issue.identifier, issue.planHash, key, alreadyApproved || busy), err);
         plan.append(actions);
       }
-      plan.append(element("p", "Click Accept or move this issue to Todo to dispatch it automatically.", "muted"));
     }
     row.append(plan);
   }
   return row;
 }
 
-async function acceptPlan(issueId, planHash, errorKey, pause = false) {
+async function acceptPlan(issueId, planHash, errorKey, pause = false, dispatchTarget = "tier1") {
   if (!issueId || !planHash || approvingPlans.has(issueId) || approvedPlans.has(issueId)) return;
   approvingPlans.add(issueId);
   proposalErrors.delete(errorKey);
@@ -1309,7 +1310,7 @@ async function acceptPlan(issueId, planHash, errorKey, pause = false) {
     await api("/api/approve", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({issue: issueId, planHash, ...(pause && {pause})}),
+      body: JSON.stringify({issue: issueId, planHash, ...(pause ? {pause} : {dispatchTarget})}),
     });
     approvedPlans.add(issueId);
     wakePoll();
@@ -1345,6 +1346,20 @@ function pausePlanButton(issue, planHash, key, disabled = false) {
   button.disabled = disabled;
   button.addEventListener("click", () => acceptPlan(issue, planHash, key, true));
   return button;
+}
+
+function planDispatchButtons(issue, planHash, key, recommendation, disabled = false) {
+  return [["tier2", "Tier 2"], ["coordinator", "Coordinator"]].map(([target, label]) => {
+    const button = element("button", `Accept & dispatch · ${label}`, "plan-secondary-button plan-dispatch-option");
+    button.type = "button";
+    button.disabled = disabled;
+    if (target === recommendation) {
+      button.classList.add("plan-recommended");
+      button.title = "Recommended dispatch target";
+    }
+    button.addEventListener("click", () => acceptPlan(issue, planHash, key, false, target));
+    return button;
+  });
 }
 
 function batchPlanButton(issue, candidates, key) {
@@ -1435,7 +1450,7 @@ function bindPlanCardPopup(button, issueId) {
 }
 
 function acceptPlanLabel(issueId) {
-  return issueId ? "Accept plan for " + issueId : "Accept";
+  return issueId ? `Accept plan for ${issueId} · Tier 1` : "Accept & dispatch · Tier 1";
 }
 
 function liveIssueIndex() {
@@ -1530,7 +1545,8 @@ function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
     const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
     err.setAttribute("role", "status");
     err.hidden = !proposalErrors.has(key);
-    actions.append(accept, pausePlanButton(issue, planHash, key, busy));
+    actions.append(accept, ...planDispatchButtons(issue, planHash, key, box.dataset.dispatchTarget, busy),
+      pausePlanButton(issue, planHash, key, busy));
     const candidates = (box.dataset.batchIssues || "").split(" ").filter(Boolean);
     if (candidates.length && liveIssues.get(issue)?.state?.name === "Backlog" && !submittedBatches.has(key)) {
       const batch = batchPlanButton(issue, candidates, key);
@@ -1576,6 +1592,10 @@ function syncApproveButtons() {
     if (pause) {
       pause.hidden = state !== "active";
       pause.disabled = busy;
+    }
+    for (const option of box.querySelectorAll(".plan-dispatch-option")) {
+      option.hidden = state !== "active";
+      option.disabled = busy;
     }
     const batch = box.querySelector(".plan-batch-button");
     if (batch) {
@@ -3002,6 +3022,7 @@ function createMessage(item) {
     const actions = element("div", "", "plan-proposal-actions");
     actions.dataset.issue = item.meta.issue;
     actions.dataset.planHash = item.meta.planHash;
+    actions.dataset.dispatchTarget = item.meta.dispatchTarget || "tier1";
     actions.dataset.messageId = String(item.id || 0);
     const key = "chat:" + actions.dataset.messageId;
     const accept = element("button", acceptPlanLabel(item.meta.issue), "plan-accept-button");
@@ -3010,7 +3031,8 @@ function createMessage(item) {
     const err = element("p", "", "plan-accept-error");
     err.setAttribute("role", "status");
     err.hidden = true;
-    actions.append(accept, pausePlanButton(item.meta.issue, item.meta.planHash, key));
+    actions.append(accept, ...planDispatchButtons(item.meta.issue, item.meta.planHash, key, item.meta.dispatchTarget),
+      pausePlanButton(item.meta.issue, item.meta.planHash, key));
     if (Array.isArray(item.meta.batchIssues) && item.meta.batchIssues.length) {
       actions.dataset.batchIssues = item.meta.batchIssues.join(" ");
       actions.append(batchPlanButton(item.meta.issue, item.meta.batchIssues, key));
