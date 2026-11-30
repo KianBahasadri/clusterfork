@@ -23,6 +23,12 @@ function canceledOrder(a, b) {
     || a.identifier.localeCompare(b.identifier, undefined, {numeric: true});
 }
 
+function issueGroupOrder(name) {
+  if (name === "Done") return completedOrder;
+  if (name === "Canceled" || name === "Duplicate") return canceledOrder;
+  return issueOrder;
+}
+
 function selectableProject(projects, selected) {
   return selected && projects.some((project) => project.id === selected) ? selected : "";
 }
@@ -124,10 +130,7 @@ function partitionIssues(rows) {
   const backlog = backlogGroups[1].issues;
   const groups = STATUS_GROUPS.map((name) => ({
     name,
-    issues: rows.filter((issue) => issue.state.name === name).toSorted(
-      name === "Done" ? completedOrder
-        : (name === "Canceled" || name === "Duplicate") ? canceledOrder : issueOrder
-    ),
+    issues: rows.filter((issue) => issue.state.name === name).toSorted(issueGroupOrder(name)),
   }));
   return {unsure, backlog, backlogGroups, groups};
 }

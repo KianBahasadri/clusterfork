@@ -380,6 +380,19 @@ main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
 .issue-group-name { min-width: 0; overflow-wrap: anywhere; }
 .issue-count { flex: none; font: 12px/20px var(--mono); }
 .issue-group-list { display: grid; gap: 8px; padding-top: 8px; }
+.issue-group[data-issue-drop-target] > summary {
+  outline: 2px solid var(--line-strong);
+  background: var(--action-primary);
+  color: var(--ink-strong);
+}
+.issue-drop-placeholder {
+  min-height: 32px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.issue[data-issue-dragging] { opacity: .45; }
+.issue-move-error { margin: 4px 0 0; color: var(--danger); font-size: .85rem; }
 .issue {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

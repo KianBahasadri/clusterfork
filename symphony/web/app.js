@@ -89,6 +89,11 @@ let planCardPopup = null;
 const proposalErrors = new Map();
 const priorityIcons = ["ellipsis", "zap", "signal", "signal-medium", "signal-low"];
 let issueCache = new Map();
+const activeWorkerPhases = new Set(["working", "publishing", "ci", "finishing"]);
+const issueMoves = new Map();
+const issueMoveErrors = new Map();
+let issueDrag = null;
+let panesNeedRender = false;
 let projectCache = new Map();
 let projectRepos = new Map();
 let currentProjects = [];
@@ -952,14 +957,35 @@ function issueStagePill(issue) {
   return pill;
 }
 
+function issueDragAllowed(identifier) {
+  return !issueMoves.get(identifier)?.pending
+    && !tasks.some((task) => task.issue === identifier && activeWorkerPhases.has(task.phase));
+}
+
 function renderIssue(issue, today, cardOnly = false) {
   const row = element("article", "", "issue");
   const preview = element("button", "", "issue-preview");
   preview.type = "button";
-  if (!cardOnly) preview.id = "issue-open-" + issue.identifier;
+  let dragged = false;
+  if (!cardOnly) {
+    row.dataset.issueCard = issue.identifier;
+    preview.id = "issue-open-" + issue.identifier;
+    preview.draggable = issueDragAllowed(issue.identifier);
+    preview.addEventListener("dragstart", (event) => {
+      if (!issueDragAllowed(issue.identifier)) {
+        event.preventDefault();
+        return;
+      }
+      dragged = true;
+      startIssueDrag(event, issue, row);
+    });
+    preview.addEventListener("dragend", endIssueDrag);
+    preview.addEventListener("pointerdown", () => { dragged = false; });
+  }
   preview.setAttribute("aria-haspopup", "dialog");
   preview.setAttribute("aria-controls", "issue-dialog");
-  preview.addEventListener("click", () => {
+  preview.addEventListener("click", (event) => {
+    if (dragged && event.detail !== 0) return;
     if (cardOnly) planCardPopup?.close();
     openIssue(issue.identifier);
   });
@@ -1042,6 +1068,12 @@ function renderIssue(issue, today, cardOnly = false) {
   }
   row.append(cardRow);
   if (cardOnly) return row;
+  const moveError = issueMoveErrors.get(issue.identifier);
+  if (moveError) {
+    const error = element("p", moveError, "issue-move-error");
+    error.setAttribute("role", "status");
+    row.append(error);
+  }
   if (task?.detail) row.append(element("p", task.detail, "detail"));
   if (issue.plan) {
     const plan = element("details");
@@ -1539,6 +1571,124 @@ function toggleIssueGroup(event) {
   };
 }
 
+const issueGroupTypes = {
+  Unsure: "backlog", Backlog: "backlog", Todo: "unstarted", "In Progress": "started",
+  Done: "completed", Canceled: "canceled", Duplicate: "duplicate",
+};
+
+function startIssueDrag(event, issue, row) {
+  row.dataset.issueDragging = "true";
+  const placeholder = element("div", "", "issue-drop-placeholder");
+  placeholder.setAttribute("aria-hidden", "true");
+  issueDrag = {issue, row, placeholder, target: null};
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", issue.identifier);
+  }
+}
+
+function shiftIssueCards(list, update) {
+  if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    update();
+    return;
+  }
+  const cards = [...list.children].filter((node) => node.dataset.issueCard);
+  const positions = cards.map((card) => card.getBoundingClientRect().top);
+  for (const card of cards) card.getAnimations().forEach((animation) => animation.cancel());
+  update();
+  cards.forEach((card, index) => {
+    const offset = positions[index] - card.getBoundingClientRect().top;
+    if (offset) card.animate([{transform: `translateY(${offset}px)`}, {transform: "none"}],
+      {duration: 180, easing: "cubic-bezier(.2,.8,.2,1)"});
+  });
+}
+
+function clearIssueDropTarget() {
+  const target = issueDrag?.target;
+  if (!target) return;
+  issueDrag.target = null;
+  delete target.group.dataset.issueDropTarget;
+  shiftIssueCards(target.list, () => issueDrag.placeholder.remove());
+  target.group.open = target.wasOpen;
+}
+
+function endIssueDrag() {
+  if (!issueDrag) return;
+  clearIssueDropTarget();
+  delete issueDrag.row.dataset.issueDragging;
+  issueDrag = null;
+  if (panesNeedRender) renderPanes();
+}
+
+function previewIssueDrop(group, list, rows, state) {
+  if (issueDrag.target?.group === group) return;
+  clearIssueDropTarget();
+  issueDrag.target = {group, list, wasOpen: group.open};
+  group.open = true;
+  group.dataset.issueDropTarget = "true";
+  const now = new Date().toISOString();
+  const dropped = {...issueDrag.issue, state, completedAt: now, canceledAt: now};
+  const compare = issueGroupOrder(state.name);
+  const index = rows.findIndex((issue) => compare(dropped, issue) < 0);
+  const anchor = rows.length ? list.children[index < 0 ? rows.length : index] : list.firstElementChild;
+  shiftIssueCards(list, () => list.insertBefore(issueDrag.placeholder, anchor || null));
+}
+
+async function moveIssue(issue, state, targetGroup) {
+  const identifier = issue.identifier;
+  issueMoveErrors.delete(identifier);
+  if (!issueDragAllowed(identifier)) {
+    issueMoveErrors.set(identifier, `Cannot move ${identifier} while a worker is active.`);
+    renderPanes();
+    return;
+  }
+  const wasCollapsed = collapsedGroups.delete(targetGroup);
+  const previousMove = issueMoves.get(identifier);
+  const at = new Date().toISOString();
+  const move = {pending: true, fields: {state, updatedAt: at,
+    ...(state.name === "Done" && {completedAt: at}),
+    ...(["Canceled", "Duplicate"].includes(state.name) && {canceledAt: at}),
+    ...(issue.stage && {stage: {name: state.name, startedAt: at}}),
+  }};
+  issueMoves.set(identifier, move);
+  renderPanes();
+  settleIssueMove(identifier);
+  try {
+    const result = await api("/api/issue-status", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+      signal: AbortSignal.timeout(55000),
+      body: JSON.stringify({issue: identifier, state: state.name}),
+    });
+    move.pending = false;
+    move.fields.state = result.state;
+    move.fields.updatedAt = result.updatedAt || at;
+  } catch (error) {
+    issueMoves.delete(identifier);
+    const current = issueCache.get("")?.find((row) => row.identifier === identifier);
+    if (previousMove && !issueMoveConfirmed(current, previousMove)) {
+      issueMoves.set(identifier, previousMove);
+    }
+    issueMoveErrors.set(identifier, `Could not move ${identifier}. ${error.message}`);
+    if (wasCollapsed) collapsedGroups.add(targetGroup);
+  }
+  renderPanes();
+  wakePoll();
+}
+
+function settleIssueMove(identifier) {
+  if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+  byId("issue-open-" + identifier)?.closest(".issue")?.animate([
+    {transform: "translateY(-8px)"},
+    {transform: "translateY(2px)", offset: .65},
+    {transform: "none"},
+  ], {duration: 260, easing: "ease-out"});
+}
+
+function issueMoveConfirmed(issue, move) {
+  return !issue || issue.updatedAt >= move.fields.updatedAt || issue.state.name === move.fields.state.name;
+}
+
 function renderIssueGroup(name, rows, today) {
   const group = element("details", "", "issue-group");
   group.dataset.group = JSON.stringify([selected, name]);
@@ -1554,6 +1704,24 @@ function renderIssueGroup(name, rows, today) {
   const list = element("div", "", "issue-group-list");
   if (rows.length) list.append(...rows.map((issue) => renderIssue(issue, today)));
   else list.append(element("p", "No " + name + " issues.", "muted"));
+  const state = {name, type: issueGroupTypes[name], color: rows[0]?.state.color || ""};
+  group.addEventListener("dragover", (event) => {
+    if (!issueDrag || issueDrag.issue.state.name === name) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    previewIssueDrop(group, list, rows, state);
+  });
+  group.addEventListener("dragleave", (event) => {
+    if (issueDrag?.target?.group === group && !group.contains(event.relatedTarget)
+        && !group.contains(document.elementFromPoint(event.clientX, event.clientY))) clearIssueDropTarget();
+  });
+  group.addEventListener("drop", (event) => {
+    if (issueDrag?.target?.group !== group) return;
+    event.preventDefault();
+    const issue = issueDrag.issue;
+    endIssueDrag();
+    moveIssue(issue, state, group.dataset.group);
+  });
   group.append(summary, list);
   return group;
 }
@@ -1598,13 +1766,21 @@ function setPaneCollapsed(kind, collapsed) {
 }
 
 function renderPanes() {
+  if (issueDrag) {
+    panesNeedRender = true;
+    return;
+  }
+  panesNeedRender = false;
   for (const plan of document.querySelectorAll("details[data-issue]")) {
     if (plan.open) expandedPlans.add(plan.dataset.issue);
     else expandedPlans.delete(plan.dataset.issue);
   }
   const focused = [backlogPane, statusPane].some((pane) => pane.contains(document.activeElement))
     ? document.activeElement.id : "";
-  const rows = issueCache.get(selected) || [];
+  const rows = (issueCache.get(selected) || []).map((issue) => {
+    const move = issueMoves.get(issue.identifier);
+    return move ? {...issue, ...move.fields} : issue;
+  });
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const {backlogGroups, groups} = partitionIssues(rows);
@@ -2241,6 +2417,15 @@ function updateProjects(projects, redraw) {
   projectRepos = new Map([["", ""], ...projects.map((project) => [project.id, project.repo || ""])]);
   issueCache = new Map(projects.map((project) => [project.id, project.issues]));
   issueCache.set("", projects.flatMap((project) => project.issues));
+  if (issueMoves.size) {
+    const index = liveIssueIndex();
+    for (const [identifier, move] of issueMoves) {
+      if (!move.pending && issueMoveConfirmed(index.get(identifier), move)) {
+        issueMoves.delete(identifier);
+        redraw = true;
+      }
+    }
+  }
   preloadIssueDetails(issueCache.get(""));
   const key = JSON.stringify(projects.map((project) => [
     project.id, project.repo, project.name, project.icon,
@@ -2258,6 +2443,7 @@ function updateProjects(projects, redraw) {
 }
 
 function selectProject(project) {
+  if (project !== selected && issueDrag) endIssueDrag();
   capturePaneScroll();
   if (project !== selected) resetComposerSummary();
   selected = project;
@@ -4171,7 +4357,7 @@ function buildSpotlightCatalog() {
       run: () => selectProject(project.id),
     });
   }
-  const activeTaskIds = new Set(tasks.filter((t) => ["working", "publishing", "ci", "finishing"].includes(t.phase)).map((t) => t.issue));
+  const activeTaskIds = new Set(tasks.filter((t) => activeWorkerPhases.has(t.phase)).map((t) => t.issue));
   const candidateIssues = (issueCache.get(selected) || issueCache.get("") || [])
     .filter((issue) => ["Backlog", "Unsure"].includes(issue.state?.name) && !activeTaskIds.has(issue.identifier));
   for (const issue of candidateIssues) {

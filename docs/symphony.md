@@ -33,8 +33,11 @@ snapping back. The tooltip also shows the project's Linear status. When you drag
 a chip, its neighbors move aside as you cross their midpoints. The order saves
 in browser storage on drop. **Shift+Left/Right** also reorders the focused chip,
 and **Alt+ArrowLeft/ArrowRight** (rebindable) switches to the previous/next
-visible project in the current chip bar order. **Paused** projects stay in a
-dimmed, horizontally collapsible **Paused** section at the end. **All
+visible project in the current chip bar order. Idle projects are grouped under
+**Sleeping**. The selected project stays visible when Sleeping is collapsed,
+and new work, unread activity, and errors bring projects out of the group.
+**Paused** stays in its own dimmed group at the end. Both disclosures show a
+label with a count when closed and a chevron when open. **All
 repositories** uses the global cross-repository session (`repo=""`), combines
 issues across enrolled projects with per-card project pills, and hides per-repo
 prompt buttons and diagrams while active. The desktop
@@ -131,10 +134,14 @@ paginated Linear status history), optional proposed plan, and active worker
 phase/tier badge.
 
 Click an issue card to open its details in a modal (Issue tab and on-demand
-Execution tab). On the Issue tab, click the workflow status control in
-Properties to change an issue's Linear state directly (`POST /api/issue-status`,
-accepting `stateId` or `state` name), blocked while a worker is actively running
-that issue. Press `Ctrl+K` (`Cmd+K` on macOS) or click the top-right search button to open
+Execution tab). Drag a card to another status group in either pane to change
+its Linear state. The destination highlights and opens temporarily during the
+drag. The card moves on drop and returns to its original group with an inline
+message if the write fails. Dropping into Todo follows automatic dispatch.
+The Issue tab's workflow status control offers the same change through
+`POST /api/issue-status` (accepting `stateId` or `state` name). Status changes
+are blocked while a worker is actively running that issue. Press `Ctrl+K`
+(`Cmd+K` on macOS) or click the top-right search button to open
 the Spotlight bar for switching projects, starting Backlog/Unsure issues
 (`Todo`), running core actions, and opening the **Keyboard shortcuts** dialog
 (view, rebind with conflict checks in `localStorage`, or reset defaults;
@@ -186,13 +193,16 @@ canonical server-saved message without waiting for the next poll; messages sent
 while a turn is already running appear as queued below the active stream, can be
 edited in place with **Edit** or removed with **Cancel** before starting. Queued
 messages enter the transcript when the prior turn finishes. **Copy summary**
-(in the composer bar for the active session, and on
-each collapsed previous-session header for that historical session slice)
-summarizes the transcript with the worker model (`POST /api/chat/summarize`) and
-copies it to the clipboard. If the browser requires a second click to grant
-clipboard access, **Copy generated summary** copies the result already on hand.
-Coordinator
-compaction notices expand in place to reveal the captured compaction summary.
+in the composer bar requests a Tier-1 worker summary for the active chat and
+copies it to the clipboard. SQLite caches each result by repository and exact
+message range. New messages give the active chat a new range. A new session,
+context reset, or successful `/compact` moves the prior messages into a
+disclosure and starts a bounded background summary. **Copy summary** there
+copies the saved result or reports that it is pending or unavailable. Older
+sessions without a saved result remain unavailable. If the browser requires
+a second click for clipboard access, **Copy generated summary** copies the
+result already on hand. Expand the compaction notice to see Antigravity's
+captured checkpoint text.
 Assistant Markdown renders incrementally in place with raw HTML escaped and
 unsafe URL schemes blocked; user and worker messages remain plain text. Live
 Antigravity CLI activity (tool starts/inputs/outputs, retries, warnings, errors,

@@ -1382,6 +1382,86 @@ class ChatBrowserTests(unittest.TestCase):
             "labels": ["Collapse Backlog panel", "Collapse Queue panel"],
         })
 
+    def test_issue_drag_crosses_panes_and_updates_status_optimistically(self):
+        page = self.page
+        page.set_default_timeout(3500)
+        rows = [self.issue("KIAN-1", priority=1), self.issue("KIAN-2", "Todo")]
+        self.render_cards([["project-a", rows]])
+        page.evaluate("""() => {
+          window.moves = [];
+          window.fetch = (path, options) => new Promise(resolve => {
+            if (path !== "/api/issue-status") return resolve({ok: false, json: async () => ({})});
+            moves.push(JSON.parse(options.body));
+            window.finishMove = (state, error = "") => resolve({ok: !error, json: async () => ({
+              state, error, updatedAt: "2026-11-29T14:00:00Z",
+            })});
+          });
+        }""")
+        source = page.locator("#issue-open-KIAN-1")
+        todo = page.locator("#status-summary-Todo")
+        start = source.bounding_box()
+        target = todo.bounding_box()
+        page.mouse.move(start["x"] + 20, start["y"] + 12)
+        page.mouse.down()
+        page.mouse.move(target["x"] + 20, target["y"] + 8, steps=12)
+        page.mouse.move(target["x"] + 22, target["y"] + 8)
+        highlight = page.locator("#status-issues .issue-group[data-issue-drop-target]")
+        highlight.wait_for(timeout=2000)
+        self.assertEqual(highlight.locator(".issue-group-list > :first-child").get_attribute("class"),
+                         "issue-drop-placeholder")
+        self.assertTrue(highlight.locator("#issue-open-KIAN-2").is_visible())
+        page.mouse.up()
+
+        page.locator("#status-issues #issue-open-KIAN-1").wait_for(timeout=2000)
+        self.assertEqual(page.evaluate("moves"), [{"issue": "KIAN-1", "state": "Todo"}])
+        self.assertFalse(source.evaluate("node => node.draggable"))
+        self.assertFalse(page.locator("#issue-dialog").evaluate("node => node.open"))
+        page.evaluate('finishMove({id: "todo", name: "Todo", type: "unstarted"})')
+        page.wait_for_function('document.getElementById("issue-open-KIAN-1").draggable', timeout=2000)
+
+        source.drag_to(page.locator("#status-summary-Backlog"), timeout=3000)
+        page.locator("#backlog #issue-open-KIAN-1").wait_for(timeout=2000)
+        self.assertEqual(page.evaluate("moves.at(-1)"), {"issue": "KIAN-1", "state": "Backlog"})
+        page.evaluate('finishMove(null, "Cannot change status of KIAN-1 while a worker is working.")')
+        page.locator("#status-issues #issue-open-KIAN-1").wait_for(timeout=2000)
+        error = page.locator("#status-issues [data-issue-card=KIAN-1] .issue-move-error")
+        self.assertIn("Cannot change status", error.inner_text())
+        self.assertEqual(highlight.count(), 0)
+
+    def test_active_worker_card_cannot_drag_and_canceled_drag_does_not_click(self):
+        page = self.page
+        page.set_default_timeout(3500)
+        page.emulate_media(reduced_motion="reduce")
+        rows = [self.issue("KIAN-1"), self.issue("KIAN-2", "In Progress")]
+        self.render_cards([["project-a", rows]], tasks=[{"issue": "KIAN-2", "phase": "working"}])
+        page.evaluate("() => { window.openedIssues = []; openIssue = id => openedIssues.push(id); }")
+        worker = page.locator("#issue-open-KIAN-2")
+        self.assertFalse(worker.evaluate("node => node.draggable"))
+        worker.evaluate("node => node.dispatchEvent(new DragEvent('dragstart', {cancelable: true}))")
+        self.assertIsNone(page.evaluate("issueDrag"))
+        worker.click()
+        self.assertEqual(page.evaluate("openedIssues"), ["KIAN-2"])
+
+        card = page.locator("#issue-open-KIAN-1")
+        todo = page.locator("#status-summary-Todo")
+        todo.click()
+        self.assertFalse(todo.evaluate("node => node.parentElement.open"))
+        start, target = card.bounding_box(), todo.bounding_box()
+        page.mouse.move(start["x"] + 20, start["y"] + 12)
+        page.mouse.down()
+        page.mouse.move(target["x"] + 20, target["y"] + 8, steps=12)
+        page.mouse.move(target["x"] + 22, target["y"] + 8)
+        page.locator(".issue-drop-placeholder").wait_for(timeout=2000)
+        self.assertTrue(todo.evaluate("node => node.parentElement.open"))
+        page.keyboard.press("Escape")
+        page.mouse.up()
+        page.wait_for_function("issueDrag === null", timeout=2000)
+        self.assertFalse(todo.evaluate("node => node.parentElement.open"))
+        card.dispatch_event("click", {"detail": 1})
+        self.assertEqual(page.evaluate("openedIssues"), ["KIAN-2"])
+        card.click()
+        self.assertEqual(page.evaluate("openedIssues"), ["KIAN-2", "KIAN-1"])
+
     def test_panel_collapse_preserves_scroll_disclosures_and_pending_plan(self):
         self.page.set_viewport_size({"width": 1200, "height": 480})
         self.page.emulate_media(reduced_motion="reduce")
