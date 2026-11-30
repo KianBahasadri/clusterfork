@@ -15,11 +15,15 @@ import contextual_rewrite as rewrite
 def isolated_settings(test, directory):
     settings = Path(directory) / "settings.json"
     settings.write_text(json.dumps({"dictation_processing": {"default_mode": {"post_processing": {
-        "prompt": "Keep my voice.", "model": "opencode-go/claude-haiku-5-5", "variant": "none", "deadline_seconds": 30,
+        "prompt": "Keep my voice.", "model": "opencode-go/claude-haiku-5-5", "variant": "medium", "deadline_seconds": 30,
     }}}, "vocabulary": []}))
     patcher = patch.object(rewrite, "SETTINGS_PATH", settings)
     patcher.start()
     test.addCleanup(patcher.stop)
+
+
+def long_text(prefix="um preserve this"):
+    return f"{prefix} " + " ".join(["word"] * rewrite.LONG_DICTATION_WORDS) + "\n"
 
 
 class RecentDictationTests(unittest.TestCase):
@@ -148,7 +152,7 @@ class RecentDictationTests(unittest.TestCase):
             history_file.read_text.assert_not_called()
 
     def test_network_failure_returns_exact_input(self):
-        text = "um preserve this 30-second request\n"
+        text = long_text("um preserve this 30-second request")
         with (patch.object(rewrite, "read_history", return_value=[]),
               patch.object(rewrite, "generate", side_effect=TimeoutError()),
               patch.object(rewrite.subprocess, "Popen") as notify):
@@ -160,46 +164,61 @@ class RecentDictationTests(unittest.TestCase):
         self.assertNotIn(text, arguments)
 
     def test_notification_failure_still_returns_exact_input(self):
-        text = "um keep my text\n"
+        text = long_text("um keep my text")
         with (patch.object(rewrite, "read_history", return_value=[]),
               patch.object(rewrite, "generate", side_effect=TimeoutError()),
               patch.object(rewrite.subprocess, "Popen", side_effect=FileNotFoundError)):
             self.assertEqual(rewrite.rewrite(text, {}), text)
 
     def test_generation_uses_selected_haiku_model_and_only_returns_generated_text(self):
-        profile = {"model": "opencode-go/claude-haiku-5-5", "variant": "none"}
+        profile = {"model": "opencode-go/claude-haiku-5-5", "variant": "medium"}
         responses = [(200, b'{}'), (200, b'{"data":{"text":"Only this text."}}')]
         with patch.object(rewrite, "service_registration", return_value=("127.0.0.1", 1, None)), patch.object(rewrite, "request", side_effect=responses) as request:
             self.assertEqual(rewrite.generate("prompt", profile, time.monotonic() + 3), "Only this text.")
             payload = request.call_args_list[1].args[5]
-            self.assertEqual(payload["model"], {"providerID": "opencode-go", "id": "claude-haiku-5-5", "variant": "none"})
+            self.assertEqual(payload["model"], {"providerID": "opencode-go", "id": "claude-haiku-5-5", "variant": "medium"})
 
 
-class AdaptiveReasoningTests(unittest.TestCase):
+class ShortDictationPassthroughTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         isolated_settings(self, directory.name)
 
-    def test_word_threshold_switches_only_the_current_request(self):
+    def test_short_dictations_skip_rewrite_and_long_dictations_use_medium(self):
         saved = rewrite.SETTINGS_PATH.read_bytes()
-        for word_count, expected in ((99, "none"), (100, "medium"), (350, "medium")):
-            with self.subTest(words=word_count):
+        threshold = rewrite.LONG_DICTATION_WORDS
+        for word_count in (1, threshold - 1):
+            with self.subTest(skipped_words=word_count):
                 text = "\n\t".join(["word"] * word_count)
-                with patch.object(rewrite, "read_history", return_value=[]), patch.object(rewrite, "generate", return_value="Edited.") as generate:
+                with (patch.object(rewrite, "read_history") as read_history,
+                      patch.object(rewrite, "generate") as generate):
+                    self.assertEqual(rewrite.rewrite(text, {}), text)
+                read_history.assert_not_called()
+                generate.assert_not_called()
+        for word_count in (threshold, 350):
+            with self.subTest(rewritten_words=word_count):
+                text = "\n\t".join(["word"] * word_count)
+                with (patch.object(rewrite, "read_history", return_value=[]),
+                      patch.object(rewrite, "generate", return_value="Edited.") as generate):
                     self.assertEqual(rewrite.rewrite(text, {}), "Edited.")
-                self.assertEqual(generate.call_args.args[1]["variant"], expected)
+                self.assertEqual(generate.call_args.args[1]["variant"], "medium")
                 self.assertEqual(rewrite.SETTINGS_PATH.read_bytes(), saved)
 
-    def test_large_history_and_vocabulary_do_not_enable_reasoning_for_short_text(self):
+    def test_large_history_and_vocabulary_do_not_trigger_rewrite_for_short_text(self):
         settings = json.loads(rewrite.SETTINGS_PATH.read_text())
         settings["vocabulary"] = [f"Product{index}" for index in range(200)]
         rewrite.SETTINGS_PATH.write_text(json.dumps(settings))
-        history = [{"text": "older " * 2000}]
-        with patch.object(rewrite, "read_history", return_value=history), patch.object(rewrite, "generate", return_value="Check the logs.") as generate:
-            self.assertEqual(rewrite.rewrite("um check the logs", {}), "Check the logs.")
-        self.assertEqual(generate.call_args.args[1]["variant"], "none")
-        self.assertGreater(len(generate.call_args.args[0].split()), 2000)
+        with (patch.object(rewrite, "read_history", return_value=[{"text": "older " * 2000}]),
+              patch.object(rewrite, "generate") as generate):
+            self.assertEqual(rewrite.rewrite("um check the logs", {}), "um check the logs")
+        generate.assert_not_called()
+
+    def test_short_typed_text_still_rewrites(self):
+        with (patch.object(rewrite, "read_history", return_value=[]),
+              patch.object(rewrite, "generate", return_value="Check the logs.") as generate):
+            self.assertEqual(rewrite.rewrite("um check the logs", {"source": "typed-text"}), "Check the logs.")
+        self.assertEqual(generate.call_args.args[1]["variant"], "medium")
 
     def test_explicit_effort_and_other_models_are_preserved(self):
         cases = [
@@ -230,7 +249,7 @@ class AdaptiveReasoningTests(unittest.TestCase):
     def test_long_generation_sends_medium_in_the_model_payload(self):
         responses = [(200, b'{}'), (200, b'{"data":{"text":"Only the edited message."}}')]
         with patch.object(rewrite, "read_history", return_value=[]), patch.object(rewrite, "service_registration", return_value=("127.0.0.1", 1, None)), patch.object(rewrite, "request", side_effect=responses) as request:
-            self.assertEqual(rewrite.rewrite("word " * 100, {}), "Only the edited message.")
+            self.assertEqual(rewrite.rewrite(long_text(), {}), "Only the edited message.")
         self.assertEqual(request.call_args_list[1].args[5]["model"], {
             "providerID": "opencode-go", "id": "claude-haiku-5-5", "variant": "medium",
         })
@@ -245,7 +264,7 @@ class AdaptiveReasoningTests(unittest.TestCase):
             patch.object(rewrite.subprocess, "run") as start,
             patch.object(rewrite.subprocess, "Popen") as notify,
         ):
-            self.assertEqual(rewrite.rewrite("word " * 100, {}), "Edited.")
+            self.assertEqual(rewrite.rewrite(long_text(), {}), "Edited.")
         notify.assert_not_called()
         start.assert_called_once()
         self.assertEqual(start.call_args.args[0], [str(rewrite.OPENCODE_PATH), "service", "start"])
@@ -267,11 +286,11 @@ class AdaptiveReasoningTests(unittest.TestCase):
             patch.object(rewrite, "request", side_effect=responses),
             patch.object(rewrite.subprocess, "run") as start,
         ):
-            self.assertEqual(rewrite.rewrite("Original.", {}), "Edited.")
+            self.assertEqual(rewrite.rewrite(long_text("Original."), {}), "Edited.")
         start.assert_called_once()
 
     def test_refused_retry_and_request_timeout_preserve_exact_input(self):
-        text = "um keep the original\n"
+        text = long_text("um keep the original")
         for error, attempts in ((ConnectionRefusedError, 2), (TimeoutError, 1)):
             with (
                 self.subTest(error=error),
@@ -384,7 +403,7 @@ class VocabularyLearningTests(unittest.TestCase):
     def test_foreground_rewrite_never_reviews_or_writes_vocabulary(self):
         response = json.dumps({"text": "Use Syncthing.", "new_vocabulary": [self.candidate("Syncthing")]})
         with patch.object(rewrite, "read_history", return_value=[]), patch.object(rewrite, "generate", return_value=response) as generate, patch.object(rewrite, "repeated_phrases", side_effect=AssertionError("Review on paste path")), patch.object(rewrite, "remember_terms", side_effect=AssertionError("Vocabulary write on paste path")):
-            self.assertEqual(rewrite.rewrite("um use Syncthing", {}), "Use Syncthing.")
+            self.assertEqual(rewrite.rewrite(long_text("um use Syncthing"), {}), "Use Syncthing.")
             self.assertEqual(generate.call_count, 1)
             prompt = generate.call_args.args[0]
             self.assertNotIn("vocabulary_review", prompt)

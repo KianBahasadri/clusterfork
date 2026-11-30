@@ -130,7 +130,7 @@ class HexInstallerTests(unittest.TestCase):
         self.assertEqual(self.mode["transformations"], ["conversation-context", "lowercase", "no-trailing-punctuation"])
         profile = self.mode["post_processing"]
         self.assertEqual(profile["model"], "opencode-go/claude-haiku-5-5")
-        self.assertEqual(profile["variant"], "none")
+        self.assertEqual(profile["variant"], "medium")
         self.assertFalse(profile["enabled"])
         self.assertEqual(profile["future_option"], "keep")
         self.assertIn(str(self.home / "guaranine"), profile["prompt"])
