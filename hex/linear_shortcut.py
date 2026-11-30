@@ -7,7 +7,7 @@ from html import escape
 import json
 import os
 from pathlib import Path
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 import signal
 import subprocess
 import sys
@@ -32,6 +32,7 @@ NOTIFY = ["notify-send", "--app-name", "Linear Dictation", "--icon", "accessorie
           f"--hint=string:desktop-entry:{APP}"]
 HOLD_MS = 250
 DOUBLE_TAP_MS = 350
+REPLY_TIMEOUT_SECONDS = 300
 
 
 def hex_command(*arguments, timeout=15):
@@ -77,27 +78,18 @@ def focused_title():
     return None
 
 
-def notify(title, message, url=None):
+def notify(title, message):
     try:
-        with TemporaryFile() as token_file:
-            token_fd = token_file.fileno()
-            actions = ["--expire-time=0", "--action=default=Open in Linear", "--action=open=Open in Linear",
-                       f"--activation-token-fd={token_fd}"] if url else []
-            result = subprocess.run([*NOTIFY, *actions, "--", title, escape(message, quote=False)], text=True,
-                                    capture_output=True, pass_fds=(token_fd,) if url else (),
-                                    timeout=None if url else 5, check=True)
-            if url and result.stdout.strip() in {"default", "open"}:
-                token_file.seek(0)
-                token = token_file.read(4096).decode().strip()
-                environment = {**os.environ, "XDG_ACTIVATION_TOKEN": token} if token else os.environ
-                subprocess.run(["xdg-open", url], env=environment, capture_output=True, timeout=15, check=True)
+        subprocess.run([*NOTIFY, "--", title, escape(message, quote=False)], text=True,
+                       capture_output=True, timeout=5, check=True)
     except (OSError, subprocess.SubprocessError) as error:
-        print(f"Linear notification or link failed ({type(error).__name__}).")
+        print(f"Linear notification failed ({type(error).__name__}).")
 
 
 def text_entry(question, environment):
     command = [sys.executable, str(Path(__file__).with_name("linear_reply.py"))]
-    entry = subprocess.run(command, input=question, env=environment, capture_output=True, text=True, check=True)
+    entry = subprocess.run(command, input=question, env=environment, capture_output=True, text=True,
+                           timeout=REPLY_TIMEOUT_SECONDS, check=True)
     if not entry.stdout.strip():
         return None
     result = json.loads(entry.stdout)
@@ -123,7 +115,7 @@ def offer_reply(jobs, dictation, error):
             click = subprocess.run([*NOTIFY, "--expire-time=0", "--action=default=Reply", "--action=reply=Reply",
                                     f"--activation-token-fd={token_fd}", "--", "Linear dictation needs a reply",
                                     escape(f"{question}\n\n{excerpt}", quote=False)], capture_output=True, text=True,
-                                   pass_fds=(token_fd,), check=True)
+                                    pass_fds=(token_fd,), timeout=REPLY_TIMEOUT_SECONDS, check=True)
             if click.stdout.strip() not in {"default", "reply"}:
                 return
             token_file.seek(0)
@@ -134,8 +126,8 @@ def offer_reply(jobs, dictation, error):
             answers = (*dictation.answers, (question, answer)) if answer.strip() else dictation.answers
             updated = replace(dictation, answers=answers,
                               images=(*dictation.images, *images), image_use="attach" if (images or dictation.images) else dictation.image_use)
-            jobs.put(updated)
             progress_update(dictation.issue_id, 1, 4, progress_excerpt(dictation.transcript, "Resuming"), "active")
+            jobs.put(updated)
     except FilingError as failure:
         notify("Linear dictation", str(failure))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as failure:
@@ -161,8 +153,9 @@ def submit_linear(jobs, stopping, text, title, images, suggested_project=None):
     request_id = str(uuid4())
     try:
         if not stopping.is_set() and text.strip():
-            jobs.put(request_from_text(text, title, request_id, images, suggested_project=suggested_project))
+            request = request_from_text(text, title, request_id, images, suggested_project=suggested_project)
             progress_update(request_id, 1, 4, progress_excerpt(text, "Queued"), "active")
+            jobs.put(request)
             print(f"Hex Linear request {request_id} typed and queued.")
     except FilingError as error:
         notify("Linear request", str(error))
@@ -223,15 +216,12 @@ def capture(released, stopping, playback):
         notify(label, "Could not capture or transcribe audio. Check that Hex is running.")
 
 
-def notify_saved_issue(saved, dictation_id):
-    title, message, url = saved["title"], saved["message"], saved["url"]
-    print(f"Hex Linear dictation {dictation_id} {title}. {url}")
-    Thread(target=notify, args=(title, f"{message}\n{url}", url), daemon=True).start()
-
-
-def process_jobs(jobs, dry_run):
-    while True:
-        dictation = jobs.get()
+def process_jobs(jobs, dry_run, stopping):
+    while not stopping.is_set():
+        try:
+            dictation = jobs.get(timeout=0.25)
+        except Empty:
+            continue
         try:
             saved = file_dictation(
                 dictation,
@@ -255,15 +245,17 @@ def process_jobs(jobs, dry_run):
         else:
             if not dry_run and saved.notifications:
                 record_history(dictation, saved.notifications)
-            if not dry_run:
                 for item in saved.notifications:
-                    notify_saved_issue(item, dictation.issue_id)
+                    print(f"Hex Linear dictation {dictation.issue_id} {item['title']}. {item['url']}")
             if saved.error:
-                progress_update(dictation.issue_id, 4, 4, "Linear request failed", "error")
+                progress_update(dictation.issue_id, 4, 4, "Linear request failed", "error", results=saved.notifications)
                 print(f"Hex Linear dictation {dictation.issue_id} could not complete. {saved.error}")
                 notify("Linear dictation could not complete", saved.error)
             elif saved.reply:
-                progress_clear(dictation.issue_id)
+                if saved.notifications:
+                    progress_update(dictation.issue_id, 4, 4, "Waiting for reply", "done", results=saved.notifications)
+                else:
+                    progress_clear(dictation.issue_id)
                 pending = replace(dictation, session_id=saved.session_id)
                 print(f"Hex Linear dictation {dictation.issue_id} needs a reply in {saved.session_id}.")
                 Thread(target=offer_reply, args=(jobs, pending, saved.reply), daemon=True).start()
@@ -276,7 +268,7 @@ def process_jobs(jobs, dry_run):
                 done_label = saved.notifications[0]["title"] if count == 1 else (
                     f"Saved {count} issues" if count > 1 else "Done"
                 )
-                progress_update(dictation.issue_id, 4, 4, done_label, "done")
+                progress_update(dictation.issue_id, 4, 4, done_label, "done", results=saved.notifications)
 
 
 def listen(dry_run):
@@ -454,7 +446,7 @@ def listen(dry_run):
                              PORTAL, Gio.DBusSignalFlags.NONE, portal_closed)
         for signum in (signal.SIGTERM, signal.SIGINT):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, stop)
-        Thread(target=process_jobs, args=(jobs, dry_run), daemon=True).start()
+        Thread(target=process_jobs, args=(jobs, dry_run, stopping), daemon=True).start()
         for name, label in ((SHORTCUT, "Linear dictation"), (TYPING_SHORTCUT, "Typed dictation")):
             print(f"{label} shortcut ready: {triggers.get(name) or 'unbound'}.")
         loop.run()

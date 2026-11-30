@@ -423,18 +423,17 @@ class LinearDictationTests(unittest.TestCase):
             self.assertFalse(issue.file_dictation(dictation).error)
         self.assertTrue(all(not path.exists() for path in paths))
 
-    def test_worker_notifies_completed_work_and_continues_replies_in_the_same_session(self):
+    def test_worker_keeps_partial_results_and_continues_replies_in_the_same_session(self):
         result = issue.AgentResult("Waiting", "ses_fixture123", (NOTICE,), issue.ReplyNeeded("Which issue?"))
         jobs = Mock()
         jobs.get.side_effect = [DICTATION, StopIteration]
         with (patch.object(shortcut, "file_dictation", return_value=result),
-              patch.object(shortcut, "notify_saved_issue") as notify,
-              patch.object(shortcut, "progress_clear") as clear,
+              patch.object(shortcut, "record_history"),
+              patch.object(shortcut, "progress_update") as update,
               patch.object(shortcut, "Thread") as thread,
               self.assertRaises(StopIteration)):
-            shortcut.process_jobs(jobs, False)
-        notify.assert_called_once_with(NOTICE, DICTATION.issue_id)
-        clear.assert_called_once_with(DICTATION.issue_id)
+            shortcut.process_jobs(jobs, False, Event())
+        update.assert_called_once_with(DICTATION.issue_id, 4, 4, "Waiting for reply", "done", results=(NOTICE,))
         pending = thread.call_args.kwargs["args"][1]
         self.assertEqual(pending.session_id, "ses_fixture123")
         self.assertEqual(pending.transcript, DICTATION.transcript)
@@ -445,12 +444,11 @@ class LinearDictationTests(unittest.TestCase):
         jobs = Mock()
         jobs.get.side_effect = [DICTATION, DICTATION, StopIteration]
         with (patch.object(shortcut, "file_dictation", side_effect=[ok_result, err_result]),
-              patch.object(shortcut, "notify_saved_issue"),
               patch.object(shortcut, "record_history"),
               patch.object(shortcut, "notify"),
               patch.object(shortcut, "progress_update") as update,
               self.assertRaises(StopIteration)):
-            shortcut.process_jobs(jobs, False)
+            shortcut.process_jobs(jobs, False, Event())
         self.assertEqual(update.call_args_list[0].args, (DICTATION.issue_id, 4, 4, "Created KIAN-3", "done"))
         self.assertEqual(update.call_args_list[1].args, (DICTATION.issue_id, 4, 4, "Linear request failed", "error"))
 
@@ -569,26 +567,6 @@ try {
         }))):
             with self.assertRaisesRegex(issue.FilingError, "Another recording is active"):
                 shortcut.hex_command("dictation", "start")
-
-    def test_notification_body_and_button_keep_waiting_and_pass_activation_to_the_browser(self):
-        for action in ("default", "open", ""):
-            with self.subTest(action=action):
-                def execute(command, **kwargs):
-                    if command[0] == "notify-send":
-                        self.assertIsNone(kwargs["timeout"])
-                        self.assertIn("--expire-time=0", command)
-                        self.assertIn("--action=default=Open in Linear", command)
-                        self.assertIn("--action=open=Open in Linear", command)
-                        shortcut.os.write(kwargs["pass_fds"][0], b"fixture-activation\n")
-                        return CompletedProcess(command, 0, stdout=action + "\n")
-                    self.assertEqual(command, ["xdg-open", URL])
-                    self.assertEqual(kwargs["env"]["XDG_ACTIVATION_TOKEN"], "fixture-activation")
-                    self.assertTrue(kwargs["check"])
-                    return CompletedProcess(command, 0)
-
-                with patch.object(shortcut.subprocess, "run", side_effect=execute) as run:
-                    shortcut.notify("Created KIAN-3", "Saved.", URL)
-                self.assertEqual(run.call_count, 2 if action else 1)
 
     def test_reply_keeps_its_original_request_identity_and_image(self):
         jobs = SimpleQueue()

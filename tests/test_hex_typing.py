@@ -197,8 +197,10 @@ const globalObj = {
     stage: {context: {get_backend: () => ({get_default_seat: () => ({create_virtual_device: () => ({notify_keyval() {}})})})}},
     display: {connect: () => 1, disconnect() {}, focus_window: null, list_all_windows: () => []},
     get_pointer: () => [0, 0, 0],
+    create_app_launch_context: () => ({}),
 };
-const Clutter = {Orientation: {VERTICAL: 1, HORIZONTAL: 0}, InputDeviceType: {KEYBOARD_DEVICE: 0}, ModifierType: {}, KeyState: {PRESSED: 1, RELEASED: 0}, CURRENT_TIME: 0};
+const Clutter = {Orientation: {VERTICAL: 1, HORIZONTAL: 0}, ActorAlign: {START: 1, END: 2}, InputDeviceType: {KEYBOARD_DEVICE: 0}, ModifierType: {}, KeyState: {PRESSED: 1, RELEASED: 0}, CURRENT_TIME: 0};
+const launchedUrls = [];
 const Gio = {
     DBus: {session: {register_object: () => 1, unregister_object() {}}},
     DBusNodeInfo: {new_for_xml: () => ({interfaces: [{}]})},
@@ -206,6 +208,14 @@ const Gio = {
     BusNameWatcherFlags: {NONE: 0},
     bus_watch_name_on_connection: () => 7,
     bus_unwatch_name() {},
+    Cancellable: class {},
+    AppInfo: {
+        launch_default_for_uri_async(url, _context, _cancel, callback) {
+            launchedUrls.push(url);
+            queueMicrotask(() => callback(null, {}));
+        },
+        launch_default_for_uri_finish() {},
+    },
 };
 const GLib = {
     Variant,
@@ -221,21 +231,27 @@ class FakeActor {
         Object.assign(this, props);
         this.children = [];
         this.signals = {};
+        this.clutter_text = {};
         this.destroyed = false;
     }
     connect(name, cb) { (this.signals[name] ||= []).push(cb); return 1; }
-    add_child(child) { this.children.push(child); }
-    insert_child_at_index(child, index) { this.children.splice(index, 0, child); }
+    add_child(child) { this.insert_child_at_index(child, this.children.length); }
+    insert_child_at_index(child, index) { child.parent = this; this.children.splice(index, 0, child); }
+    set_child(child) { this.add_child(child); }
+    set_policy() {}
     destroy_all_children() { this.children = []; }
-    get_preferred_size() { return [276, 48 * Math.max(1, this.children.length), 276, 48 * Math.max(1, this.children.length)]; }
+    get_preferred_height() { return [48, 48 * this.children.length]; }
+    set_width(width) { this.width = width; }
+    set_height(height) { this.height = height; }
     set_position(x, y) { this.pos = [x, y]; }
     destroy() {
         this.destroyed = true;
-        if (typeof mainBox !== 'undefined' && mainBox)
-            mainBox.children = mainBox.children.filter(item => item !== this);
+        if (this.parent)
+            this.parent.children = this.parent.children.filter(item => item !== this);
     }
 }
-const St = {BoxLayout: FakeActor, Label: FakeActor, Widget: FakeActor};
+const St = {BoxLayout: FakeActor, Label: FakeActor, Widget: FakeActor, ScrollView: FakeActor,
+    Button: FakeActor, PolicyType: {NEVER: 0, AUTOMATIC: 1}};
 const chromeCalls = [];
 const Main = {
     sessionMode: {isLocked: false, connect: () => 2, disconnect() {}},
@@ -289,33 +305,32 @@ await focus._handleCall(connection, ':1.32', 'Get', null, {
 assert.deepEqual(windowInfo, [5, 6, 7, 'Editor']);
 worker = 41;
 await denied(':1.32', 'Get');
-await denied(':1.32', 'Progress', new Variant('(suuss)', ['id-1', 1, 4, 'Queued', 'active']));
+await denied(':1.32', 'Progress', new Variant('(suussa(sss))', ['id-1', 1, 4, 'Queued', 'active', []]));
 worker = null;
 await denied(':1.32', 'Get');
 
-// Authorized progress updates: stack newer above older, sanitize text, fill segments, lock screen, auto-dismiss.
+// Authorized requests share one translucent, scrollable panel and stack newest first.
 worker = 32;
 focus.enable();
-let mainBox;
-await focus._handleCall(connection, ':1.32', 'Progress',
-    new Variant('(suuss)', ['req-1', 1, 4, 'Queued:\n<script>\x07first', 'active']),
-    {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
-mainBox = focus._toastBox;
-assert.equal(chromeCalls[0].opts.affectsInputRegion, false);
-assert.equal(mainBox.reactive, false);
-assert.equal(mainBox.can_focus, false);
-assert.equal(mainBox.children.length, 1);
-assert.equal(mainBox.children[0].children[0].text, 'Queued: <script> first');
-assert.equal(mainBox.children[0].children[1].children.length, 4);
+const progress = (...args) => focus._handleCall(connection, ':1.32', 'Progress',
+    new Variant('(suussa(sss))', args), {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
+await progress('req-1', 1, 4, 'Queued:\n<script>\x07first', 'active', []);
+const mainBox = focus._toastBox;
+const rows = focus._toastList;
+const first = focus._toasts.get('req-1');
+assert.equal(chromeCalls[0].opts.affectsInputRegion, true);
+assert.match(mainBox.style, /background-color: rgba\(21, 29, 33, 0\.72\)/);
+assert.equal(mainBox.children[0], rows);
+assert.equal(first.textLabel.text, 'Queued: <script> first');
+assert.equal(first.bar.children.length, 4);
 
-await focus._handleCall(connection, ':1.32', 'Progress',
-    new Variant('(suuss)', ['req-2', 2, 4, 'Connecting', 'active']),
-    {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
-assert.equal(mainBox.children.length, 2);
-// Newer card inserted at index 0 (above req-1).
-assert.equal(mainBox.children[0].children[0].text, 'Connecting');
-assert.equal(mainBox.children[1].children[0].text, 'Queued: <script> first');
-assert.deepEqual(mainBox.pos, [1920 - 276 - 16, 1080 - 96 - 16]);
+await progress('req-2', 2, 4, 'Connecting', 'active', []);
+assert.equal(chromeCalls.length, 1);
+assert.equal(rows.children.length, 2);
+assert.equal(rows.children[0], focus._toasts.get('req-2').card);
+assert.equal(rows.children[1], first.card);
+assert.doesNotMatch(first.card.style, /background-color/);
+assert.deepEqual(mainBox.pos, [1920 - 320 - 24, 1080 - 96 - 24]);
 
 // Lock screen hides toast container; unlock restores it.
 Main.sessionMode.isLocked = true;
@@ -325,25 +340,27 @@ Main.sessionMode.isLocked = false;
 focus._syncToastVisibility();
 assert.equal(mainBox.visible, true);
 
-// Completing req-1 schedules dismiss timer and removes it cleanly when fired.
-await focus._handleCall(connection, ':1.32', 'Progress',
-    new Variant('(suuss)', ['req-1', 4, 4, 'Created KIAN-1', 'done']),
-    {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
-const req1Entry = focus._toasts.get('req-1');
-assert.ok(req1Entry.dismissId);
-const fired = timers.get(req1Entry.dismissId);
-timers.delete(req1Entry.dismissId);
-fired();
+const url = 'https://linear.app/fixture/issue/KIAN-1';
+await progress('req-1', 4, 4, 'Created KIAN-1', 'done', [
+    ['KIAN-1', 'Created the first issue', url], ['Invalid', 'Skip this', 'file:///tmp/secret'],
+]);
+assert.equal(first.ttlId, 0);
+assert.equal(first.bar.visible, false);
+assert.equal(first.statusLabel.text, 'Created KIAN-1');
+assert.equal(first.links.children[0].text, 'Created the first issue');
+assert.equal(first.links.children.length, 2);
+first.links.children[1].signals.clicked[0]();
+await Promise.resolve();
+assert.deepEqual(launchedUrls, [url]);
+first.dismiss.signals.clicked[0]();
 assert.equal(focus._toasts.has('req-1'), false);
-assert.equal(mainBox.children.length, 1);
+assert.equal(rows.children.length, 1);
 
-// Cap at MAX_TOASTS (8) evicts oldest and disable() clears everything.
+// Extra entries remain available in the scroll view. Disabling clears timers.
 for (let i = 0; i < 10; i++) {
-    await focus._handleCall(connection, ':1.32', 'Progress',
-        new Variant('(suuss)', [`cap-${i}`, 1, 4, `Req ${i}`, 'active']),
-        {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
+    await progress(`more-${i}`, 1, 4, `Req ${i}`, 'active', []);
 }
-assert.equal(focus._toasts.size, 8);
+assert.equal(focus._toasts.size, 11);
 focus.disable();
 assert.equal(focus._toasts.size, 0);
 assert.equal(focus._toastBox, null);

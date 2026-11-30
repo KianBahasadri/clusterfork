@@ -7,14 +7,11 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const PATH = '/io/github/KianBahasadri/Clusterfork/HexFocus';
 const WORKER_UNIT = '/org/freedesktop/systemd1/unit/hex_2dlinear_2dissue_2eservice';
-const MAX_TOASTS = 8;
 const MAX_ID_LEN = 64;
 const MAX_LABEL_LEN = 46;
 const MAX_STEPS = 6;
-const TOAST_WIDTH = 276;
-const TOAST_MARGIN = 16;
-const DONE_DISMISS_MS = 1500;
-const ERROR_DISMISS_MS = 3500;
+const TOAST_WIDTH = 320;
+const TOAST_MARGIN = 24;
 const STALE_TTL_SECONDS = 1260;
 const TOAST_STATES = new Set(['active', 'done', 'error']);
 const INTERFACE = `<node>
@@ -33,6 +30,7 @@ const INTERFACE = `<node>
     <method name="Progress">
       <arg type="s" direction="in"/><arg type="u" direction="in"/>
       <arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
+      <arg type="a(sss)" direction="in"/>
     </method>
     <method name="ProgressClear"><arg type="s" direction="in"/></method>
   </interface>
@@ -74,6 +72,7 @@ export default class HexFocus extends Extension {
         this._toastWatch = 0;
         this._toastOwner = null;
         this._toastBox = null;
+        this._linkLaunches = new Map();
         this._focus = global.display.connect('notify::focus-window', () => {
             this._revision = (this._revision + 1) >>> 0;
             this._release();
@@ -101,6 +100,11 @@ export default class HexFocus extends Extension {
         if (this._workareasSignal)
             global.display.disconnect(this._workareasSignal);
         this._clearAllToasts(true);
+        for (const [cancellable, timer] of this._linkLaunches) {
+            GLib.Source.remove(timer);
+            cancellable.cancel();
+        }
+        this._linkLaunches.clear();
         this._release();
         this._keyboard = this._seat = null;
         this._focus = this._sessionSignal = this._monitorsSignal = this._workareasSignal = 0;
@@ -232,15 +236,19 @@ export default class HexFocus extends Extension {
     _ensureToastBox() {
         if (this._toastBox)
             return;
-        this._toastBox = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
-            reactive: false,
-            can_focus: false,
-            style: 'spacing: 8px;',
+        this._toastBox = new St.ScrollView({
+            reactive: true,
+            style: 'background-color: rgba(21, 29, 33, 0.72); border-radius: 6px; color: #f3f6f5;',
         });
+        this._toastBox.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
+        this._toastList = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            style: 'padding: 12px; spacing: 12px;',
+        });
+        this._toastBox.set_child(this._toastList);
         this._toastBox.connect('notify::height', () => this._positionToasts());
         this._toastBox.connect('notify::width', () => this._positionToasts());
-        Main.layoutManager.addChrome(this._toastBox, {affectsInputRegion: false, trackFullscreen: false});
+        Main.layoutManager.addChrome(this._toastBox, {affectsInputRegion: true, trackFullscreen: false});
     }
 
     _syncToastVisibility() {
@@ -254,9 +262,11 @@ export default class HexFocus extends Extension {
         const area = Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
         if (!area)
             return;
-        const [, , natWidth, natHeight] = this._toastBox.get_preferred_size();
-        const width = Math.max(Math.ceil(natWidth || 0), TOAST_WIDTH);
-        const height = Math.ceil(natHeight || 0);
+        const width = Math.min(TOAST_WIDTH, area.width - 2 * TOAST_MARGIN);
+        this._toastBox.set_width(width);
+        const [, listHeight] = this._toastList.get_preferred_height(width);
+        const height = Math.ceil(Math.min(listHeight, area.height / 2));
+        this._toastBox.set_height(height);
         const x = Math.max(area.x, Math.round(area.x + area.width - width - TOAST_MARGIN));
         const y = Math.max(area.y, Math.round(area.y + area.height - height - TOAST_MARGIN));
         this._toastBox.set_position(x, y);
@@ -273,10 +283,6 @@ export default class HexFocus extends Extension {
     }
 
     _clearToastTimers(entry) {
-        if (entry.dismissId) {
-            GLib.Source.remove(entry.dismissId);
-            entry.dismissId = 0;
-        }
         if (entry.ttlId) {
             GLib.Source.remove(entry.ttlId);
             entry.ttlId = 0;
@@ -294,7 +300,28 @@ export default class HexFocus extends Extension {
         this._positionToasts();
     }
 
-    _setProgress(sender, rawId, rawStep, rawTotal, rawLabel, rawState) {
+    _openLinearResult(url) {
+        const cancellable = new Gio.Cancellable();
+        const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
+            this._linkLaunches.delete(cancellable);
+            cancellable.cancel();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._linkLaunches.set(cancellable, timer);
+        Gio.AppInfo.launch_default_for_uri_async(url, global.create_app_launch_context(0, -1), cancellable,
+            (_source, result) => {
+                if (this._linkLaunches.delete(cancellable))
+                    GLib.Source.remove(timer);
+                try {
+                    Gio.AppInfo.launch_default_for_uri_finish(result);
+                } catch (error) {
+                    if (!cancellable.is_cancelled())
+                        logError(error, 'Hex Linear link');
+                }
+            });
+    }
+
+    _setProgress(sender, rawId, rawStep, rawTotal, rawLabel, rawState, results) {
         this._toasts ??= new Map();
         const id = this._sanitizeText(rawId, MAX_ID_LEN);
         if (!id)
@@ -309,53 +336,63 @@ export default class HexFocus extends Extension {
 
         let entry = this._toasts.get(id);
         if (!entry) {
-            if (this._toasts.size >= MAX_TOASTS)
-                this._removeToast(this._toasts.keys().next().value);
             const card = new St.BoxLayout({
                 orientation: Clutter.Orientation.VERTICAL,
-                reactive: false,
-                can_focus: false,
-                style: 'width: 276px; padding: 10px 12px; spacing: 7px; border-radius: 10px; ' +
-                    'background-color: rgba(24, 24, 28, 0.92); border: 1px solid rgba(255, 255, 255, 0.14);',
+                style: 'spacing: 4px;',
             });
             const textLabel = new St.Label({
                 text: label,
-                style: 'font-size: 12px; font-weight: 600; color: rgba(255, 255, 255, 0.92);',
+                style: 'font-size: 14px; font-weight: 600;',
             });
+            textLabel.clutter_text.line_wrap = true;
+            const statusLabel = new St.Label({style: 'font-size: 12px; color: #dbe3e6;'});
+            statusLabel.clutter_text.line_wrap = true;
             const bar = new St.BoxLayout({
                 orientation: Clutter.Orientation.HORIZONTAL,
-                reactive: false,
-                can_focus: false,
                 style: 'spacing: 4px;',
             });
+            const links = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style: 'spacing: 4px;'});
+            const dismiss = new St.Button({label: 'Dismiss', can_focus: true, style_class: 'button',
+                x_align: Clutter.ActorAlign.END});
+            dismiss.connect('clicked', () => this._removeToast(id));
             card.add_child(textLabel);
+            card.add_child(statusLabel);
             card.add_child(bar);
-            this._toastBox.insert_child_at_index(card, 0);
-            entry = {card, textLabel, bar, dismissId: 0, ttlId: 0};
+            card.add_child(links);
+            card.add_child(dismiss);
+            this._toastList.insert_child_at_index(card, 0);
+            entry = {card, textLabel, statusLabel, bar, links, dismiss, urls: new Set(), ttlId: 0};
             this._toasts.set(id, entry);
         }
 
-        entry.textLabel.text = label;
+        entry.statusLabel.text = label === entry.textLabel.text ? '' : label;
+        entry.statusLabel.visible = Boolean(entry.statusLabel.text);
+        entry.dismiss.visible = state !== 'active';
+        entry.bar.visible = state === 'active';
         entry.bar.destroy_all_children();
-        const filled = state === 'done' ? total : step;
-        const fill = state === 'done' ? '#33d17a' : state === 'error' ? '#e01b24' : '#62a0ea';
         for (let index = 0; index < total; index++) {
-            const color = index < filled ? fill : 'rgba(255, 255, 255, 0.18)';
+            const color = index < step ? '#849da7' : 'rgba(255, 255, 255, 0.18)';
             entry.bar.add_child(new St.Widget({
                 x_expand: true,
                 style: `height: 5px; border-radius: 3px; background-color: ${color};`,
             }));
         }
 
+        for (const [title, message, url] of results) {
+            if (entry.urls.has(url) || !/^https:\/\/linear\.app\/[^/\s]+\/(?:issue|project)\/[^\s]+$/.test(url))
+                continue;
+            entry.urls.add(url);
+            const text = new St.Label({text: this._sanitizeText(message, 480), style: 'font-size: 13px;'});
+            text.clutter_text.line_wrap = true;
+            const link = new St.Button({label: this._sanitizeText(title, 64) || 'Open in Linear',
+                x_align: Clutter.ActorAlign.START, can_focus: true, style_class: 'button'});
+            link.connect('clicked', () => this._openLinearResult(url));
+            entry.links.add_child(text);
+            entry.links.add_child(link);
+        }
+        entry.links.visible = entry.urls.size > 0;
         this._clearToastTimers(entry);
-        if (state === 'done' || state === 'error') {
-            const delay = state === 'done' ? DONE_DISMISS_MS : ERROR_DISMISS_MS;
-            entry.dismissId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
-                entry.dismissId = 0;
-                this._removeToast(id);
-                return GLib.SOURCE_REMOVE;
-            });
-        } else {
+        if (state === 'active') {
             entry.ttlId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, STALE_TTL_SECONDS, () => {
                 entry.ttlId = 0;
                 this._removeToast(id);
@@ -391,6 +428,7 @@ export default class HexFocus extends Extension {
             Main.layoutManager.removeChrome(this._toastBox);
             this._toastBox.destroy();
             this._toastBox = null;
+            this._toastList = null;
         } else {
             this._syncToastVisibility();
         }

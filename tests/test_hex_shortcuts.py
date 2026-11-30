@@ -308,6 +308,26 @@ class TypedDictationTests(unittest.TestCase):
 
 
 class TypedRequestTests(unittest.TestCase):
+    def test_completion_keeps_all_results_in_progress_and_skips_desktop_notification(self):
+        jobs, stopping = SimpleQueue(), Event()
+        request = shortcut.Dictation("Create two issues", "Editor", "fixture-request")
+        jobs.put(request)
+        results = tuple({"title": f"KIAN-{i}", "message": f"Created issue {i}",
+                         "url": f"https://linear.app/fixture/issue/KIAN-{i}"} for i in (1, 2))
+
+        def file_one(*_args, **_kwargs):
+            stopping.set()
+            return SimpleNamespace(notifications=results, error=None, reply=None)
+
+        with (patch.object(shortcut, "file_dictation", side_effect=file_one),
+              patch.object(shortcut, "record_history") as history,
+              patch.object(shortcut, "progress_update") as progress,
+              patch.object(shortcut, "notify") as notify):
+            shortcut.process_jobs(jobs, False, stopping)
+        progress.assert_called_once_with(request.issue_id, 4, 4, "Saved 2 issues", "done", results=results)
+        history.assert_called_once_with(request, results)
+        notify.assert_not_called()
+
     def test_typed_text_uses_the_same_queue_without_touching_the_microphone(self):
         jobs = SimpleQueue()
         text = "Create two independent issues.\nKeep the café details.\n"

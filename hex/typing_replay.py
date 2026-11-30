@@ -69,8 +69,9 @@ def _focus_notice(method, signature, *args):
         pass
 
 
-def progress_update(request_id, step, total, label, state="active"):
-    _focus_notice("Progress", "(suuss)", request_id, step, total, label, state)
+def progress_update(request_id, step, total, label, state="active", *, results=()):
+    links = [(item["title"], item["message"], item["url"]) for item in results]
+    _focus_notice("Progress", "(suussa(sss))", request_id, step, total, label, state, links)
 
 
 def progress_clear(request_id=""):
