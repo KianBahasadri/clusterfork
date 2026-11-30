@@ -239,7 +239,7 @@ function captureExecutionView(panel, scrollContainer, selection = null, activeEl
     selection: null,
   };
   [...panel.querySelectorAll("details")].forEach((item, index) => {
-    state.details[executionViewKey(item, index, "details")] = item.open;
+    state.details[executionViewKey(item, index, "details")] = Boolean(item.open && item.dataset?.closing !== "true");
   });
   [...panel.querySelectorAll(".execution-log")].forEach((item, index) => {
     state.logs[executionViewKey(item, index, "log")] = item.scrollTop;

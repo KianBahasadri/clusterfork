@@ -209,6 +209,188 @@ let lastUsageAlert = null;
 const TURN_ANIMATIONS = ["rainbow", "spinner", "pulse", "shimmer"];
 let activeTurnKey = "";
 let activeTurnAnimation = "";
+let wasTimingWorking = false;
+let projectsHydrated = false;
+const elementMotion = new WeakMap();
+
+function prefersReducedMotion() {
+  return Boolean(globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+}
+
+function clearMotionStyles(el, props = ["overflow", "transform", "height"]) {
+  if (!el?.style) return;
+  for (const prop of props) el.style[prop] = "";
+}
+
+function cancelElementMotion(el, props = ["overflow", "transform", "height"]) {
+  if (!el) return;
+  const animation = elementMotion.get(el);
+  if (animation) {
+    elementMotion.delete(el);
+    animation.cancel();
+  }
+  clearMotionStyles(el, props);
+}
+
+function springAnimate(el, keyframes, options = {}, onDone = null, cleanupProps = ["overflow", "transform", "height"]) {
+  if (!el) {
+    onDone?.("skipped");
+    return null;
+  }
+  cancelElementMotion(el, cleanupProps);
+  if (prefersReducedMotion() || typeof el.animate !== "function") {
+    onDone?.("skipped");
+    return null;
+  }
+  const animation = el.animate(keyframes, {
+    duration: options.duration ?? 280,
+    easing: options.easing ?? "ease-out",
+    fill: options.fill ?? "none",
+  });
+  elementMotion.set(el, animation);
+  const settle = (reason) => {
+    if (elementMotion.get(el) !== animation) return;
+    elementMotion.delete(el);
+    clearMotionStyles(el, cleanupProps);
+    onDone?.(reason);
+  };
+  animation.onfinish = () => settle("finish");
+  animation.oncancel = () => settle("cancel");
+  return animation;
+}
+
+function springEnter(el, {distance = 6, scale = 0.985, duration = 260} = {}) {
+  return springAnimate(el, [
+    {opacity: 0.72, transform: `translateY(${distance}px) scale(${scale})`},
+    {opacity: 1, transform: "translateY(-1.5px) scale(1.006)", offset: 0.62},
+    {opacity: 1, transform: "translateY(0.5px) scale(0.998)", offset: 0.84},
+    {opacity: 1, transform: "none"},
+  ], {duration}, null, ["transform", "opacity"]);
+}
+
+function springPop(el, {scale = 1.05, duration = 240} = {}) {
+  return springAnimate(el, [
+    {transform: "scale(0.94)"},
+    {transform: `scale(${scale})`, offset: 0.56},
+    {transform: "scale(0.985)", offset: 0.82},
+    {transform: "none"},
+  ], {duration}, null, ["transform"]);
+}
+
+function bindBouncyDetails(details, onStateChange = null) {
+  const summary = details?.querySelector?.(":scope > summary") || details?.children?.[0];
+  if (!details || !summary || summary.dataset?.bouncyBound === "1") return;
+  if (summary.dataset) summary.dataset.bouncyBound = "1";
+  summary.addEventListener("click", (event) => {
+    if (event.target?.closest?.("button, a, input, select, textarea")) return;
+    event.preventDefault();
+    const start = details.getBoundingClientRect().height;
+    const opening = details.dataset.closing === "true" ? true : !details.open;
+    if (opening) delete details.dataset.closing;
+    else details.dataset.closing = "true";
+    onStateChange?.(opening, details);
+    if (prefersReducedMotion() || typeof details.animate !== "function") {
+      delete details.dataset.closing;
+      cancelElementMotion(details, ["overflow", "height", "transform"]);
+      details.open = opening;
+      return;
+    }
+    details.open = true;
+    const end = opening ? details.getBoundingClientRect().height : summary.getBoundingClientRect().height;
+    const isGroup = details.classList?.contains?.("issue-group");
+    const delta = Math.abs(end - start);
+    const over = isGroup ? 16 : Math.min(14, Math.max(4, Math.round(delta * 0.12)));
+    const under = isGroup ? 6 : Math.min(6, Math.max(2, Math.round(delta * 0.05)));
+    const bounce = isGroup ? 12 : Math.min(10, Math.max(3, Math.round(delta * 0.09)));
+    const animation = springAnimate(details, [
+      {height: start + "px", transform: "translateY(0)"},
+      {height: Math.max(0, opening ? end + over : end) + "px", transform: "translateY(3px)", offset: 0.55},
+      {height: Math.max(0, opening ? end - under : end + bounce) + "px", transform: "translateY(-1.5px)", offset: 0.78},
+      {height: end + "px", transform: "translateY(0)"},
+    ], {duration: isGroup ? 480 : 340}, (reason) => {
+      if (reason === "finish" || reason === "skipped") {
+        delete details.dataset.closing;
+        details.open = opening;
+      }
+    }, ["overflow", "height", "transform"]);
+    if (animation) details.style.overflow = "clip";
+  });
+}
+
+function openModal(dialog) {
+  if (!dialog) return;
+  for (const other of document.querySelectorAll?.('dialog[data-closing="true"]') || []) {
+    if (other !== dialog) closeModal(other, {immediate: true});
+  }
+  if (dialog.dataset) delete dialog.dataset.closing;
+  cancelElementMotion(dialog, ["transform", "opacity"]);
+  if (!dialog.open) dialog.showModal?.();
+  springAnimate(dialog, [
+    {opacity: 0, transform: "translateY(10px) scale(0.95)"},
+    {opacity: 1, transform: "translateY(-2px) scale(1.015)", offset: 0.62},
+    {opacity: 1, transform: "translateY(1px) scale(0.996)", offset: 0.84},
+    {opacity: 1, transform: "none"},
+  ], {duration: 280}, null, ["transform", "opacity"]);
+}
+
+function closeModal(dialog, {immediate = false} = {}) {
+  if (!dialog?.open) return;
+  if (immediate || prefersReducedMotion() || typeof dialog.animate !== "function") {
+    if (dialog.dataset) delete dialog.dataset.closing;
+    cancelElementMotion(dialog, ["transform", "opacity"]);
+    dialog.close?.();
+    return;
+  }
+  if (dialog.dataset?.closing === "true") return;
+  if (dialog.dataset) dialog.dataset.closing = "true";
+  springAnimate(dialog, [
+    {opacity: 1, transform: "none"},
+    {opacity: 1, transform: "translateY(-3px) scale(1.015)", offset: 0.25},
+    {opacity: 0, transform: "translateY(8px) scale(0.95)"},
+  ], {duration: 180, fill: "forwards"}, (reason) => {
+    if (dialog.dataset?.closing !== "true") return;
+    delete dialog.dataset.closing;
+    if (reason === "finish" || reason === "skipped") {
+      dialog.close?.();
+      cancelElementMotion(dialog, ["transform", "opacity"]);
+    }
+  }, ["transform", "opacity"]);
+}
+
+function bindAnimatedDialog(dialog, {backdropClose = false, canCancel = null} = {}) {
+  if (!dialog || dialog.dataset?.modalBound === "1") return;
+  if (dialog.dataset) dialog.dataset.modalBound = "1";
+  dialog.addEventListener("cancel", (event) => {
+    if (canCancel && !canCancel()) {
+      event.preventDefault();
+      return;
+    }
+    if (prefersReducedMotion() || typeof dialog.animate !== "function") return;
+    event.preventDefault();
+    closeModal(dialog);
+  });
+  if (backdropClose) {
+    let backdropPressed = false;
+    dialog.addEventListener("pointerdown", (event) => {
+      const bounds = dialog.getBoundingClientRect?.();
+      if (!bounds) {
+        backdropPressed = event.target === dialog;
+        return;
+      }
+      backdropPressed = event.target === dialog
+        && (event.clientX < bounds.left || event.clientX > bounds.right
+          || event.clientY < bounds.top || event.clientY > bounds.bottom);
+    });
+    dialog.addEventListener("click", (event) => {
+      if (backdropPressed && event.target === dialog) closeModal(dialog);
+      backdropPressed = false;
+    });
+  }
+  dialog.addEventListener("close", () => {
+    if (dialog.dataset) delete dialog.dataset.closing;
+    cancelElementMotion(dialog, ["transform", "opacity"]);
+  });
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -523,7 +705,7 @@ function openHardStopConfirmation() {
     nodes.push(element("p", "Preserved for recovery: " + kept.join(" and ") + ".", "muted"));
   }
   hardStopWorkList.replaceChildren(...nodes);
-  if (!hardStopDialog.open) hardStopDialog.showModal?.();
+  openModal(hardStopDialog);
   hardStopCancel?.focus?.({preventScroll: true});
 }
 
@@ -756,14 +938,14 @@ function openConfig() {
   template.setAttribute("aria-describedby", "config-mcp-hint");
   byId("config-secret-feedback").textContent = "";
   byId("config-mcp-feedback").textContent = "";
-  if (!configDialog.open) configDialog.showModal();
+  openModal(configDialog);
   byId("config-close").focus();
   loadConfigState();
   loadConfigAgents();
 }
 
 function closeConfig() {
-  if (configDialog.open) configDialog.close();
+  closeModal(configDialog);
 }
 
 function renderRepoEnvButton() {
@@ -851,7 +1033,10 @@ function setRepoEnvBusy(busy, canSave = true) {
 }
 
 repoEnvButton?.addEventListener("click", async () => {
-  if (!selectedRepo || repoEnvDialog.open) return;
+  if (!selectedRepo || (repoEnvDialog.open && repoEnvDialog.dataset?.closing !== "true")) return;
+  repoEnvRequest?.abort();
+  repoEnvRows.clear();
+  byId("repo-env-rows").replaceChildren();
   const repo = selectedRepo;
   const request = new AbortController();
   repoEnvRequest = request;
@@ -859,7 +1044,7 @@ repoEnvButton?.addEventListener("click", async () => {
   byId("repo-env-title").textContent = repo + " .env";
   setRepoEnvFeedback("Loading .env…");
   setRepoEnvBusy(true);
-  repoEnvDialog.showModal();
+  openModal(repoEnvDialog);
   try {
     const data = await api("/api/repo-env?repo=" + encodeURIComponent(repo), {
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(55000)]),
@@ -879,7 +1064,8 @@ repoEnvButton?.addEventListener("click", async () => {
 });
 
 byId("repo-env-add")?.addEventListener("click", () => addRepoEnvRow().focus());
-byId("repo-env-cancel")?.addEventListener("click", () => repoEnvDialog.close());
+byId("repo-env-cancel")?.addEventListener("click", () => closeModal(repoEnvDialog));
+bindAnimatedDialog(repoEnvDialog);
 repoEnvDialog?.addEventListener("close", () => {
   repoEnvRequest?.abort();
   repoEnvRequest = null;
@@ -918,7 +1104,7 @@ byId("repo-env-form")?.addEventListener("submit", async (event) => {
       body: JSON.stringify({repo: repoEnvDialog.dataset.repo, entries}),
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(55000)]),
     });
-    if (request === repoEnvRequest && repoEnvDialog.open) repoEnvDialog.close();
+    if (request === repoEnvRequest && repoEnvDialog.open) closeModal(repoEnvDialog);
   } catch (error) {
     if (request !== repoEnvRequest || !repoEnvDialog.open) return;
     setRepoEnvFeedback(error.message, true);
@@ -1084,6 +1270,10 @@ function renderIssue(issue, today, cardOnly = false) {
     const body = element("div", "", "plan issue-markdown");
     body.innerHTML = issue.planHtml;
     plan.append(summary, body);
+    bindBouncyDetails(plan, (opening) => {
+      if (opening) expandedPlans.add(issue.identifier);
+      else expandedPlans.delete(issue.identifier);
+    });
     if (!task && (!issue.state?.type || issue.state.type === "backlog")) {
       if (issue.planHash) {
         const actions = element("div", "", "plan-proposal-actions");
@@ -1200,11 +1390,17 @@ function bindPlanCardPopup(button, issueId) {
     popup.style.left = Math.max(12, Math.min(anchor.left, window.innerWidth - width - 12)) + "px";
     popup.style.top = Math.max(12, Math.min(anchor.top >= height + 16 ? anchor.top - height - 4 : anchor.bottom + 4,
       window.innerHeight - height - 12)) + "px";
+    springAnimate(popup, [
+      {opacity: 0, transform: "translateY(6px) scale(0.95)"},
+      {opacity: 1, transform: "translateY(-1.5px) scale(1.015)", offset: 0.62},
+      {opacity: 1, transform: "none"},
+    ], {duration: 240}, null, ["transform", "opacity"]);
     let closeTimer;
     const cancelClose = () => clearTimeout(closeTimer);
     const close = () => {
       if (planCardPopup?.node !== popup) return;
       cancelClose();
+      cancelElementMotion(popup, ["transform", "opacity"]);
       button.removeEventListener("pointerleave", maybeClose);
       button.removeEventListener("blur", maybeClose);
       window.removeEventListener("resize", close);
@@ -1542,35 +1738,6 @@ async function proposePlan(issue, button) {
   }
 }
 
-function toggleIssueGroup(event) {
-  event.preventDefault();
-  const summary = event.currentTarget;
-  const group = summary.parentElement;
-  const start = group.getBoundingClientRect().height;
-  for (const animation of group.getAnimations()) animation.cancel();
-  const opening = collapsedGroups.has(group.dataset.group);
-  if (opening) collapsedGroups.delete(group.dataset.group);
-  else collapsedGroups.add(group.dataset.group);
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    group.open = opening;
-    group.style.overflow = "";
-    return;
-  }
-  group.open = true;
-  const end = opening ? group.getBoundingClientRect().height : summary.getBoundingClientRect().height;
-  group.style.overflow = "clip";
-  const animation = group.animate([
-    {height: start + "px", transform: "translateY(0)"},
-    {height: (opening ? end + 16 : end) + "px", transform: "translateY(4px)", offset: .55},
-    {height: (opening ? end - 6 : end + 12) + "px", transform: "translateY(-2px)", offset: .78},
-    {height: end + "px", transform: "translateY(0)"},
-  ], {duration: 480, easing: "ease-out"});
-  animation.onfinish = () => {
-    group.open = opening;
-    group.style.overflow = "";
-  };
-}
-
 const issueGroupTypes = {
   Unsure: "backlog", Backlog: "backlog", Todo: "unstarted", "In Progress": "started",
   Done: "completed", Canceled: "canceled", Duplicate: "duplicate",
@@ -1588,18 +1755,18 @@ function startIssueDrag(event, issue, row) {
 }
 
 function shiftIssueCards(list, update) {
-  if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+  if (prefersReducedMotion()) {
     update();
     return;
   }
   const cards = [...list.children].filter((node) => node.dataset.issueCard);
   const positions = cards.map((card) => card.getBoundingClientRect().top);
-  for (const card of cards) card.getAnimations().forEach((animation) => animation.cancel());
+  for (const card of cards) cancelElementMotion(card, ["transform"]);
   update();
   cards.forEach((card, index) => {
     const offset = positions[index] - card.getBoundingClientRect().top;
-    if (offset) card.animate([{transform: `translateY(${offset}px)`}, {transform: "none"}],
-      {duration: 180, easing: "cubic-bezier(.2,.8,.2,1)"});
+    if (offset) springAnimate(card, [{transform: `translateY(${offset}px)`}, {transform: "none"}],
+      {duration: 180, easing: "cubic-bezier(.2,.8,.2,1)"}, null, ["transform"]);
   });
 }
 
@@ -1677,12 +1844,13 @@ async function moveIssue(issue, state, targetGroup) {
 }
 
 function settleIssueMove(identifier) {
-  if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-  byId("issue-open-" + identifier)?.closest(".issue")?.animate([
+  const card = byId("issue-open-" + identifier)?.closest?.(".issue");
+  if (!card) return;
+  springAnimate(card, [
     {transform: "translateY(-8px)"},
     {transform: "translateY(2px)", offset: .65},
     {transform: "none"},
-  ], {duration: 260, easing: "ease-out"});
+  ], {duration: 260}, null, ["transform"]);
 }
 
 function issueMoveConfirmed(issue, move) {
@@ -1695,7 +1863,6 @@ function renderIssueGroup(name, rows, today) {
   group.open = !collapsedGroups.has(group.dataset.group);
   const summary = element("summary");
   summary.id = "status-summary-" + encodeURIComponent(name);
-  summary.addEventListener("click", toggleIssueGroup);
   const heading = element("span", "", "issue-group-heading");
   if (rows.length) heading.append(stateIcon(rows[0].state));
   heading.append(element("span", name, "issue-group-name"),
@@ -1723,6 +1890,10 @@ function renderIssueGroup(name, rows, today) {
     moveIssue(issue, state, group.dataset.group);
   });
   group.append(summary, list);
+  bindBouncyDetails(group, (opening) => {
+    if (opening) collapsedGroups.delete(group.dataset.group);
+    else collapsedGroups.add(group.dataset.group);
+  });
   return group;
 }
 
@@ -1754,15 +1925,33 @@ function applyPaneState() {
 function setPaneCollapsed(kind, collapsed) {
   if (kind === "backlog") {
     if (collapsed && !backlogCollapsed) backlogScroll.set(selected, backlog.scrollTop);
+    const changed = backlogCollapsed !== collapsed;
     backlogCollapsed = collapsed;
     applyPaneState();
     if (!collapsed) backlog.scrollTop = backlogScroll.get(selected) || 0;
+    if (changed) {
+      springAnimate(backlogToggle, [
+        {transform: "scale(1)"},
+        {transform: "scale(1.08)", offset: 0.45},
+        {transform: "none"},
+      ], {duration: 240}, null, ["transform"]);
+      if (!collapsed) springEnter(backlog, {distance: 6, duration: 260});
+    }
     return;
   }
   if (collapsed && !queueCollapsed) statusScroll.set(selected, statusIssues.scrollTop);
+  const changed = queueCollapsed !== collapsed;
   queueCollapsed = collapsed;
   applyPaneState();
   if (!collapsed) statusIssues.scrollTop = statusScroll.get(selected) || 0;
+  if (changed) {
+    springAnimate(queueToggle, [
+      {transform: "scale(1)"},
+      {transform: "scale(1.08)", offset: 0.45},
+      {transform: "none"},
+    ], {duration: 240}, null, ["transform"]);
+    if (!collapsed) springEnter(statusIssues, {distance: 6, duration: 260});
+  }
 }
 
 function renderPanes() {
@@ -1772,7 +1961,7 @@ function renderPanes() {
   }
   panesNeedRender = false;
   for (const plan of document.querySelectorAll("details[data-issue]")) {
-    if (plan.open) expandedPlans.add(plan.dataset.issue);
+    if (plan.open && plan.dataset?.closing !== "true") expandedPlans.add(plan.dataset.issue);
     else expandedPlans.delete(plan.dataset.issue);
   }
   const focused = [backlogPane, statusPane].some((pane) => pane.contains(document.activeElement))
@@ -2110,6 +2299,7 @@ function renderKubectlApprovals(cards) {
       details.dataset.id = item.id;
       details.open = openManifests.has(item.id);
       details.append(element("summary", "Manifest"), element("pre", item.manifest));
+      bindBouncyDetails(details);
       card.append(details);
     }
     if (item.status === "pending") {
@@ -2205,76 +2395,195 @@ function saveChipOrder(tabs, source, index) {
   renderProjectIndicators();
 }
 
-function startProjectDrag(event, source) {
-  endProjectDrag();
-  const tabs = projectChipGroup(source);
-  if (tabs.length < 2) {
-    event.preventDefault();
-    return;
-  }
-  for (const tab of tabs) tab.getAnimations?.().forEach((animation) => animation.cancel());
-  const bounds = repos.getBoundingClientRect();
-  const sourceBounds = source.getBoundingClientRect();
-  const originalIndex = tabs.indexOf(source);
-  projectDrag = {
-    source, tabs, originalIndex, index: originalIndex,
-    xOffset: event.clientX - (sourceBounds.left + sourceBounds.width / 2),
-    // Use the original slots so a shifting neighbor cannot reverse its own swap.
-    slots: tabs.filter((tab) => tab !== source).map((tab) => {
-      const box = tab.getBoundingClientRect();
-      return {middle: box.left - bounds.left + repos.scrollLeft + box.width / 2,
-        top: box.top - bounds.top, bottom: box.bottom - bounds.top};
-    }),
-  };
-  suppressProjectClick = true;
-  repos.dataset.dragGroup = source.dataset.chipGroup;
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", source.dataset.project);
-  }
-}
+let dragCanceledByEscape = false;
+let suppressProjectClickTimer = 0;
 
 function previewChipOrder(drag, index) {
   if (drag.index === index) return;
   drag.index = index;
-  const animate = !globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const animate = !prefersReducedMotion();
   const before = animate ? drag.tabs.map((tab) => tab.getBoundingClientRect()) : [];
-  for (const tab of drag.tabs) tab.getAnimations?.().forEach((animation) => animation.cancel());
+  for (const tab of drag.tabs) {
+    if (tab !== drag.source) cancelElementMotion(tab, ["transform"]);
+  }
   orderWithChipAt(drag.tabs, drag.source, index).forEach((tab, i) => { tab.style.order = i + 1; });
+  const prevTransform = drag.source.style.transform;
+  drag.source.style.transform = "";
+  drag.layoutRects = drag.tabs.map((tab) => tab.getBoundingClientRect());
+  drag.source.style.transform = prevTransform;
   if (!animate) return;
-  const after = drag.tabs.map((tab) => tab.getBoundingClientRect());
+  const after = drag.layoutRects;
   drag.tabs.forEach((tab, i) => {
     if (tab === drag.source) return;
     const x = before[i].left - after[i].left;
     const y = before[i].top - after[i].top;
-    if (x || y) tab.animate?.([{transform: `translate(${x}px, ${y}px)`}, {transform: "none"}],
-      {duration: 150, easing: "cubic-bezier(.2, .8, .2, 1)"});
+    if (x || y) {
+      springAnimate(tab, [
+        {transform: `translate(${x}px, ${y}px)`},
+        {transform: `translate(${-x * 0.08}px, ${-y * 0.08}px)`, offset: 0.68},
+        {transform: "none"},
+      ], {duration: 240}, null, ["transform"]);
+    }
   });
 }
 
-function projectDropIndex(event, drag) {
-  const target = event.target.closest?.(".project-chip");
-  if (target ? !drag.tabs.includes(target) : event.target !== drag.source.parentNode) return null;
-  const bounds = repos.getBoundingClientRect();
-  const x = event.clientX - bounds.left + repos.scrollLeft - drag.xOffset;
-  const y = event.clientY - bounds.top;
-  const next = drag.slots.findIndex((slot, index) => y < slot.top - 4
-    || (y <= slot.bottom + 4 && x < slot.middle + (index < drag.index ? -4 : 4)));
-  return next < 0 ? drag.slots.length : next;
+function beginProjectPointerDrag(event, source) {
+  if (event.isPrimary === false) return;
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  if (event.button && event.button !== 0) return;
+  endProjectDrag(false);
+  const tabs = projectChipGroup(source);
+  if (tabs.length < 2) return;
+  const originalIndex = tabs.indexOf(source);
+  if (originalIndex < 0) return;
+  try { source.setPointerCapture?.(event.pointerId); } catch {}
+  projectDrag = {
+    source,
+    tabs,
+    originalIndex,
+    index: originalIndex,
+    pointerId: event.pointerId ?? 0,
+    downX: event.clientX,
+    downY: event.clientY,
+    started: false,
+    singleRow: true,
+    sourceWidth: 0,
+    sourceHeight: 0,
+    initialLeft: 0,
+    initialTop: 0,
+    groupMinLeft: 0,
+    groupMaxRight: 0,
+    groupMinTop: 0,
+    groupMaxBottom: 0,
+    layoutRects: null,
+  };
 }
 
-function endProjectDrag(commit = false) {
+function activateProjectPointerDrag(drag) {
+  drag.started = true;
+  dragCanceledByEscape = false;
+  clearTimeout(suppressProjectClickTimer);
+  suppressProjectClick = true;
+  for (const tab of drag.tabs) cancelElementMotion(tab, ["transform"]);
+  const rects = drag.tabs.map((tab) => tab.getBoundingClientRect());
+  const sourceRect = rects[drag.originalIndex];
+  drag.sourceWidth = sourceRect.width;
+  drag.sourceHeight = sourceRect.height;
+  drag.initialLeft = sourceRect.left;
+  drag.initialTop = sourceRect.top;
+  drag.groupMinLeft = Math.min(...rects.map((r) => r.left));
+  drag.groupMaxRight = Math.max(...rects.map((r) => r.right));
+  drag.groupMinTop = Math.min(...rects.map((r) => r.top));
+  drag.groupMaxBottom = Math.max(...rects.map((r) => r.bottom));
+  drag.singleRow = (drag.groupMaxBottom - drag.groupMinTop) <= (sourceRect.height + 6);
+  drag.layoutRects = rects;
+  drag.tabs.forEach((tab, i) => { tab.style.order = i + 1; });
+  repos.dataset.dragGroup = drag.source.dataset.chipGroup;
+  drag.source.dataset.dragging = "true";
+}
+
+function moveProjectPointerDrag(event) {
+  const drag = projectDrag;
+  if (!drag || (event.pointerId ?? 0) !== drag.pointerId) return;
+  if (!drag.started) {
+    if (Math.hypot(event.clientX - drag.downX, event.clientY - drag.downY) < 5) return;
+    activateProjectPointerDrag(drag);
+  }
+  const rawLeft = drag.initialLeft + (event.clientX - drag.downX);
+  const clampedLeft = Math.max(drag.groupMinLeft, Math.min(drag.groupMaxRight - drag.sourceWidth, rawLeft));
+  const clampedRight = clampedLeft + drag.sourceWidth;
+  let clampedTop = drag.initialTop;
+  if (!drag.singleRow) {
+    const rawTop = drag.initialTop + (event.clientY - drag.downY);
+    clampedTop = Math.max(drag.groupMinTop, Math.min(drag.groupMaxBottom - drag.sourceHeight, rawTop));
+  }
+  for (let step = 0; step < drag.tabs.length; step++) {
+    const ordered = orderWithChipAt(drag.tabs, drag.source, drag.index);
+    let nextIndex = drag.index;
+    if (drag.index < ordered.length - 1) {
+      const rightTab = ordered[drag.index + 1];
+      const nr = drag.layoutRects[drag.tabs.indexOf(rightTab)];
+      const neighborMid = nr.left + nr.width / 2;
+      const onLowerRow = !drag.singleRow && nr.top > clampedTop + drag.sourceHeight * 0.6;
+      const sameRow = drag.singleRow || (nr.bottom >= clampedTop && nr.top <= clampedTop + drag.sourceHeight);
+      if (onLowerRow ? (clampedTop + drag.sourceHeight / 2 > nr.top) : (sameRow && clampedRight > neighborMid)) {
+        nextIndex = drag.index + 1;
+      }
+    }
+    if (nextIndex === drag.index && drag.index > 0) {
+      const leftTab = ordered[drag.index - 1];
+      const lr = drag.layoutRects[drag.tabs.indexOf(leftTab)];
+      const neighborMid = lr.left + lr.width / 2;
+      const onUpperRow = !drag.singleRow && lr.bottom < clampedTop + drag.sourceHeight * 0.4;
+      const sameRow = drag.singleRow || (lr.bottom >= clampedTop && lr.top <= clampedTop + drag.sourceHeight);
+      if (onUpperRow ? (clampedTop + drag.sourceHeight / 2 < lr.bottom) : (sameRow && clampedLeft < neighborMid)) {
+        nextIndex = drag.index - 1;
+      }
+    }
+    if (nextIndex === drag.index) break;
+    previewChipOrder(drag, nextIndex);
+  }
+  const slotRect = drag.layoutRects[drag.originalIndex];
+  const tx = clampedLeft - slotRect.left;
+  const ty = drag.singleRow ? 0 : (clampedTop - slotRect.top);
+  drag.source.style.transform = ty ? `translate(${tx}px, ${ty}px)` : `translateX(${tx}px)`;
+}
+
+function endProjectDrag(commit = false, {fromEscape = false} = {}) {
   const drag = projectDrag;
   if (!drag) return;
   projectDrag = null;
+  try {
+    if (drag.source.hasPointerCapture?.(drag.pointerId)) {
+      drag.source.releasePointerCapture(drag.pointerId);
+    }
+  } catch {}
+  if (!drag.started) return;
+  const fromRect = drag.source.getBoundingClientRect();
+  const projectId = drag.source.dataset.project;
   delete repos.dataset.dragGroup;
   delete drag.source.dataset.dragging;
-  setTimeout(() => { if (!projectDrag) suppressProjectClick = false; }, 0);
+  drag.source.style.transform = "";
+  clearTimeout(suppressProjectClickTimer);
+  if (fromEscape) {
+    dragCanceledByEscape = true;
+    suppressProjectClick = true;
+    suppressProjectClickTimer = setTimeout(() => {
+      dragCanceledByEscape = false;
+      if (!projectDrag) suppressProjectClick = false;
+    }, 1000);
+  } else {
+    suppressProjectClickTimer = setTimeout(() => {
+      if (!projectDrag && !dragCanceledByEscape) suppressProjectClick = false;
+    }, 0);
+  }
   if (commit && drag.index !== drag.originalIndex) {
     saveChipOrder(drag.tabs, drag.source, drag.index);
+    const settled = projectTabs().find((tab) => tab.dataset.project === projectId);
+    if (settled) {
+      const toRect = settled.getBoundingClientRect();
+      const dx = fromRect.left - toRect.left;
+      const dy = fromRect.top - toRect.top;
+      springAnimate(settled, [
+        {transform: `translate(${dx}px, ${dy}px)`},
+        {transform: "scale(1.05)", offset: 0.62},
+        {transform: "scale(0.985)", offset: 0.84},
+        {transform: "none"},
+      ], {duration: 280}, null, ["transform"]);
+    }
   } else {
     previewChipOrder(drag, drag.originalIndex);
     for (const tab of drag.tabs) tab.style.order = "";
+    const toRect = drag.source.getBoundingClientRect();
+    const dx = fromRect.left - toRect.left;
+    const dy = fromRect.top - toRect.top;
+    if (dx || dy) {
+      springAnimate(drag.source, [
+        {transform: `translate(${dx}px, ${dy}px)`},
+        {transform: "scale(1.03)", offset: 0.65},
+        {transform: "none"},
+      ], {duration: 260}, null, ["transform"]);
+    }
   }
 }
 
@@ -2294,13 +2603,11 @@ function buildProjectTab(project, index, group) {
   tab.dataset.repo = project.repo || "";
   tab.dataset.chipGroup = group;
   if (group === "paused") tab.dataset.paused = "true";
-  tab.draggable = true;
   tab.addEventListener("click", () => {
     if (suppressProjectClick) return;
     selectProject(project.id);
   });
-  tab.addEventListener("dragstart", (event) => startProjectDrag(event, tab));
-  tab.addEventListener("dragend", () => endProjectDrag());
+  tab.addEventListener("pointerdown", (event) => beginProjectPointerDrag(event, tab));
   return tab;
 }
 
@@ -2352,10 +2659,11 @@ function syncProjectChipOrder() {
   renderProjectIndicators();
 }
 
-function syncProjectGroup(group, toggle = byId(`${group}-projects-toggle`), list = byId(`${group}-projects-list`)) {
+function syncProjectGroup(group, toggle = byId(`${group}-projects-toggle`), list = byId(`${group}-projects-list`), animate = false) {
   const label = toggle?.querySelector(".project-group-label");
   if (!label || !list) return;
   const open = projectGroupsOpen[group];
+  const wasOpen = toggle.getAttribute?.("aria-expanded") === "true";
   const title = `${open ? "Hide" : "Show"} ${group} projects`;
   toggle.setAttribute("aria-expanded", String(open));
   toggle.setAttribute("aria-label", title);
@@ -2365,6 +2673,20 @@ function syncProjectGroup(group, toggle = byId(`${group}-projects-toggle`), list
     tab.hidden = !open && !(group === "sleeping" && tab.dataset.project === selected);
   }
   list.hidden = Array.from(list.children).every((tab) => tab.hidden);
+  if (!animate || open === wasOpen) return;
+  springPop(toggle, {scale: 1.07, duration: 260});
+  if (open && !list.hidden) {
+    const visible = Array.from(list.children).filter((tab) => !tab.hidden);
+    visible.forEach((tab, idx) => {
+      springAnimate(tab, [
+        {opacity: 0, transform: "translateX(-8px) scale(0.92)"},
+        {opacity: 1, transform: "translateX(2px) scale(1.03)", offset: 0.6},
+        {opacity: 1, transform: "none"},
+      ], {duration: 260 + Math.min(idx, 5) * 20}, null, ["transform", "opacity"]);
+    });
+  } else if (!open) {
+    springPop(label, {scale: 1.06, duration: 240});
+  }
 }
 
 function renderProjectChips() {
@@ -2395,7 +2717,7 @@ function renderProjectChips() {
     syncProjectGroup(group, toggle, list);
     toggle.addEventListener("click", () => {
       projectGroupsOpen[group] = !projectGroupsOpen[group];
-      syncProjectGroup(group, toggle, list);
+      syncProjectGroup(group, toggle, list, true);
       renderProjectIndicators();
     });
     section.append(toggle, list);
@@ -2435,15 +2757,18 @@ function updateProjects(projects, redraw) {
     if (redraw || JSON.stringify(previous) !== JSON.stringify(issueCache.get(selected))) renderPanes();
     return;
   }
+  const initialHydration = !projectsHydrated;
+  projectsHydrated = true;
   projectsKey = key;
   const focused = repos.contains(document.activeElement);
   renderProjectChips();
-  selectProject(selectableProject(projects, selected));
+  selectProject(selectableProject(projects, selected), {animate: !initialHydration});
   if (focused) repos.querySelector('[aria-selected="true"]')?.focus({preventScroll: true});
 }
 
-function selectProject(project) {
+function selectProject(project, {animate = true} = {}) {
   if (project !== selected && issueDrag) endIssueDrag();
+  const prevSelected = selected;
   capturePaneScroll();
   if (project !== selected) resetComposerSummary();
   selected = project;
@@ -2477,6 +2802,13 @@ function selectProject(project) {
   renderRepoEnvButton();
   renderPanes();
   restorePaneScroll(project);
+  if (animate && projectsHydrated && (project !== prevSelected || switchedRepo)) {
+    const selectedTab = projectTabs().find((chip) => chip.dataset.project === project);
+    if (selectedTab) springPop(selectedTab, {scale: 1.05, duration: 300});
+    if (!backlogCollapsed) springEnter(backlog, {distance: 6, duration: 250});
+    if (!queueCollapsed) springEnter(statusIssues, {distance: 6, duration: 250});
+    if (switchedRepo) springEnter(chatLog, {distance: 6, duration: 260});
+  }
   if (switchedRepo) wakePoll();
 }
 
@@ -2495,7 +2827,7 @@ function openImageModal(src, alt, trigger = null) {
   img.src = src;
   img.alt = alt || "Attached image preview";
   if (caption) caption.textContent = alt || "Image preview";
-  if (!dialog.open) dialog.showModal?.();
+  openModal(dialog);
   byId("image-close")?.focus?.({preventScroll: true});
 }
 
@@ -2560,7 +2892,7 @@ function renderActivityItem(item) {
     details.dataset.state = item.state || "done";
     details.open = item.state === "active" || (id && expandedActivity.has(id));
     details.addEventListener("toggle", () => {
-      if (!id) return;
+      if (!id || details.dataset.closing === "true") return;
       if (details.open) expandedActivity.add(id);
       else expandedActivity.delete(id);
     });
@@ -2568,6 +2900,11 @@ function renderActivityItem(item) {
     summary.append(element("span", item.state === "active" ? "Thinking…" : "Thought", "activity-label"));
     const body = element("pre", item.text || "", "activity-body");
     details.append(summary, body);
+    bindBouncyDetails(details, (opening) => {
+      if (!id) return;
+      if (opening) expandedActivity.add(id);
+      else expandedActivity.delete(id);
+    });
     return details;
   }
   if (kind === "tool") {
@@ -2576,7 +2913,7 @@ function renderActivityItem(item) {
     details.dataset.state = item.state || "done";
     details.open = id ? expandedActivity.has(id) : false;
     details.addEventListener("toggle", () => {
-      if (!id) return;
+      if (!id || details.dataset.closing === "true") return;
       if (details.open) expandedActivity.add(id);
       else expandedActivity.delete(id);
     });
@@ -2601,6 +2938,11 @@ function renderActivityItem(item) {
       body.append(element("p", item.state === "active" ? "Running…" : "No output.", "muted"));
     }
     details.append(body);
+    bindBouncyDetails(details, (opening) => {
+      if (!id) return;
+      if (opening) expandedActivity.add(id);
+      else expandedActivity.delete(id);
+    });
     return details;
   }
   return null;
@@ -2637,6 +2979,7 @@ function createMessage(item) {
     const body = element("div", item.meta.compactionHtml ? "" : (item.meta.compactionText || ""), "compaction-body issue-markdown");
     if (item.meta.compactionHtml) body.innerHTML = item.meta.compactionHtml;
     details.append(summary, body);
+    bindBouncyDetails(details);
     entry.append(heading, details);
   } else {
     entry.append(heading);
@@ -2868,6 +3211,7 @@ function buildCollapsedSession(priorNodes, meaningful, reason) {
     body.append(node);
   }
   details.append(summary, body);
+  bindBouncyDetails(details);
   return details;
 }
 
@@ -3508,6 +3852,9 @@ function showCoordinatorStatus() {
         + (!working && completedAt ? " · " + clockTime(completedAt) : "");
     }
   }
+  const activeWork = Boolean(working || compacting === "running");
+  if (activeWork) timing.dataset.working = "true";
+  else delete timing.dataset.working;
   const animateWorking = working && compacting !== "running";
   if (animateWorking) {
     const turnKey = String(startedAt);
@@ -3521,6 +3868,15 @@ function showCoordinatorStatus() {
     activeTurnAnimation = "";
     if (timing.dataset.animation) timing.dataset.animation = "";
   }
+  if (activeWork && !wasTimingWorking) {
+    springAnimate(timing, [
+      {opacity: 0, transform: "translateY(6px) scale(0.92)"},
+      {opacity: 1, transform: "translateY(-1.5px) scale(1.05)", offset: 0.58},
+      {opacity: 1, transform: "translateY(0) scale(0.99)", offset: 0.82},
+      {opacity: 1, transform: "none"},
+    ], {duration: 300}, null, ["transform", "opacity"]);
+  }
+  wasTimingWorking = activeWork;
   interrupt.hidden = !canInterrupt;
 }
 
@@ -3812,28 +4168,27 @@ async function interruptTurn() {
   }
 }
 
-document.addEventListener("dragover", (event) => {
-  const drag = projectDrag;
-  if (!drag) return;
-  const index = projectDropIndex(event, drag);
-  if (index === null) {
-    previewChipOrder(drag, drag.originalIndex);
+document.addEventListener("pointermove", moveProjectPointerDrag);
+document.addEventListener("pointerup", (event) => {
+  if (dragCanceledByEscape) {
+    dragCanceledByEscape = false;
+    clearTimeout(suppressProjectClickTimer);
+    suppressProjectClickTimer = setTimeout(() => {
+      if (!projectDrag) suppressProjectClick = false;
+    }, 0);
     return;
   }
-  event.preventDefault();
-  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-  drag.source.dataset.dragging = "true";
-  previewChipOrder(drag, index);
+  if (projectDrag && (event.pointerId ?? 0) === projectDrag.pointerId) {
+    endProjectDrag(true);
+  }
 });
-
-repos.addEventListener("drop", (event) => {
-  const drag = projectDrag;
-  if (!drag) return;
-  const index = projectDropIndex(event, drag);
-  if (index === null) return;
-  event.preventDefault();
-  previewChipOrder(drag, index);
-  endProjectDrag(true);
+document.addEventListener("pointercancel", (event) => {
+  if (projectDrag && (event.pointerId ?? 0) === projectDrag.pointerId) {
+    endProjectDrag(false);
+  }
+});
+globalThis.addEventListener?.("blur", () => {
+  if (projectDrag) endProjectDrag(false);
 });
 
 repos.addEventListener("keydown", (event) => {
@@ -3902,6 +4257,7 @@ function matchingCommands() {
 }
 
 function hideCommands() {
+  cancelElementMotion(commandList, ["transform", "opacity"]);
   commandList.hidden = true;
   messageField.removeAttribute("aria-activedescendant");
 }
@@ -3942,9 +4298,17 @@ function renderCommands() {
     option.addEventListener("click", () => chooseCommand(index, true));
     return option;
   });
+  const wasHidden = commandList.hidden;
   commandList.replaceChildren(...rows);
   commandList.hidden = false;
   highlightOption(Math.max(0, commandOptions.findIndex(([value]) => value === previous)));
+  if (wasHidden) {
+    springAnimate(commandList, [
+      {opacity: 0, transform: "translateY(8px) scale(0.97)"},
+      {opacity: 1, transform: "translateY(-2px) scale(1.01)", offset: 0.62},
+      {opacity: 1, transform: "none"},
+    ], {duration: 220}, null, ["transform", "opacity"]);
+  }
 }
 
 function writeDraft(value, suggest = false) {
@@ -4149,18 +4513,16 @@ configControlHardStop?.addEventListener("click", async () => {
   }
   openHardStopConfirmation();
 });
-hardStopCancel?.addEventListener("click", () => hardStopDialog?.close?.());
+hardStopCancel?.addEventListener("click", () => closeModal(hardStopDialog));
 hardStopConfirm?.addEventListener("click", () => {
-  hardStopDialog?.close?.();
+  closeModal(hardStopDialog);
   mutateConfig(
     {action: "hard_stop_symphony"},
     configControlFeedback,
     "Symphony hard stopped and paused.",
   );
 });
-hardStopDialog?.addEventListener("click", (event) => {
-  if (event.target === hardStopDialog) hardStopDialog.close?.();
-});
+bindAnimatedDialog(hardStopDialog, {backdropClose: true});
 hardStopDialog?.addEventListener("close", () => {
   if (configDialog.open) configControlHardStop?.focus?.({preventScroll: true});
   maybeAutoReload();
@@ -4231,6 +4593,7 @@ configDialog.addEventListener("keydown", (event) => {
     first.focus();
   }
 });
+bindAnimatedDialog(configDialog);
 configDialog.addEventListener("close", () => {
   if (configDialog.open) return;
   configRequest++;
@@ -4244,19 +4607,8 @@ configDialog.addEventListener("close", () => {
 });
 byId("issue-dialog")?.addEventListener("close", maybeAutoReload);
 const imageDialog = byId("image-dialog");
-byId("image-close")?.addEventListener("click", () => imageDialog?.close?.());
-let imageBackdropPressed = false;
-imageDialog?.addEventListener("pointerdown", (event) => {
-  const bounds = imageDialog.getBoundingClientRect?.();
-  if (!bounds) return;
-  imageBackdropPressed = event.target === imageDialog
-    && (event.clientX < bounds.left || event.clientX > bounds.right
-      || event.clientY < bounds.top || event.clientY > bounds.bottom);
-});
-imageDialog?.addEventListener("click", (event) => {
-  if (imageBackdropPressed && event.target === imageDialog) imageDialog.close?.();
-  imageBackdropPressed = false;
-});
+byId("image-close")?.addEventListener("click", () => closeModal(imageDialog));
+bindAnimatedDialog(imageDialog, {backdropClose: true});
 imageDialog?.addEventListener("close", () => {
   const img = byId("image-dialog-img");
   if (img) img.src = "";
@@ -4264,6 +4616,7 @@ imageDialog?.addEventListener("close", () => {
   imageTrigger = null;
   maybeAutoReload();
 });
+bindBouncyDetails(document.querySelector?.(".diagram-source-wrap"));
 backlogToggle.addEventListener("click", () => setPaneCollapsed("backlog", !backlogCollapsed));
 queueToggle.addEventListener("click", () => setPaneCollapsed("queue", !queueCollapsed));
 applyPaneState();
@@ -4466,24 +4819,24 @@ function activateSpotlightItem(index) {
 
 function openSpotlight() {
   if (!spotlightDialog || !spotlightInput) return;
-  if (shortcutDialog?.open) shortcutDialog.close?.();
+  if (shortcutDialog?.open) closeModal(shortcutDialog, {immediate: true});
   spotlightReturnFocus = document.activeElement || spotlightTrigger;
   if (spotlightError) {
     spotlightError.textContent = "";
     spotlightError.hidden = true;
   }
   spotlightInput.value = "";
-  if (!spotlightDialog.open) spotlightDialog.showModal?.();
+  openModal(spotlightDialog);
   spotlightTrigger?.setAttribute?.("aria-expanded", "true");
   spotlightInput.setAttribute("aria-expanded", "true");
   renderSpotlightResults();
   spotlightInput.focus?.({preventScroll: true});
 }
 
-function closeSpotlight(restoreFocus = true) {
+function closeSpotlight(restoreFocus = true, immediate = false) {
   if (!spotlightDialog?.open) return;
   if (!restoreFocus) spotlightReturnFocus = null;
-  spotlightDialog.close?.();
+  closeModal(spotlightDialog, {immediate});
 }
 
 function setShortcutFeedback(text, isError = false) {
@@ -4524,11 +4877,11 @@ function openShortcutDialog() {
   if (!shortcutDialog) return;
   shortcutReturnFocus = spotlightDialog?.open
     ? spotlightTrigger : (document.activeElement || spotlightTrigger);
-  closeSpotlight(false);
+  closeSpotlight(false, true);
   recordingShortcutId = "";
   setShortcutFeedback("");
   renderShortcutList();
-  if (!shortcutDialog.open) shortcutDialog.showModal?.();
+  openModal(shortcutDialog);
   shortcutClose?.focus?.({preventScroll: true});
 }
 
@@ -4590,9 +4943,11 @@ async function saveAppearanceChange(patch) {
 }
 
 configAppearanceTimestamps?.addEventListener("change", () => {
+  springPop(configAppearanceTimestamps.closest?.(".config-toggle-row") || configAppearanceTimestamps, {scale: 1.03, duration: 220});
   saveAppearanceChange({showTimestamps: Boolean(configAppearanceTimestamps.checked)});
 });
 configAppearanceTheme?.addEventListener("change", () => {
+  springPop(configAppearanceTheme, {scale: 1.03, duration: 220});
   saveAppearanceChange({theme: configAppearanceTheme.value});
 });
 
@@ -4617,9 +4972,7 @@ spotlightInput?.addEventListener("keydown", (event) => {
     closeSpotlight(true);
   }
 });
-spotlightDialog?.addEventListener("click", (event) => {
-  if (event.target === spotlightDialog) closeSpotlight(true);
-});
+bindAnimatedDialog(spotlightDialog, {backdropClose: true});
 spotlightDialog?.addEventListener("close", () => {
   spotlightTrigger?.setAttribute?.("aria-expanded", "false");
   spotlightInput?.setAttribute?.("aria-expanded", "false");
@@ -4629,16 +4982,14 @@ spotlightDialog?.addEventListener("close", () => {
   spotlightReturnFocus = null;
   maybeAutoReload();
 });
-shortcutClose?.addEventListener("click", () => shortcutDialog?.close?.());
+shortcutClose?.addEventListener("click", () => closeModal(shortcutDialog));
 shortcutReset?.addEventListener("click", () => {
   recordingShortcutId = "";
   saveShortcuts(typeof DEFAULT_SHORTCUTS === "object" ? DEFAULT_SHORTCUTS : {});
   setShortcutFeedback("Keyboard shortcuts reset to defaults.");
   renderShortcutList();
 });
-shortcutDialog?.addEventListener("click", (event) => {
-  if (event.target === shortcutDialog) shortcutDialog.close?.();
-});
+bindAnimatedDialog(shortcutDialog, {backdropClose: true, canCancel: () => !recordingShortcutId});
 shortcutDialog?.addEventListener("close", () => {
   recordingShortcutId = "";
   if (shortcutReturnFocus && typeof shortcutReturnFocus.focus === "function") {
@@ -4650,6 +5001,11 @@ shortcutDialog?.addEventListener("close", () => {
 renderShortcutTrigger();
 
 document.addEventListener("keydown", (event) => {
+  if (projectDrag && event.key === "Escape") {
+    event.preventDefault();
+    endProjectDrag(false, {fromEscape: true});
+    return;
+  }
   if (recordingShortcutId && shortcutDialog?.open) {
     if (event.key === "Escape") {
       event.preventDefault();

@@ -1701,7 +1701,10 @@ const ctx = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 
-const snap = () => ({hidden: rawTiming.hidden, text: rawTiming.textContent, anim: rawTiming.dataset.animation || "", writes});
+const snap = () => ({
+  hidden: rawTiming.hidden, text: rawTiming.textContent,
+  anim: rawTiming.dataset.animation || "", working: rawTiming.dataset.working || "", writes,
+});
 
 // Turn 1 (startedAt=95): picks index 0 ("rainbow"), stays stable across polls, elapsed seconds, and project switches.
 vm.runInContext('coordinator = {rateLimits: {}, turnTiming: {startedAt: 95}}; canInterrupt = true; compacting = ""; showCoordinatorStatus();', ctx);
@@ -1752,22 +1755,28 @@ console.log(JSON.stringify({
         self.assertEqual(run.returncode, 0, run.stderr)
         res = json.loads(run.stdout)
         self.assertEqual(res["t1Start"]["anim"], "rainbow")
+        self.assertEqual(res["t1Start"]["working"], "true")
         self.assertEqual(res["t1Start"]["writes"], 1)
         self.assertEqual(res["t1Poll"]["text"], "Working for 9s")
         self.assertEqual(res["t1Poll"]["anim"], "rainbow")
+        self.assertEqual(res["t1Poll"]["working"], "true")
         self.assertEqual(res["t1Poll"]["writes"], 1)
         self.assertEqual(res["t1Switch"]["anim"], "rainbow")
         self.assertEqual(res["t1Switch"]["writes"], 1)
         self.assertEqual(res["afterComplete"]["anim"], "")
+        self.assertEqual(res["afterComplete"]["working"], "")
         self.assertTrue(res["afterComplete"]["text"].startswith("Worked for 10s"))
         self.assertEqual(res["sameStartAfterIdle"]["anim"], "spinner")
         self.assertEqual(res["afterInterrupt"]["anim"], "")
+        self.assertEqual(res["afterInterrupt"]["working"], "")
         self.assertEqual(res["turnPulse"]["anim"], "pulse")
         self.assertEqual(res["turnShimmer"]["anim"], "shimmer")
         self.assertEqual(res["missingTiming"]["anim"], "")
         self.assertEqual(res["queuedAnim"]["anim"], "spinner")
+        self.assertEqual(res["queuedAnim"]["working"], "true")
         self.assertEqual(res["queuedAnim"]["text"], "Working for 0s · Compaction queued")
         self.assertEqual(res["compactingClears"]["anim"], "")
+        self.assertEqual(res["compactingClears"]["working"], "true")
         self.assertEqual(res["afterCompactingIdleStillStarted"]["anim"], "shimmer")
 
     def test_turn_timing_css_defines_tabular_nums_all_animations_and_reduced_motion(self):
@@ -1840,6 +1849,7 @@ const makeNode = (tag = "div", id = "") => {
   };
   return node;
 };
+const docListeners = {};
 const doc = {
   activeElement: null,
   getElementById(id) {
@@ -1854,7 +1864,7 @@ const doc = {
   createElementNS(_ns, tag) { return makeNode(tag); },
   querySelector() { return this.getElementById("main"); },
   querySelectorAll() { return []; },
-  addEventListener() {},
+  addEventListener(t, h) { (docListeners[t] ||= []).push(h); },
 };
 const store = new Map();
 const localStorage = {
@@ -1901,11 +1911,19 @@ vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), ctx);
   doc.getElementById("paused-projects-toggle").listeners.click[0]();
   const pausedListHiddenAfter = doc.getElementById("paused-projects-list").hidden;
 
-  // Drag Beta before Alpha
+  // Drag Beta before Alpha via pointer events
   const alphaTab = reposEl.querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "proj-a");
   const betaTab = reposEl.querySelectorAll('button[role="tab"]').find((t) => t.dataset.project === "proj-b");
-  betaTab.listeners.dragstart[0]({clientX: 50, dataTransfer: {setData() {}, effectAllowed: ""}});
-  reposEl.listeners.drop[0]({target: alphaTab, clientX: 10, clientY: 15, preventDefault() {}});
+  const chipRect = (tab) => {
+    const slot = Number(tab.style.order) || (tab === alphaTab ? 1 : 2);
+    const left = slot === 1 ? 100 : 190;
+    return {left, right: left + 80, top: 0, bottom: 30, width: 80, height: 30};
+  };
+  alphaTab.getBoundingClientRect = () => chipRect(alphaTab);
+  betaTab.getBoundingClientRect = () => chipRect(betaTab);
+  betaTab.listeners.pointerdown[0]({pointerId: 1, button: 0, pointerType: "mouse", clientX: 230, clientY: 15});
+  for (const h of docListeners.pointermove || []) h({pointerId: 1, clientX: 120, clientY: 15});
+  for (const h of docListeners.pointerup || []) h({pointerId: 1, clientX: 120, clientY: 15});
   const savedOrder = JSON.parse(localStorage.getItem("symphony.projectOrder") || "[]");
 
   // Switching to All repositories keeps combined issue + project pill
@@ -2906,6 +2924,27 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         self.assertTrue(res["msgHasTime"])
         self.assertEqual(res["configPosts"][0], {"action": "set_appearance", "showTimestamps": True})
         self.assertEqual(res["configPosts"][1], {"action": "set_appearance", "theme": "light"})
+
+    def test_motion_scaffolding_and_shared_default_button_css(self):
+        web = Path(__file__).resolve().parents[1] / "symphony/web"
+        css = (web / "style.css").read_text(encoding="utf-8")
+        app = (web / "app.js").read_text(encoding="utf-8")
+        issue = (web / "issue.js").read_text(encoding="utf-8")
+        self.assertIn("function springAnimate(", app)
+        self.assertIn("function openModal(", app)
+        self.assertIn("function closeModal(", app)
+        self.assertIn("function bindBouncyDetails(", app)
+        self.assertIn("function beginProjectPointerDrag(", app)
+        self.assertNotIn("tab.draggable = true", app)
+        self.assertIn("bindAnimatedDialog(issueDialog", issue)
+        self.assertIn('#turn-timing[data-working="true"]', css)
+        self.assertIn(':root[data-theme="dark"] #turn-timing[data-animation="rainbow"]', css)
+        self.assertIn(':root:not([data-theme="light"]) #turn-timing[data-animation="rainbow"]', css)
+        self.assertIn("background: var(--surface-raised);", css)
+        self.assertIn("border: 1px solid var(--line);", css)
+        self.assertIn("transform: scale(0.98);", css)
+        self.assertIn("border-radius: var(--radius-sm);", css)
+        self.assertNotIn("color-mix(in srgb, var(--line) 25%, transparent)", css)
 
 
 if __name__ == "__main__":

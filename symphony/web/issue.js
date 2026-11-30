@@ -192,6 +192,7 @@ function issueStatusControl(issue) {
 
   let saving = false;
   const closeMenu = (restoreFocus = false) => {
+    if (typeof cancelElementMotion === "function") cancelElementMotion(menu, ["transform", "opacity"]);
     menu.hidden = true;
     trigger.setAttribute("aria-expanded", "false");
     if (restoreFocus) trigger.focus({preventScroll: true});
@@ -223,6 +224,7 @@ function issueStatusControl(issue) {
       if (result.updatedAt) issue.updatedAt = result.updatedAt;
       renderTrigger(issue.state);
       syncSelected(issue.state);
+      if (typeof springPop === "function") springPop(trigger, {scale: 1.04, duration: 240});
       for (const key of [...detailCache.keys()]) {
         if (key.startsWith("/api/issue?id=" + encodeURIComponent(issue.identifier))) detailCache.delete(key);
       }
@@ -256,8 +258,17 @@ function issueStatusControl(issue) {
     menu.hidden = !opening;
     trigger.setAttribute("aria-expanded", String(opening));
     if (opening) {
+      if (typeof springAnimate === "function") {
+        springAnimate(menu, [
+          {opacity: 0, transform: "translateY(-4px) scale(0.97)"},
+          {opacity: 1, transform: "translateY(1px) scale(1.01)", offset: 0.62},
+          {opacity: 1, transform: "none"},
+        ], {duration: 220}, null, ["transform", "opacity"]);
+      }
       const current = menu.querySelector('[aria-selected="true"]') || menu.querySelector('[role="option"]');
       current?.focus?.({preventScroll: true});
+    } else if (typeof cancelElementMotion === "function") {
+      cancelElementMotion(menu, ["transform", "opacity"]);
     }
   });
   picker.addEventListener("keydown", (event) => {
@@ -371,6 +382,7 @@ function issueLayout(issue) {
       const entry = element("details");
       entry.append(element("summary", document.title), issueMarkdown(document.contentHtml),
         issueLink("Open document in Linear", document.url));
+      if (typeof bindBouncyDetails === "function") bindBouncyDetails(entry);
       documents.append(entry);
     }
   }
@@ -404,6 +416,7 @@ function issueLayout(issue) {
     events.append(event);
   }
   history.append(events);
+  if (typeof bindBouncyDetails === "function") bindBouncyDetails(history);
   body.append(history);
   layout.append(body, properties);
   return layout;
@@ -414,7 +427,8 @@ function stopExecutionRefresh() {
   executionTimer = 0;
 }
 
-function selectIssueTab(name, focus = false, showPreview = false) {
+function selectIssueTab(name, focus = false, showPreview = false, animate = true) {
+  const prevTab = activeIssueTab;
   activeIssueTab = name;
   for (const tab of issueContent.querySelectorAll(".issue-tab")) {
     const active = tab.dataset.tab === name;
@@ -424,6 +438,12 @@ function selectIssueTab(name, focus = false, showPreview = false) {
   }
   for (const panel of issueContent.querySelectorAll(".issue-tab-panel")) {
     panel.hidden = panel.dataset.panel !== name;
+  }
+  if (animate && prevTab !== name) {
+    const selectedTab = [...issueContent.querySelectorAll(".issue-tab")].find((t) => t.dataset.tab === name);
+    const selectedPanel = [...issueContent.querySelectorAll(".issue-tab-panel")].find((p) => p.dataset.panel === name);
+    if (selectedTab && typeof springPop === "function") springPop(selectedTab, {scale: 1.04, duration: 220});
+    if (selectedPanel && typeof springEnter === "function") springEnter(selectedPanel, {distance: 5, duration: 240});
   }
   stopExecutionRefresh();
   if (!executionNeedsLoad(name, currentIssue)) return;
@@ -483,7 +503,7 @@ function renderIssueContext(issue, showPreview = false) {
   executionPanel.setAttribute("aria-labelledby", "issue-tab-execution");
   executionPanel.hidden = true;
   issueContent.replaceChildren(issueTitle, tabs, issuePanel, executionPanel);
-  selectIssueTab(showPreview ? "execution" : "issue", false, showPreview);
+  selectIssueTab(showPreview ? "execution" : "issue", false, showPreview, false);
 }
 
 function executionSection(parent, title) {
@@ -508,6 +528,7 @@ function executionDetails(parent, key, summary, className = "execution-transitio
   const item = element("details", "", className);
   item.dataset.viewKey = key;
   item.append(element("summary", summary));
+  if (typeof bindBouncyDetails === "function") bindBouncyDetails(item);
   parent.append(item);
   return item;
 }
@@ -653,6 +674,7 @@ function renderExecutionNotes(panel, worker) {
     if (notes.truncated) summary.append(element("span", " · truncated", "muted"));
     if (attempt.open) summary.append(element("span", " · running", "muted"));
     item.append(summary);
+    if (typeof bindBouncyDetails === "function") bindBouncyDetails(item);
     const notesBody = executionDetails(
       item, "attempt:" + attempt.id + ":notes",
       "notes.md" + (notes.truncated ? " · truncated" : ""));
@@ -803,10 +825,11 @@ async function openIssue(identifier, showPreview = false) {
   executionRequest++;
   activeIssueTab = "issue";
   currentIssue = null;
-  if (!issueDialog.open) {
+  if (!issueDialog.open || issueDialog.dataset?.closing === "true") {
     invokingIssue = identifier;
     invokingPreview = showPreview;
-    issueDialog.showModal();
+    if (typeof openModal === "function") openModal(issueDialog);
+    else if (!issueDialog.open) issueDialog.showModal();
   }
   byId("issue-dialog-identifier").textContent = identifier;
   const cached = issueCache.get("")?.find((issue) => issue.identifier === identifier);
@@ -833,7 +856,10 @@ async function openIssue(identifier, showPreview = false) {
   }
 }
 
-byId("issue-close").addEventListener("click", () => issueDialog.close());
+byId("issue-close").addEventListener("click", () => {
+  if (typeof closeModal === "function") closeModal(issueDialog);
+  else issueDialog.close();
+});
 issueDialog.addEventListener("keydown", (event) => {
   if (event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
   const controls = [...issueDialog.querySelectorAll("button:not([disabled]), textarea:not([disabled]), video[controls], a[href], summary")]
@@ -848,20 +874,13 @@ issueDialog.addEventListener("keydown", (event) => {
     first.focus();
   }
 });
-let backdropPressed = false;
-issueDialog.addEventListener("pointerdown", (event) => {
-  const bounds = issueDialog.getBoundingClientRect();
-  backdropPressed = event.target === issueDialog
-    && (event.clientX < bounds.left || event.clientX > bounds.right
-      || event.clientY < bounds.top || event.clientY > bounds.bottom);
-});
+if (typeof bindAnimatedDialog === "function") bindAnimatedDialog(issueDialog, {backdropClose: true});
 issueDialog.addEventListener("click", (event) => {
-  if (backdropPressed && event.target === issueDialog) issueDialog.close();
-  backdropPressed = false;
   const picker = issueContent.querySelector?.(".issue-status-picker");
   const menu = picker?.querySelector?.(".issue-status-menu");
   const trigger = picker?.querySelector?.("#issue-status-trigger");
   if (menu && !menu.hidden && !picker.contains(event.target)) {
+    if (typeof cancelElementMotion === "function") cancelElementMotion(menu, ["transform", "opacity"]);
     menu.hidden = true;
     trigger?.setAttribute("aria-expanded", "false");
   }

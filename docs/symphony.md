@@ -29,9 +29,11 @@ stopped work (errored chips blink both icon and chip until clicked to
 acknowledge). Status transitions (error, working, waiting, unread, or going to
 sleep) trigger one-shot auto-ordering of that chip into active or idle order,
 after which manual drag-to-reorder sticks across polls and reloads without
-snapping back. The tooltip also shows the project's Linear status. When you drag
-a chip, its neighbors move aside as you cross their midpoints. The order saves
-in browser storage on drop. **Shift+Left/Right** also reorders the focused chip,
+snapping back. The tooltip also shows the project's Linear status. Dragging a
+chip uses pointer capture locked to the horizontal chip bar, slides neighbors
+aside with a spring as the chip's leading edge crosses their midpoints, clamps
+to the group's ends, and saves the order in browser storage on release
+(**Escape** cancels). **Shift+Left/Right** also reorders the focused chip,
 and **Alt+ArrowLeft/ArrowRight** (rebindable) switches to the previous/next
 visible project in the current chip bar order. Idle projects are grouped under
 **Sleeping**. The selected project stays visible when Sleeping is collapsed,
@@ -125,8 +127,9 @@ Unsure sits above Backlog in collapsible left-pane groups. Todo, In Progress,
 Done, Canceled, and Duplicate are collapsible groups in the right-hand Queue
 panel. Unsure, Backlog, Todo, and In Progress sort from Urgent to Low priority
 with unprioritized issues last; recent Done sorts newest completed first, and
-recent Canceled/Duplicate sort newest canceled first. Groups open and close with
-a Web Animations API spring (disabled under reduced motion). Refresh failures
+recent Canceled/Duplicate sort newest canceled first. Issue groups,
+disclosures, modals, menus, project switches, and chip reorders animate with a
+shared Web Animations API spring (disabled under reduced motion). Refresh failures
 keep the last successful lists and retry with bounded backoff. Project chips use
 their Linear names and emoji. Issue cards show the identifier, workflow icon,
 title, priority, due date, estimate, colored labels, live stage duration (from
@@ -243,7 +246,8 @@ eight commands per chat until Symphony restarts.
 The composer status line shows the active Antigravity model, the session's
 account name immediately to the right of the model name, context usage percentage,
 its model group's 5-hour and weekly quota (polled from Code Assist `loadCodeAssist` /
-`retrieveUserQuotaSummary`), and turn timing. The quota display suppresses
+`retrieveUserQuotaSummary`), and turn timing (highlighting active turns as larger,
+bolder animated text while keeping completed timings compact and muted). The quota display suppresses
 expired windows and snapshots that are two minutes old. Claude and GPT share their own
 quota group. Animations stop under reduced motion. When the active group's
 quota reaches `0%` or a turn fails with

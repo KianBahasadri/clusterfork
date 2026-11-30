@@ -262,6 +262,7 @@ class ChatBrowserTests(unittest.TestCase):
             "issue": "KIAN-1226", "revision": "reviewed", "action": "feedback", "feedback": "Wider menu, please",
         }])
         self.page.locator("#issue-close").click()
+        self.page.wait_for_function("!document.getElementById('issue-dialog').open")
         self.assertTrue(self.page.locator("#issue-walkthrough-KIAN-1226")
                         .evaluate("node => document.activeElement === node"))
         self.page.locator("#issue-open-KIAN-1226").click()
@@ -1907,6 +1908,7 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(live, {**before, "open": True, "content": opened["content"]})
 
         self.page.keyboard.press("Escape")
+        self.page.wait_for_function("!document.getElementById('config-dialog').open")
         closed = self.page.evaluate("""() => ({
           open: document.getElementById("config-dialog").open,
           focus: document.activeElement.id,
@@ -1937,6 +1939,7 @@ class ChatBrowserTests(unittest.TestCase):
         })""")
         self.assertEqual(pre_ring, {"focus": "config-agents-content", "outline": "solid"})
         self.page.locator("#config-close").click()
+        self.page.wait_for_function("!document.getElementById('config-dialog').open")
         self.assertEqual(self.page.evaluate("document.activeElement.id"), "config-open")
 
         self.stub_config_fetch(self.page, error="Fixture could not read the file.")
@@ -2066,7 +2069,7 @@ class ChatBrowserTests(unittest.TestCase):
             self.stub_config_fetch(coarse, content)
             coarse.locator("#config-open").tap()
             coarse.wait_for_function(
-                "document.getElementById('config-agents-content').textContent.includes('default line')")
+                "document.getElementById('config-agents-content').textContent.includes('default line') && document.getElementById('config-dialog').getAnimations().length === 0")
             narrow = coarse.evaluate("""() => {
               const dialog = document.getElementById("config-dialog");
               const button = document.getElementById("config-open");
@@ -2091,6 +2094,7 @@ class ChatBrowserTests(unittest.TestCase):
             self.assertGreaterEqual(narrow["closeSize"][1], 44)
             self.assertTrue(narrow["scrollable"])
             coarse.keyboard.press("Escape")
+            coarse.wait_for_function("!document.getElementById('config-dialog').open")
             self.assertEqual(coarse.evaluate("document.activeElement.id"), "config-open")
         finally:
             coarse.close()
@@ -2269,7 +2273,7 @@ class ChatBrowserTests(unittest.TestCase):
             coarse.wait_for_selector("#config-open")
             coarse.locator("#config-open").tap()
             self.assertTrue(wait_until(lambda: coarse.evaluate(
-                "() => document.getElementById('config-dialog').open")))
+                "() => document.getElementById('config-dialog').open && document.getElementById('config-dialog').getAnimations().length === 0")))
             narrow = coarse.evaluate("""() => {
               const box = document.getElementById("config-dialog").getBoundingClientRect();
               return {
@@ -2951,7 +2955,9 @@ class ChatBrowserTests(unittest.TestCase):
             arg=origin["x"], timeout=2000)
         self.page.keyboard.press("Escape")
         self.page.mouse.up()
-        self.page.wait_for_function("projectDrag === null", timeout=2000)
+        self.page.wait_for_function(
+            "projectDrag === null && document.querySelector('[data-project=alpha]').getAnimations().length === 0",
+            timeout=2000)
         self.assertEqual(beta.evaluate("el => el.style.order"), "")
         self.assertIsNone(self.page.evaluate('localStorage.getItem("symphony.projectOrder")'))
 
@@ -2966,6 +2972,407 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('JSON.parse(localStorage.getItem("symphony.projectOrder"))'),
                          ["alpha", "beta", "gamma"])
         self.assertTrue(alpha.evaluate('el => document.activeElement === el'))
+
+        # Mixed chip widths, bidirectional halfway swaps, vertical downward tracking lock,
+        # clamping past All repositories / header right edge, normal click, and persistence across reload.
+        mixed_projects = [
+            {"id": "s", "name": "S", "repo": "owner/s", "issues": []},
+            {"id": "wide-middle", "name": "Very Wide Middle Project", "repo": "owner/w", "issues": []},
+            {"id": "end", "name": "End", "repo": "owner/e", "issues": []},
+            {"id": "paused-p", "name": "Paused One", "repo": "owner/p",
+             "status": {"name": "Paused", "type": "backlog"}, "issues": []},
+        ]
+        state_payload = {
+            "messages": [], "busy": False, "canInterrupt": False, "stream": "", "streamHtml": "",
+            "tasks": [], "signedIn": True, "login": None, "paused": "", "view": "", "repo": "",
+            "repoActivity": {}, "coordinator": {}, "issueError": "", "updateAvailable": False,
+            "draining": False, "projects": mixed_projects, "issueRevision": "rev-drag-mixed",
+            "workByRepo": {"owner/s": "working", "owner/w": "working", "owner/e": "working"},
+        }
+        drag_page = self.browser.new_page(viewport={"width": 1200, "height": 800})
+        try:
+            def handle_route(route):
+                url = route.request.url
+                if url == "http://symphony.test/":
+                    route.fulfill(status=200, content_type="text/html", body=(ROOT / "index.html").read_text())
+                elif url == "http://symphony.test/style.css":
+                    route.fulfill(status=200, content_type="text/css", body=(ROOT / "style.css").read_text())
+                elif url == "http://symphony.test/panes.js":
+                    route.fulfill(status=200, content_type="application/javascript", body=(ROOT / "panes.js").read_text())
+                elif url == "http://symphony.test/app.js":
+                    route.fulfill(status=200, content_type="application/javascript", body=(ROOT / "app.js").read_text())
+                elif url == "http://symphony.test/issue.js":
+                    route.fulfill(status=200, content_type="application/javascript", body=(ROOT / "issue.js").read_text())
+                elif "/api/state" in url:
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(state_payload))
+                else:
+                    route.fulfill(status=200, content_type="application/json", body="{}")
+
+            drag_page.route("http://symphony.test/**", handle_route)
+            drag_page.goto("http://symphony.test/", wait_until="load")
+            drag_page.wait_for_selector('[data-project="wide-middle"]')
+
+            s_chip = drag_page.locator('[data-project="s"]')
+            w_chip = drag_page.locator('[data-project="wide-middle"]')
+            e_chip = drag_page.locator('[data-project="end"]')
+            self.assertIsNone(s_chip.get_attribute("draggable"))
+
+            # Normal click (<5px) selects project cleanly without dragging.
+            s_chip.click(timeout=2000)
+            drag_page.wait_for_function("selected === 's'", timeout=2000)
+
+            s_box = s_chip.bounding_box(timeout=2000)
+            w_box = w_chip.bounding_box(timeout=2000)
+            sx = s_box["x"] + s_box["width"] / 2
+            sy = s_box["y"] + s_box["height"] / 2
+            w_mid = w_box["x"] + w_box["width"] / 2
+
+            # Drag narrow chip 's' across 'wide-middle' midpoint, verify no swap before midpoint and swap after midpoint.
+            drag_page.mouse.move(sx, sy)
+            drag_page.mouse.down()
+            before_half_dx = (w_mid - 6) - (s_box["x"] + s_box["width"])
+            drag_page.mouse.move(sx + before_half_dx, sy, steps=6)
+            self.assertEqual(w_chip.evaluate("el => el.style.order"), "2")
+            past_half_dx = (w_mid + 6) - (s_box["x"] + s_box["width"])
+            drag_page.mouse.move(sx + past_half_dx, sy, steps=6)
+            drag_page.wait_for_function(
+                "document.querySelector('[data-project=\"wide-middle\"]').style.order === '1'", timeout=2000)
+
+            # Moving pointer vertically downward (+180px) keeps chip vertically locked in header bar.
+            drag_page.mouse.move(sx + past_half_dx, sy + 180, steps=4)
+            dragged_y = s_chip.bounding_box(timeout=2000)["y"]
+            self.assertLess(abs(dragged_y - s_box["y"]), 2)
+
+            # Dragging back left past 'wide-middle' midpoint swaps cleanly back to index 0 without jitter.
+            drag_page.mouse.move(sx + before_half_dx, sy + 180, steps=6)
+            drag_page.wait_for_function(
+                "document.querySelector('[data-project=\"wide-middle\"]').style.order === '1'", timeout=2000)
+            drag_page.mouse.move(sx - 20, sy + 180, steps=6)
+            drag_page.wait_for_function(
+                "document.querySelector('[data-project=\"s\"]').style.order === '1'", timeout=2000)
+
+            # Dragging past Paused / Config / header right edge locks to last position (index 2) and commits on release.
+            drag_page.mouse.move(1190, sy + 180, steps=10)
+            drag_page.wait_for_function(
+                "document.querySelector('[data-project=\"s\"]').style.order === '3'", timeout=2000)
+            drag_page.mouse.up()
+            drag_page.wait_for_function("projectDrag === null", timeout=2000)
+            self.assertEqual(
+                drag_page.locator("#repos > .project-chip").evaluate_all("tabs => tabs.map(t => t.dataset.project)"),
+                ["", "wide-middle", "end", "s"],
+            )
+
+            # Reload persists the reordered chips.
+            drag_page.reload(wait_until="load")
+            drag_page.wait_for_selector('[data-project="s"]')
+            self.assertEqual(
+                drag_page.locator("#repos > .project-chip").evaluate_all("tabs => tabs.map(t => t.dataset.project)"),
+                ["", "wide-middle", "end", "s"],
+            )
+
+            # Dragging 'end' left past All repositories (x=2) locks to index 0 and persists across reload.
+            e_box = e_chip.bounding_box(timeout=2000)
+            ex = e_box["x"] + e_box["width"] / 2
+            ey = e_box["y"] + e_box["height"] / 2
+            drag_page.mouse.move(ex, ey)
+            drag_page.mouse.down()
+            drag_page.mouse.move(2, ey, steps=10)
+            drag_page.wait_for_function(
+                "document.querySelector('[data-project=\"end\"]').style.order === '1'", timeout=2000)
+            drag_page.mouse.up()
+            drag_page.wait_for_function("projectDrag === null", timeout=2000)
+            drag_page.reload(wait_until="load")
+            drag_page.wait_for_selector('[data-project="end"]')
+            self.assertEqual(
+                drag_page.locator("#repos > .project-chip").evaluate_all("tabs => tabs.map(t => t.dataset.project)"),
+                ["", "end", "wide-middle", "s"],
+            )
+        finally:
+            drag_page.close()
+
+    def test_bouncy_motion_default_buttons_and_active_turn_indicator(self):
+        projects = [
+            {
+                "id": "proj-a", "name": "Alpha", "icon": "", "repo": "owner/a",
+                "status": {"name": "In Progress", "type": "started", "color": "#f2c94c"},
+                "issues": [
+                    self.issue("KIAN-1", title="Backlog item", plan="Plan text", planHtml="<p>Plan text</p>"),
+                    self.issue("KIAN-2", state="Todo", title="Todo item"),
+                ],
+            },
+            {
+                "id": "proj-b", "name": "Beta", "icon": "", "repo": "owner/b",
+                "status": {"name": "Backlog", "type": "backlog", "color": "#888"},
+                "issues": [self.issue("KIAN-3", project="proj-b", title="Beta item")],
+            },
+        ]
+        self.page.evaluate("""({projects}) => {
+          window.__turnWorking = true;
+          window.__compacting = "";
+          window.__statusUpdates = [];
+          const issueDetail = {
+            identifier: "KIAN-1", title: "Backlog item", url: "https://linear.app/issue/KIAN-1",
+            descriptionHtml: "<p>Body</p>", priority: 2, priorityLabel: "High", estimate: 2,
+            dueDate: null, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+            assignee: null, delegate: null, labels: [], project: null,
+            team: {name: "Kian", states: [
+              {id: "st-backlog", name: "Backlog", type: "backlog", color: "#999"},
+              {id: "st-todo", name: "Todo", type: "unstarted", color: "#08f"},
+            ]},
+            state: {id: "st-backlog", name: "Backlog", type: "backlog", color: "#999"},
+            cycle: null, projectMilestone: null, parent: null, children: [],
+            relations: [], inverseRelations: [], releases: [], subscribers: [],
+            attachments: [], documents: [],
+            comments: [], history: [{id: "h1", createdAt: "2026-11-01T00:00:00Z", actor: {name: "Kian"}}],
+            reactions: [], previousIdentifiers: [], creator: {name: "Kian"},
+          };
+          const execDetail = {
+            generatedAt: "2026-11-01T00:00:00Z",
+            stages: {coverage: "complete", reason: "", stages: [], current: null, transitions: []},
+            execution: {
+              coverage: "recorded", reason: "", breakdown: {}, measuredSeconds: 10, wallSeconds: 10, overlapSeconds: 0,
+              lowerBound: false, worker: {coverage: "recorded", attemptCount: 1, attempts: []},
+              ci: {coverage: "unavailable", reason: "", workflowSeconds: 0, wallSeconds: 0, jobSeconds: 0,
+                   jobWallSeconds: 0, waitingSeconds: 0, attemptCount: 0, failureCount: 0, jobCount: 0, runs: []},
+              events: [],
+              diagnostics: {
+                verification: {available: true, exit: 0, detail: "ok"},
+                checks: {available: false, detail: "none"},
+                workerLog: {available: true, truncated: false, text: "passed"},
+              },
+            },
+          };
+          window.fetch = async (path, opts = {}) => {
+            if (path.startsWith("/api/state")) {
+              return {ok: true, json: async () => ({
+                messages: [
+                  {id: 1, role: "user", text: "Hi", images: [], repo: "owner/a"},
+                  {id: 2, role: "system", text: "Started a new coordinator session.", images: [], repo: "owner/a",
+                   meta: {kind: "new_session", reason: "manual"}},
+                  {id: 3, role: "assistant", text: "Proposed", html: "<p>Proposed</p>", images: [], repo: "owner/a",
+                   meta: {
+                     kind: "plan_proposal", issue: "KIAN-1", planHash: "h1",
+                     activity: [{kind: "tool", id: "tool-1", name: "read_file", summary: "app.js", state: "done", output: "ok"}],
+                   }},
+                ],
+                busy: window.__turnWorking, canInterrupt: window.__turnWorking, compacting: window.__compacting,
+                stream: "", streamHtml: "", tasks: [], signedIn: true, login: null, paused: "",
+                view: "proj-a", repo: "owner/a", repoActivity: {"owner/a": 3},
+                coordinator: {
+                  model: "gemini-4-neon-high",
+                  turnTiming: window.__turnWorking
+                    ? {startedAt: Math.floor(Date.now() / 1000) - 5}
+                    : {startedAt: 100, completedAt: 112, durationMs: 12000},
+                },
+                issueError: "", updateAvailable: false, draining: false,
+                projects, issueRevision: "rev-motion",
+                workByRepo: {"owner/a": "working", "owner/b": "working"},
+              })};
+            }
+            if (path.startsWith("/api/config")) {
+              const body = opts.body ? JSON.parse(opts.body) : {};
+              return {ok: true, json: async () => ({
+                control: {state: "running", holding: false, activeWork: {}},
+                appearance: {showTimestamps: Boolean(body.showTimestamps), theme: body.theme || "system"},
+                opencodeGo: {configured: true, malformed: false, busy: false},
+                antigravity: {signedIn: true, busy: false, account: {name: "Main"}, accounts: []},
+                coordinatorSecrets: [], customMcpServers: {},
+              })};
+            }
+            if (path.startsWith("/api/agents")) return {ok: true, json: async () => ({content: "# Rules", html: "<h1>Rules</h1>"})};
+            if (path.startsWith("/api/repo-env")) return {ok: true, json: async () => ({entries: [{name: "FOO", value: "bar"}]})};
+            if (path.startsWith("/api/issue?")) return {ok: true, json: async () => issueDetail};
+            if (path.startsWith("/api/execution?")) return {ok: true, json: async () => execDetail};
+            if (path.startsWith("/api/issue-status")) {
+              const body = JSON.parse(opts.body);
+              window.__statusUpdates.push(body);
+              return {ok: true, json: async () => ({issue: body.issue, state: {id: "st-todo", name: "Todo", type: "unstarted", color: "#08f"}, updatedAt: "2026-11-02T00:00:00Z"})};
+            }
+            return {ok: true, json: async () => ({})};
+          };
+        }""", {"projects": projects})
+        self.page.evaluate("async () => { await poll(); flushChat(); }")
+
+        # 1. Unified default button style across light and dark themes vs primary and quiet buttons.
+        for theme in ("light", "dark"):
+            self.page.evaluate("t => applyAppearance({theme: t}, false)", theme)
+            self.page.wait_for_function("""() => {
+              const ids = ["repo-env-open", "copy-context-btn", "config-open", "spotlight-open"];
+              return ids.every(id => document.getElementById(id).getAnimations().length === 0);
+            }""", timeout=2000)
+            styles = self.page.evaluate("""() => {
+              const pick = (el) => {
+                const s = getComputedStyle(el);
+                return {bg: s.backgroundColor, border: s.borderTopColor, color: s.color, radius: s.borderRadius, weight: s.fontWeight};
+              };
+              return {
+                envBtn: pick(document.getElementById("repo-env-open")),
+                copyBtn: pick(document.getElementById("copy-context-btn")),
+                configBtn: pick(document.getElementById("config-open")),
+                spotlightBtn: pick(document.getElementById("spotlight-open")),
+                primaryBtn: pick(document.querySelector(".plan-accept-button")),
+                quietToggle: pick(document.getElementById("backlog-toggle")),
+                interruptBtn: pick(document.getElementById("interrupt")),
+              };
+            }""")
+            for key in ("copyBtn", "configBtn", "spotlightBtn"):
+                self.assertEqual(styles["envBtn"]["bg"], styles[key]["bg"], f"{theme} {key} bg")
+                self.assertEqual(styles["envBtn"]["border"], styles[key]["border"], f"{theme} {key} border")
+                self.assertEqual(styles["envBtn"]["color"], styles[key]["color"], f"{theme} {key} color")
+                self.assertEqual(styles[key]["radius"], "6px")
+                self.assertEqual(styles[key]["weight"], "500")
+            self.assertNotEqual(styles["primaryBtn"]["bg"], styles["configBtn"]["bg"])
+            self.assertEqual(styles["primaryBtn"]["border"], "rgba(0, 0, 0, 0)")
+            self.assertEqual(styles["primaryBtn"]["weight"], "600")
+            self.assertEqual(styles["quietToggle"]["bg"], "rgba(0, 0, 0, 0)")
+            self.assertEqual(styles["interruptBtn"]["radius"], "0px")
+
+        # 2. Active #turn-timing indicator: data-working="true", larger/bolder than "Worked for ...", all variants in light/dark + reduced motion.
+        active_metrics = self.page.evaluate("""() => {
+          const el = document.getElementById("turn-timing");
+          const s = getComputedStyle(el);
+          return {
+            working: el.dataset.working, text: el.textContent, size: parseFloat(s.fontSize),
+            weight: Number(s.fontWeight), padding: s.paddingLeft, radius: s.borderRadius,
+            background: s.backgroundColor,
+          };
+        }""")
+        self.assertEqual(active_metrics["working"], "true")
+        self.assertIn("Working for", active_metrics["text"])
+        self.assertGreaterEqual(active_metrics["size"], 15)
+        self.assertGreaterEqual(active_metrics["weight"], 600)
+        self.assertEqual(active_metrics["padding"], "0px")
+        self.assertEqual(active_metrics["radius"], "0px")
+        self.assertEqual(active_metrics["background"], "rgba(0, 0, 0, 0)")
+
+        # Entering the working state must not cancel the turn indicator's CSS animation.
+        self.page.wait_for_function("""() => document.getAnimations().some(animation =>
+          animation.effect?.target?.id === "turn-timing"
+          && String(animation.animationName || "").startsWith("symphony-turn-")
+          && animation.playState === "running")""", timeout=2000)
+        self.page.wait_for_timeout(120)
+        css_motion = self.page.evaluate("""() => document.getAnimations()
+          .filter(animation => animation.effect?.target?.id === "turn-timing"
+            && String(animation.animationName || "").startsWith("symphony-turn-"))
+          .map(animation => ({name: animation.animationName, playState: animation.playState}))""")
+        self.assertTrue(css_motion, css_motion)
+        self.assertTrue(all(animation["playState"] == "running" for animation in css_motion), css_motion)
+
+        for theme in ("light", "dark"):
+            self.page.evaluate("t => applyAppearance({theme: t}, false)", theme)
+            for variant in ("rainbow", "spinner", "pulse", "shimmer"):
+                info = self.page.evaluate("""v => {
+                  const el = document.getElementById("turn-timing");
+                  el.dataset.animation = v;
+                  const s = getComputedStyle(el);
+                  const before = getComputedStyle(el, "::before");
+                  return {anim: s.animationName, bg: s.backgroundImage, beforeAnim: before.animationName, beforeWidth: before.width};
+                }""", variant)
+                if variant == "spinner":
+                    self.assertEqual(info["beforeAnim"], "symphony-turn-spin")
+                    self.assertEqual(info["beforeWidth"], "14px")
+                else:
+                    self.assertNotEqual(info["anim"], "none")
+                if variant in ("rainbow", "shimmer"):
+                    self.assertNotEqual(info["bg"], "none")
+
+        self.page.emulate_media(reduced_motion="reduce")
+        reduced_turn = self.page.evaluate("""() => {
+          const el = document.getElementById("turn-timing");
+          el.dataset.animation = "rainbow";
+          const s = getComputedStyle(el);
+          return {anim: s.animationName, bg: s.backgroundImage};
+        }""")
+        self.assertEqual(reduced_turn, {"anim": "none", "bg": "none"})
+        self.page.emulate_media(reduced_motion="no-preference")
+
+        self.page.evaluate("async () => { window.__turnWorking = false; await poll(); }")
+        done_metrics = self.page.evaluate("""() => {
+          const el = document.getElementById("turn-timing");
+          const s = getComputedStyle(el);
+          return {working: el.dataset.working || "", text: el.textContent, size: parseFloat(s.fontSize)};
+        }""")
+        self.assertEqual(done_metrics["working"], "")
+        self.assertIn("Worked for", done_metrics["text"])
+        self.assertLess(done_metrics["size"], active_metrics["size"])
+
+        # 3. Modals: open/close, rapid reopen mid-close, backdrop click, Escape, and reduced motion.
+        for trigger, dialog_id, close_sel in (
+            ("#config-open", "config-dialog", "#config-close"),
+            ("#repo-env-open", "repo-env-dialog", "#repo-env-cancel"),
+            ("#spotlight-open", "spotlight-dialog", ""),
+        ):
+            self.page.locator(trigger).click(timeout=2000)
+            self.page.wait_for_function("id => document.getElementById(id).open", arg=dialog_id)
+            if close_sel:
+                self.page.locator(close_sel).click(timeout=2000)
+            else:
+                self.page.keyboard.press("Escape")
+            # Reopen immediately mid-close and verify it stays open cleanly.
+            self.page.evaluate("id => { if (id === 'config-dialog') openConfig(); else if (id === 'spotlight-dialog') openSpotlight(); }", dialog_id)
+            if dialog_id in ("config-dialog", "spotlight-dialog"):
+                self.assertTrue(self.page.evaluate("id => document.getElementById(id).open", dialog_id))
+                self.page.keyboard.press("Escape")
+            self.page.wait_for_function("id => !document.getElementById(id).open", arg=dialog_id, timeout=2000)
+
+        # 4. Disclosures, slash menu, option toggles, issue modal tabs/status picker, and project switch under default + reduced motion.
+        for motion in ("no-preference", "reduce"):
+            self.page.emulate_media(reduced_motion=motion)
+            # Rapid repeated clicks on issue group, session collapse, activity item, and plan disclosure.
+            summary = self.page.locator("#status-summary-Backlog")
+            summary.click()
+            summary.click()
+            self.page.wait_for_function("document.querySelector('[data-group*=\"Backlog\"]').open === true", timeout=2000)
+            session = self.page.locator(".session-collapse > summary")
+            session.click()
+            self.page.wait_for_function("document.querySelector('.session-collapse').open === true", timeout=2000)
+            session.click()
+            self.page.wait_for_function("document.querySelector('.session-collapse').open === false", timeout=2000)
+
+            # Slash command menu opens and closes cleanly.
+            self.page.locator("#message").focus()
+            self.page.fill("#message", "/st")
+            self.page.wait_for_function("!document.getElementById('command-list').hidden", timeout=2000)
+            self.page.keyboard.press("Escape")
+            self.assertTrue(self.page.evaluate("document.getElementById('command-list').hidden"))
+            self.page.fill("#message", "")
+
+            # Config appearance checkbox & theme select.
+            self.page.locator("#config-open").click()
+            self.page.wait_for_function("document.getElementById('config-dialog').open")
+            self.page.locator("#config-appearance-timestamps").click()
+            self.page.select_option("#config-appearance-theme", "dark")
+            self.assertEqual(self.page.evaluate("document.documentElement.dataset.theme"), "dark")
+            self.page.keyboard.press("Escape")
+            self.page.wait_for_function("!document.getElementById('config-dialog').open", timeout=2000)
+
+            # Issue modal: Execution tab switch + issue history disclosure + status picker change.
+            self.page.locator("#issue-open-KIAN-1").click()
+            self.page.wait_for_function("document.getElementById('issue-dialog').open && document.getElementById('issue-tab-execution') !== null")
+            self.page.locator("#issue-tab-execution").click()
+            self.assertEqual(self.page.locator("#issue-tab-execution").get_attribute("aria-selected"), "true")
+            self.page.locator("#issue-tab-issue").click()
+            history_summary = self.page.locator(".issue-history > summary")
+            history_summary.click()
+            self.page.wait_for_function("document.querySelector('.issue-history').open === true", timeout=2000)
+            history_summary.click()
+            self.page.wait_for_function("document.querySelector('.issue-history').open === false", timeout=2000)
+            self.page.locator("#issue-status-trigger").click()
+            self.page.locator('.issue-status-option[data-state-name="Todo"]').click()
+            self.page.wait_for_function("document.getElementById('issue-status-trigger').textContent.includes('Todo')", timeout=2000)
+            self.page.locator("#issue-close").click()
+            self.page.wait_for_function("!document.getElementById('issue-dialog').open", timeout=2000)
+
+            # Project switch preserves scroll and clears inline transform cleanly.
+            self.page.evaluate("() => { chatScroll.set('owner/a', 0); }")
+            self.page.locator('[data-project="proj-b"]').click()
+            self.page.wait_for_function("selected === 'proj-b'", timeout=2000)
+            self.page.locator('[data-project="proj-a"]').click()
+            self.page.wait_for_function("selected === 'proj-a'", timeout=2000)
+            self.page.wait_for_function(
+                "document.getElementById('backlog').getAnimations().length === 0 && document.getElementById('backlog').style.transform === ''",
+                timeout=2000)
+        self.page.emulate_media(reduced_motion="no-preference")
 
 
 if __name__ == "__main__":
