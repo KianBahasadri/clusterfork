@@ -21,7 +21,7 @@ if (( relayed )); then
   # The host relay has already validated metadata and the guest has applied
   # the Stop-event gates. Keep host switches as an additional veto.
   case "$agent" in
-    claude|codex|command-code|grok|antigravity|cursor|agent|test) ;;
+    claude|codex|command-code|grok|antigravity|cursor|opencode|agent|test) ;;
     *) exit 0 ;;
   esac
   case "${3:-}" in
@@ -42,6 +42,7 @@ case "$agent" in
   grok) label="Grok" ;;
   antigravity) label="Antigravity" ;;
   cursor) label="Cursor" ;;
+  opencode) label="OpenCode" ;;
   test) label="Clusterfork test" ;;
   *) label="Agent" ;;
 esac
@@ -111,60 +112,43 @@ if reason is not None and reason != "end_turn":
 '
 }
 
-# Cursor stop fires on turn completions (status: "completed") and aborts
-# (status: "aborted"). Gate on status != "aborted". The workspace comes
-# from CURSOR_PROJECT_DIR, or workspace_roots[0] from the JSON payload,
-# because user hooks run in the ~/.cursor config directory. Stdin is
-# inspected locally, never forwarded.
+# Cursor can invoke the same Stop for both user and workspace hooks. Claim
+# each generation once before the notifier logs or forwards it.
 cursor_gate() {
-  if command -v jq >/dev/null 2>&1; then
-    local project_dir="${CURSOR_PROJECT_DIR:-}" raw="" trimmed="" parsed="" rc=0
-    if [[ ! -t 0 ]]; then
-      raw="$(cat)"
-      trimmed="${raw#"${raw%%[![:space:]]*}"}"
-    fi
-    if [[ "$trimmed" == \{* ]]; then
-      parsed="$(printf '%s' "$raw" | jq -sr '
-        if length == 1 and (.[0] | type == "object") then
-          if .[0].status == "aborted" then
-            "" | halt_error(3)
-          else
-            (.[0].workspace_roots | if type == "array" and length > 0 then .[0] | tostring else "" end)
-          end
-        else
-          ""
-        end
-      ' 2>/dev/null)" || rc=$?
-      if (( rc == 3 )); then
-        return 1
-      elif (( rc == 0 )) && [[ -z "$project_dir" && -n "$parsed" ]]; then
-        project_dir="$parsed"
-      fi
-    fi
-    while [[ "$project_dir" == */ ]]; do project_dir="${project_dir%/}"; done
-    if [[ -z "$project_dir" ]]; then
-      project_dir="$(pwd -P 2>/dev/null || pwd)"
-    fi
-    printf '%s\n' "$project_dir"
-    return 0
-  fi
-  python3 -S -c '
-import json, os, sys
-project_dir = os.environ.get("CURSOR_PROJECT_DIR", "")
-raw = "" if sys.stdin.isatty() else sys.stdin.read().strip()
-if raw.startswith("{"):
+  timeout 3s python3 -S -c '
+from hashlib import sha256
+import json, os, sqlite3, sys, time
+from pathlib import Path
+
+raw = "" if sys.stdin.isatty() else sys.stdin.read(65537)
+try:
+    data = json.loads(raw)
+except ValueError:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+if data.get("status") not in (None, "completed"):
+    sys.exit(1)
+
+conversation = data.get("conversation_id")
+generation = data.get("generation_id")
+if all(isinstance(value, str) and value for value in (conversation, generation)):
+    key = sha256(json.dumps([conversation, generation, data.get("loop_count", 0)]).encode()).hexdigest()
+    now = time.time()
+    os.umask(0o077)
     try:
-        data = json.loads(raw)
-        if data.get("status") == "aborted":
-            sys.exit(1)
-        if not project_dir:
-            roots = data.get("workspace_roots") or []
-            if isinstance(roots, list) and roots:
-                project_dir = str(roots[0])
-    except json.JSONDecodeError:
+        with sqlite3.connect(Path(sys.argv[1]) / "notify-cursor-turns.sqlite3", timeout=0.75) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS turns(key TEXT PRIMARY KEY, timestamp REAL)")
+            db.execute("DELETE FROM turns WHERE timestamp < ?", (now - 120,))
+            if not db.execute("INSERT OR IGNORE INTO turns VALUES (?, ?)", (key, now)).rowcount:
+                sys.exit(1)
+    except sqlite3.Error:
         pass
-print(project_dir.rstrip("/") or os.getcwd())
-'
+
+roots = data.get("workspace_roots")
+workspace = os.environ.get("CURSOR_PROJECT_DIR") or (roots[0] if isinstance(roots, list) and roots else "")
+print((workspace.rstrip("/") if isinstance(workspace, str) else "") or os.getcwd())
+' "$clusterfork_dir"
 }
 
 # Codex can need a person before Stop runs: approvals, questions, and root

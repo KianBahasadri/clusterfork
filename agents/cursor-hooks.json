@@ -3,7 +3,8 @@
   "hooks": {
     "stop": [
       {
-        "command": "~/.config/clusterfork/bin/clusterfork-notify cursor"
+        "command": "~/.config/clusterfork/bin/clusterfork-notify cursor",
+        "timeout": 15
       }
     ]
   }

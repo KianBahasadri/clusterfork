@@ -15,7 +15,7 @@ import sys
 import time
 
 
-AGENTS = frozenset({"claude", "codex", "command-code", "grok", "antigravity", "cursor", "agent", "test"})
+AGENTS = frozenset({"claude", "codex", "command-code", "grok", "antigravity", "cursor", "opencode", "agent", "test"})
 CHANNELS = frozenset({"bell", "phone", "bell,phone"})
 MAX_REQUEST = 1024
 MIN_INTERVAL = 10.0

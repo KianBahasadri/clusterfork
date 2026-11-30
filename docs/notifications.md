@@ -1,6 +1,7 @@
 # Agent notifications
 
-Claude, Grok, Command Code, Codex, Antigravity and Cursor Stop hooks call
+Claude, Grok, Command Code, Codex, Antigravity and Cursor Stop hooks and the
+native OpenCode completion plugin call
 `~/.config/clusterfork/bin/clusterfork-notify <agent>`. The `bell` channel uses
 Piper's Lessac voice and `mpv` to say the Git checkout's name. If Git cannot find the
 checkout, it says the workspace directory name. With multiple open tmux
@@ -45,8 +46,11 @@ replaces its entry.
   failures and cancellations stay quiet, avoiding alerts on automatic retries.
   No transcript watcher is installed. The earlier
   [coverage investigation](archive/codex-usage-limit-bell.md) predates this hook.
-- Cursor rejects `status == "aborted"`; project comes from `CURSOR_PROJECT_DIR`
-  or `workspace_roots[0]` because user hooks run in the config directory.
+- Cursor ignores canceled and failed Stops. Stops with the same conversation,
+  generation and loop count are claimed once across user and workspace hooks.
+  The project comes from `CURSOR_PROJECT_DIR` or `workspace_roots[0]`.
+- OpenCode uses its native successful execution event for root, unarchived
+  sessions. The notifier runs in the session checkout.
 
 ## `notify` command
 
@@ -67,7 +71,8 @@ notify log              # newest 50
 notify log 100          # 1–200
 ```
 
-Agents: `claude`, `codex`, `command-code`, `grok`, `antigravity`, `cursor`. Tests bypass local
+Agents include `claude`, `codex`, `command-code`, `grok`, `antigravity`,
+`cursor`, and `opencode`. Tests bypass local
 switches without changing them; relay host switches still apply. Audio tests
 return on playback start. Phone tests wait for server acceptance, exiting nonzero on
 missing config/failure. Acceptance does not confirm phone receipt. Interactive
@@ -76,7 +81,8 @@ color can be forced by `CLICOLOR_FORCE`/`FORCE_COLOR`; `NO_COLOR` wins, otherwis
 
 ## Preferences, history, and configuration
 
-Reinstall preserves `~/.config/clusterfork/{notify-prefs,notify-history}`. History
+Reinstall preserves `~/.config/clusterfork/{notify-prefs,notify-history}` and
+Cursor's short-lived generation claims. History
 keeps 200 dispatches with local date/time/zone, agent and requested channels,
 not receipts; disabled agents/rejected Stops add none. Logging fails silently;
 `flock` serializes when available. Helper loads installed `notify/settings.env`,
