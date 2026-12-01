@@ -137,9 +137,11 @@ The cache includes open issues, Done issues completed within the last rolling 24
 hours (`completedAt`), and Canceled/Duplicate issues canceled within the last
 rolling 24 hours (`canceledAt`). Visible idle tabs poll `/api/state` every
 second, hidden idle tabs every two seconds, and active coordinator turns every
-200 ms. Switching projects uses the cache and restores each pane's scroll
-position and expanded plans. An issue in Linear `In Progress` without a local
-task also lights up its project chip.
+200 ms. Switching projects uses the cache, focuses the message composer on user-initiated
+switches, preserves **All repositories** (`""`) across hard refreshes, and restores
+each pane's scroll position and expanded plans. Only active local workers light up
+a project chip's worker spinner and traveling outline; projects with only manual
+Linear `In Progress` issues and no running Symphony worker stay idle/Sleeping.
 
 Unsure sits above Backlog in collapsible left-pane groups. Todo, In Progress,
 Done, Canceled, and Duplicate are collapsible groups in the right-hand Queue

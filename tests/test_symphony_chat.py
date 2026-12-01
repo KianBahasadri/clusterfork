@@ -3512,6 +3512,103 @@ class ChatBrowserTests(unittest.TestCase):
         self.page.mouse.click(5, 5)
         self.page.wait_for_function("!document.getElementById('repo-env-dialog').open", timeout=2000)
 
+    def test_project_switch_focuses_composer_all_repos_survives_reload_and_idle_in_progress(self):
+        page = self.browser.new_page(viewport={"width": 1280, "height": 760})
+        page.set_default_timeout(5000)
+        projects = [
+            {
+                "id": "proj-tvb", "name": "Tab Volume Booster", "repo": "owner/tvb", "icon": "🔊",
+                "status": {"name": "In Progress", "type": "started"},
+                "issues": [self.issue("KIAN-1", state="In Progress", project="proj-tvb")],
+            },
+            {
+                "id": "proj-b", "name": "Beta", "repo": "owner/beta", "icon": "🧪",
+                "status": {"name": "In Progress", "type": "started"},
+                "issues": [self.issue("KIAN-2", state="Backlog", project="proj-b")],
+            },
+        ]
+        state_queries = []
+        active_worker = {"running": False}
+
+        def respond(route):
+            url = urlsplit(route.request.url)
+            if url.path == "/api/state":
+                query = parse_qs(url.query, keep_blank_values=True)
+                state_queries.append(query)
+                req_proj = query["project"][0] if "project" in query else "proj-tvb"
+                repo = {"proj-tvb": "owner/tvb", "proj-b": "owner/beta", "": ""}.get(req_proj, "")
+                work = {"owner/tvb": "working"} if active_worker["running"] else {}
+                detail = {"owner/tvb": {"worker": True, "coordinator": False, "stopped": False, "waiting": False}} if active_worker["running"] else {}
+                return route.fulfill(json={
+                    "repo": repo, "view": "proj-tvb", "projects": projects,
+                    "issueRevision": "rev-b2", "messages": [], "stream": "",
+                    "tasks": [], "signedIn": True, "workByRepo": work, "repoWorkDetail": detail,
+                })
+            if url.path in {"/", "/app.js", "/issue.js", "/panes.js", "/style.css"}:
+                return route.fulfill(path=ROOT / (url.path.lstrip("/") or "index.html"))
+            return route.fulfill(json={})
+
+        page.route("http://symphony.test/**", respond)
+        try:
+            # 1. Fresh browser with no saved selection adopts server view ("proj-tvb"),
+            # does NOT steal focus on hydration, and keeps manual Linear In Progress project idle/Sleeping.
+            page.goto("http://symphony.test/", wait_until="domcontentloaded")
+            page.wait_for_function("selected === 'proj-tvb' && projectsHydrated", timeout=3000)
+            self.assertNotEqual(page.evaluate("document.activeElement.id"), "message")
+            tvb_chip = page.locator('[data-project="proj-tvb"]')
+            self.assertEqual(tvb_chip.get_attribute("data-chip-group"), "sleeping")
+            self.assertIsNone(tvb_chip.get_attribute("data-worker-outline"))
+
+            # 2. Clicking All repositories focuses the composer and saves "" explicitly.
+            page.locator('[data-project=""]').click()
+            page.wait_for_function("selected === ''", timeout=2000)
+            self.assertEqual(page.evaluate("document.activeElement.id"), "message")
+            self.assertEqual(page.evaluate("localStorage.getItem('symphony.selectedProject')"), "")
+
+            # 3. Hard reload preserves All repositories instead of snapping back to server view ("proj-tvb").
+            state_queries.clear()
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function("projectsHydrated", timeout=3000)
+            self.assertEqual(page.evaluate("selected"), "")
+            self.assertEqual(page.locator('[data-project=""]').get_attribute("aria-selected"), "true")
+            self.assertTrue(any(q.get("project") == [""] for q in state_queries), state_queries)
+            self.assertNotEqual(page.evaluate("document.activeElement.id"), "message")
+
+            # 4. Opening sleeping chips and clicking Beta focuses the composer.
+            page.locator("#sleeping-projects-toggle").click()
+            page.locator('[data-project="proj-b"]').click()
+            page.wait_for_function("selected === 'proj-b'", timeout=2000)
+            self.assertEqual(page.evaluate("document.activeElement.id"), "message")
+
+            # 5. ArrowRight inside the tab bar keeps tab focus; Shift+ArrowLeft reorders without stealing focus.
+            beta_chip = page.locator('[data-project="proj-b"]')
+            beta_chip.focus()
+            beta_chip.press("Shift+ArrowLeft")
+            self.assertEqual(page.evaluate("document.activeElement.dataset.project"), "proj-b")
+            beta_chip.press("ArrowRight")
+            self.assertEqual(page.evaluate("document.activeElement.dataset.project"), "proj-tvb")
+
+            # 6. Spotlight project switch focuses the composer once Spotlight finishes closing.
+            page.locator("#spotlight-open").click()
+            page.wait_for_function("document.getElementById('spotlight-dialog').open", timeout=2000)
+            page.fill("#spotlight-input", "Beta")
+            page.keyboard.press("Enter")
+            page.wait_for_function(
+                "!document.getElementById('spotlight-dialog').open && selected === 'proj-b' && document.activeElement.id === 'message'",
+                timeout=3000,
+            )
+
+            # 7. Active worker promotes the project out of Sleeping and applies data-worker-outline.
+            active_worker["running"] = True
+            page.evaluate("poll()")
+            page.wait_for_function(
+                "document.querySelector('[data-project=\"proj-tvb\"]')?.hasAttribute('data-worker-outline')",
+                timeout=3000,
+            )
+            self.assertEqual(page.locator('[data-project="proj-tvb"]').get_attribute("data-chip-group"), "active")
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":
     unittest.main()

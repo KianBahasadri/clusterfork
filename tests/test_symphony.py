@@ -2353,15 +2353,19 @@ EMPTY= # comment
         self.assertNotIn("<script>", msgs[-1]["meta"]["compactionHtml"])
         self.assertIn("&lt;script&gt;", msgs[-1]["meta"]["compactionHtml"])
 
-    async def test_linear_started_issue_marks_project_working_without_worker_row(self):
+    async def test_linear_started_issue_does_not_mark_project_working_without_worker_row(self):
         app = self.app()
         app.issue_snapshot = [{"id": "project", "repo": REPO, "issues": [
             {"identifier": ISSUE, "state": {"name": "In Progress", "type": "started"}},
         ]}]
         state = await app.state(0)
-        self.assertEqual(state["workByRepo"][REPO], "working")
-        self.assertTrue(state["repoWorkDetail"][REPO]["worker"])
+        self.assertNotIn(REPO, state["workByRepo"])
+        self.assertNotIn(REPO, state["repoWorkDetail"])
         self.queue_linear_todo()
+        self.runner.change(ISSUE, phase="working", detail="Implementing")
+        working = await app.state(0)
+        self.assertEqual(working["workByRepo"][REPO], "working")
+        self.assertTrue(working["repoWorkDetail"][REPO]["worker"])
         self.runner.change(ISSUE, phase="parked", detail="Needs attention")
         self.assertEqual((await app.state(0))["workByRepo"][REPO], "stopped")
 

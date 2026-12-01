@@ -1364,8 +1364,6 @@ class Symphony:
                 identifier = issue.get("identifier") or ""
                 if state_type == "backlog":
                     ids.add(identifier)
-                elif state_type == "started" and identifier and identifier not in task_issues:
-                    worker_repos.add(proj_repo)
         raw_waiting = self.runner.waiting_plan_repos(backlog_by_repo, task_issues) if backlog_by_repo else set()
         waiting_repos = raw_waiting if isinstance(raw_waiting, set) else set()
         waiting_repos.update(task["repo"] for task in tasks if task["repo"] and task["phase"] == "preview")

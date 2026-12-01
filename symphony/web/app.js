@@ -153,7 +153,9 @@ let diagramRequest = 0;
 let currentDiagram = null;
 const dismissedDiagrams = new Map();
 let issueRevision = "";
-let selected = loadSelectedProject();
+const initialSavedProject = loadSelectedProject();
+let hasSavedSelectedProject = initialSavedProject !== null;
+let selected = initialSavedProject ?? "";
 let selectedRepo = null;
 const composerDrafts = new Map(Object.entries(loadComposerDrafts()));
 let draftHydrated = false;
@@ -497,13 +499,14 @@ function saveComposerDrafts() {
 function loadSelectedProject() {
   try {
     const saved = globalThis.localStorage?.getItem(SELECTED_PROJECT_KEY);
-    return typeof saved === "string" ? saved : "";
+    return typeof saved === "string" ? saved : null;
   } catch {
-    return "";
+    return null;
   }
 }
 
 function saveSelectedProject(project) {
+  hasSavedSelectedProject = true;
   try {
     globalThis.localStorage?.setItem(SELECTED_PROJECT_KEY, project || "");
   } catch {
@@ -2491,7 +2494,7 @@ function buildAllRepositoriesTab() {
   tab.dataset.repo = "";
   tab.title = "All repositories";
   tab.setAttribute("aria-label", "All repositories");
-  tab.addEventListener("click", () => selectProject(""));
+  tab.addEventListener("click", () => selectProject("", {focusComposer: true}));
   return tab;
 }
 
@@ -2724,7 +2727,7 @@ function buildProjectTab(project, index, group) {
   if (group === "paused") tab.dataset.paused = "true";
   tab.addEventListener("click", () => {
     if (suppressProjectClick) return;
-    selectProject(project.id);
+    selectProject(project.id, {focusComposer: true});
   });
   tab.addEventListener("pointerdown", (event) => beginProjectPointerDrag(event, tab));
   return tab;
@@ -2882,11 +2885,21 @@ function updateProjects(projects, redraw) {
   projectsKey = key;
   const focused = repos.contains(document.activeElement);
   renderProjectChips();
-  selectProject(selectableProject(projects, selected), {animate: !initialHydration});
+  selectProject(selectableProject(projects, selected), {animate: !initialHydration, focusComposer: false});
   if (focused) repos.querySelector('[aria-selected="true"]')?.focus({preventScroll: true});
 }
 
-function selectProject(project, {animate = true} = {}) {
+function focusComposerOnProjectSwitch() {
+  if (!messageField || messageField.disabled) return;
+  if (spotlightDialog?.open && spotlightDialog.dataset?.closing === "true") {
+    spotlightReturnFocus = messageField;
+    return;
+  }
+  if (document.querySelector?.("dialog[open]")) return;
+  messageField.focus?.({preventScroll: true});
+}
+
+function selectProject(project, {animate = true, focusComposer = false} = {}) {
   if (project !== selected && issueDrag) endIssueDrag();
   const prevSelected = selected;
   capturePaneScroll();
@@ -2929,6 +2942,7 @@ function selectProject(project, {animate = true} = {}) {
     if (switchedRepo) springEnter(chatLog, {distance: 6, duration: 260});
   }
   if (switchedRepo) wakePoll();
+  if (focusComposer) focusComposerOnProjectSwitch();
 }
 
 function imageUrl(name) {
@@ -4322,7 +4336,8 @@ async function poll() {
   const pollRepo = selectedRepo;
   let delay = 3000;
   try {
-    const projectQuery = (issueRevision || pollProject) ? "&project=" + encodeURIComponent(pollProject) : "";
+    const projectQuery = (issueRevision || hasSavedSelectedProject || pollProject)
+      ? "&project=" + encodeURIComponent(pollProject) : "";
     const state = await api(
       "/api/state?after=" + lastMessage
       + "&issues=" + encodeURIComponent(issueRevision)
@@ -4379,7 +4394,10 @@ async function poll() {
     }
     if (state.appearance) applyAppearance(state.appearance);
     if (state.projects) {
-      if (!issueRevision) selected = selectableProject(state.projects, selected || state.view);
+      if (!issueRevision) {
+        const preferred = (hasSavedSelectedProject || selected) ? selected : state.view;
+        selected = selectableProject(state.projects, preferred);
+      }
       updateProjects(state.projects, redrawIssues);
       issueRevision = state.issueRevision;
     } else if (redrawIssues) {
@@ -4527,8 +4545,8 @@ repos.addEventListener("keydown", (event) => {
   if (event.key === "Home") index = 0;
   if (event.key === "End") index = tabs.length - 1;
   event.preventDefault();
+  selectProject(tabs[index].dataset.project || "", {focusComposer: false});
   tabs[index].focus({preventScroll: true});
-  tabs[index].click();
 });
 const commands = [
   ["/run ", "Queue an ad-hoc Flash worker task"],
@@ -5012,7 +5030,7 @@ function buildSpotlightCatalog() {
       id: "proj-all", category: "Project", label: "Switch to All repositories",
       meta: selected === "" ? "Current" : "",
       search: "switch project all repositories global",
-      run: () => selectProject(""),
+      run: () => selectProject("", {focusComposer: true}),
     },
   ];
   for (const project of currentProjects) {
@@ -5022,7 +5040,7 @@ function buildSpotlightCatalog() {
       label: "Switch to " + project.name,
       meta: project.id === selected ? "Current" : (project.repo || ""),
       search: ["switch project", project.name, project.repo || ""].join(" "),
-      run: () => selectProject(project.id),
+      run: () => selectProject(project.id, {focusComposer: true}),
     });
   }
   const activeTaskIds = new Set(tasks.filter((t) => activeWorkerPhases.has(t.phase)).map((t) => t.issue));
@@ -5207,7 +5225,7 @@ function stepSelectedProject(direction) {
   const base = currentIndex >= 0 ? currentIndex : 0;
   const nextIndex = (base + direction + tabs.length) % tabs.length;
   const inProjectBar = repos.contains(document.activeElement);
-  selectProject(tabs[nextIndex].dataset.project || "");
+  selectProject(tabs[nextIndex].dataset.project || "", {focusComposer: !inProjectBar});
   if (inProjectBar) repos.querySelector('[aria-selected="true"]')?.focus({preventScroll: true});
 }
 
