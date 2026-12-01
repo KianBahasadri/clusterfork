@@ -383,7 +383,8 @@ class TypedRequestTests(unittest.TestCase):
         jobs = SimpleQueue()
         text = "Create two independent issues.\nKeep the café details.\n"
         with (patch.object(shortcut, "hex_command") as hex_command,
-              patch.object(shortcut, "progress_update") as progress):
+              patch.object(shortcut, "progress_update") as progress,
+              patch.object(shortcut, "start_title_summary") as summarize):
             shortcut.submit_linear(jobs, Event(), text, "Project context", (), suggested_project="Clusterfork")
         request = jobs.get_nowait()
         self.assertEqual(request.transcript, text)
@@ -393,6 +394,8 @@ class TypedRequestTests(unittest.TestCase):
         self.assertIsNone(request.session_id)
         progress.assert_called_once_with(request.issue_id, 1, 4,
                                          "Create two independent issues. Keep the café details.", "active")
+        summarize.assert_called_once()
+        self.assertEqual(summarize.call_args.args[:2], (request.issue_id, text))
         hex_command.assert_not_called()
         self.assertTrue(jobs.empty())
 
@@ -415,7 +418,8 @@ class TypedRequestTests(unittest.TestCase):
             Image.new("RGB", (2, 2), color).save(data, format="PNG")
             images.append(("image/png", data.getvalue()))
         text = "Create an issue with these two screenshots."
-        shortcut.submit_linear(jobs, Event(), text, None, tuple(images))
+        with patch.object(shortcut, "start_title_summary"):
+            shortcut.submit_linear(jobs, Event(), text, None, tuple(images))
         request = jobs.get_nowait()
         self.assertEqual(request.transcript, text)
         self.assertEqual(request.image_use, "attach")
@@ -491,6 +495,80 @@ class TypedRequestTests(unittest.TestCase):
             shortcut.submit_linear(jobs, Event(), "Valid draft", None, ())
         self.assertTrue(jobs.empty())
         notify.assert_called_once()
+
+    def test_summarize_progress_title_uses_haiku_none_and_fails_open(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import os
+        import tempfile
+        from threading import Thread
+
+        # Short requests (<= 6 words) skip the model call completely.
+        self.assertIsNone(shortcut.summarize_progress_title("Fix the dark mode scrollbar"))
+
+        seen = []
+        reply = {"status": 200, "body": {"data": {"text": '"Fix Symphony hard refresh tab."'}}}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                seen.append((self.path, self.headers.get("Authorization"), json.loads(self.rfile.read(length))))
+                payload = json.dumps(reply["body"]).encode("utf-8")
+                self.send_response(reply["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        server_thread = Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "opencode"
+            state_dir.mkdir(parents=True)
+            (state_dir / "service.json").write_text(json.dumps({
+                "url": f"http://127.0.0.1:{server.server_port}",
+                "password": "secret",
+            }), encoding="utf-8")
+            long_text = "In Symphony when I hard refresh All repositories it jumps back to Tab Volume Booster."
+            with patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+                title = shortcut.summarize_progress_title(long_text, timeout=3.0)
+                self.assertEqual(title, "Fix Symphony hard refresh tab")
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(seen[0][0], "/api/experimental/generate")
+                self.assertTrue(seen[0][1].startswith("Basic "))
+                self.assertEqual(seen[0][2]["model"], {
+                    "providerID": "opencode-go",
+                    "id": "claude-haiku-5-5",
+                    "variant": "none",
+                })
+                # Non-200 fails open cleanly.
+                reply["status"] = 500
+                self.assertIsNone(shortcut.summarize_progress_title(long_text, timeout=3.0))
+                # Non-loopback URL is rejected without connecting.
+                (state_dir / "service.json").write_text(json.dumps({"url": "http://example.com:8080"}), encoding="utf-8")
+                self.assertIsNone(shortcut.summarize_progress_title(long_text, timeout=3.0))
+
+    def test_start_title_summary_pushes_progress_title_async_when_active(self):
+        long_text = "In Symphony when I hard refresh All repositories it jumps back to Tab Volume Booster."
+        with (patch.object(shortcut, "summarize_progress_title", return_value="Fix Symphony hard refresh tab"),
+              patch.object(shortcut, "progress_title") as push):
+            thread = shortcut.start_title_summary("req-42", long_text, Event())
+            self.assertIsNotNone(thread)
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+        push.assert_called_once_with("req-42", "Fix Symphony hard refresh tab")
+
+        stopped = Event()
+        stopped.set()
+        with patch.object(shortcut, "progress_title") as push:
+            self.assertIsNone(shortcut.start_title_summary("req-43", long_text, stopped))
+        push.assert_not_called()
 
 
 if __name__ == "__main__":

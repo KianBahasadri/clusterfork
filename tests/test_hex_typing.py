@@ -141,13 +141,14 @@ class ReplayTests(unittest.TestCase):
         self.addCleanup(typing_replay._shell_bus.cache_clear)
         with patch.dict(sys.modules, {"gi": SimpleNamespace(repository=repository), "gi.repository": repository}):
             typing_replay.progress_update("request", 1, 4, "A request")
+            typing_replay.progress_title("request", "Short summary")
             typing_replay.bridge("Get")
             typing_replay.progress_update("request", 2, 4, "Connecting")
             typing_replay.progress_clear("request")
 
         gio.bus_get_sync.assert_called_once_with(gio.BusType.SESSION, None)
         self.assertEqual([call.args[3] for call in connection.call_sync.call_args_list],
-                         ["Progress", "Get", "Progress", "ProgressClear"])
+                         ["Progress", "ProgressTitle", "Get", "Progress", "ProgressClear"])
 
     def test_waits_for_submit_modifiers_before_sending_keys(self):
         keys = [biocadence.KeyEvent(0, "a", pressed) for pressed in (True, False)]
@@ -236,12 +237,14 @@ const Gio = {
         launch_default_for_uri_finish() {},
     },
 };
+let nowUs = 0;
 const GLib = {
     Variant,
     VariantType: class {},
     PRIORITY_DEFAULT: 0,
+    SOURCE_CONTINUE: true,
     SOURCE_REMOVE: false,
-    get_monotonic_time: () => 0,
+    get_monotonic_time: () => nowUs,
     timeout_add: (_prio, _ms, cb) => { const id = nextTimer++; timers.set(id, cb); return id; },
     timeout_add_seconds: (_prio, _sec, cb) => { const id = nextTimer++; timers.set(id, cb); return id; },
     Source: {remove: (id) => timers.delete(id)},
@@ -317,7 +320,7 @@ async function denied(sender, method, params = null) {
     });
     assert.equal(error, 'org.freedesktop.DBus.Error.AccessDenied');
 }
-for (const method of ['Get', 'Activate', 'Ready', 'Key', 'End', 'Progress', 'ProgressClear'])
+for (const method of ['Get', 'Activate', 'Ready', 'Key', 'End', 'Progress', 'ProgressTitle', 'ProgressClear'])
     await denied(':1.41', method);
 let windowInfo;
 await focus._handleCall(connection, ':1.32', 'Get', null, {
@@ -336,6 +339,8 @@ worker = 32;
 focus.enable();
 const progress = (...args) => focus._handleCall(connection, ':1.32', 'Progress',
     new Variant('(suussa(sss))', args), {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
+const progressTitle = (...args) => focus._handleCall(connection, ':1.32', 'ProgressTitle',
+    new Variant('(ss)', args), {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
 await progress('req-1', 1, 4, '<script>\x07first', 'active', []);
 const mainBox = focus._toastBox;
 const rows = focus._toastList;
@@ -347,6 +352,34 @@ assert.equal(first.textLabel.text, '<script> first');
 assert.equal(first.textLabel.clutter_text.ellipsize, Pango.EllipsizeMode.END);
 assert.equal(first.total, 4);
 assert.ok(timers.has(first.progressId));
+
+// Stage 3 ("Agents processing request") runs over 72s instead of finishing at 6s,
+// and ProgressTitle updates the card title without disturbing status or timers.
+await progress('req-1', 2, 4, 'Connecting to Linear', 'active', []);
+nowUs = 3_500_000;
+const stage2TimerId = first.progressId;
+assert.equal(timers.get(stage2TimerId)(), GLib.SOURCE_REMOVE);
+timers.delete(stage2TimerId);
+const afterStage2 = first.fraction;
+await progress('req-1', 3, 4, 'Agents processing request', 'active', []);
+const stage3TimerId = first.progressId;
+await progressTitle('req-1', 'Fix Symphony hard refresh tab');
+assert.equal(first.textLabel.text, 'Fix Symphony hard refresh tab');
+assert.equal(first.statusLabel.text, 'Agents processing request');
+assert.equal(first.progressId, stage3TimerId);
+const stage3Tick = timers.get(stage3TimerId);
+const stage3Target = (3 - 0.12) / 4;
+nowUs += 6_000_000;
+assert.equal(stage3Tick(), GLib.SOURCE_CONTINUE);
+assert.ok(first.fraction > afterStage2 && first.fraction < afterStage2 + (stage3Target - afterStage2) * 0.25);
+nowUs += 30_000_000;
+assert.equal(stage3Tick(), GLib.SOURCE_CONTINUE);
+assert.ok(first.fraction > afterStage2 + (stage3Target - afterStage2) * 0.55);
+nowUs += 36_000_000;
+assert.equal(stage3Tick(), GLib.SOURCE_REMOVE);
+timers.delete(stage3TimerId);
+assert.ok(Math.abs(first.fraction - stage3Target) < 1e-6);
+assert.equal(first.progressId, 0);
 
 await progress('req-2', 2, 4, 'Connecting', 'active', []);
 assert.equal(chromeCalls.length, 1);

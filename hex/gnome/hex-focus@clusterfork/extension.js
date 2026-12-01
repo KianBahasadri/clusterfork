@@ -15,7 +15,13 @@ const MAX_STEPS = 6;
 const TOAST_WIDTH = 320;
 const TOAST_MARGIN = 24;
 const STALE_TTL_SECONDS = 1260;
-const PROGRESS_DURATION_MS = 6000;
+const DEFAULT_STAGE_DURATION_MS = 4000;
+const STAGE_DURATIONS_MS = {
+    1: 4000,
+    2: 3500,
+    // Measured median stage-3 duration (~66s across recent Linear runs) + ~10% buffer.
+    3: 72000,
+};
 const RESULT_TTL_SECONDS = 6;
 const ERROR_TTL_SECONDS = 20;
 const TOAST_STATES = new Set(['active', 'done', 'error']);
@@ -36,6 +42,9 @@ const INTERFACE = `<node>
       <arg type="s" direction="in"/><arg type="u" direction="in"/>
       <arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
       <arg type="a(sss)" direction="in"/>
+    </method>
+    <method name="ProgressTitle">
+      <arg type="s" direction="in"/><arg type="s" direction="in"/>
     </method>
     <method name="ProgressClear"><arg type="s" direction="in"/></method>
   </interface>
@@ -154,6 +163,10 @@ export default class HexFocus extends Extension {
                 break;
             case 'Progress':
                 this._setProgress(sender, ...parameters.deepUnpack());
+                invocation.return_value(null);
+                break;
+            case 'ProgressTitle':
+                this._setProgressTitle(...parameters.deepUnpack());
                 invocation.return_value(null);
                 break;
             case 'ProgressClear':
@@ -409,11 +422,13 @@ export default class HexFocus extends Extension {
             const start = GLib.get_monotonic_time();
             const from = entry.fraction;
             const target = Math.max(from, (step - 0.12) / total);
+            const duration = STAGE_DURATIONS_MS[step] ?? DEFAULT_STAGE_DURATION_MS;
+            const curve = step >= 3 ? 1.5 : 3;
             entry.bar.queue_repaint();
             entry.progressId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 33, () => {
                 const elapsed = (GLib.get_monotonic_time() - start) / 1000;
-                const time = Math.min(1, elapsed / PROGRESS_DURATION_MS);
-                entry.fraction = from + (target - from) * (1 - (1 - time) ** 3);
+                const time = Math.min(1, elapsed / duration);
+                entry.fraction = from + (target - from) * (1 - (1 - time) ** curve);
                 entry.bar.queue_repaint();
                 if (time < 1)
                     return GLib.SOURCE_CONTINUE;
@@ -452,6 +467,21 @@ export default class HexFocus extends Extension {
         });
 
         this._syncToastVisibility();
+        this._positionToasts();
+    }
+
+    _setProgressTitle(rawId, rawTitle) {
+        const id = this._sanitizeText(rawId, MAX_ID_LEN);
+        const title = this._sanitizeText(rawTitle, MAX_LABEL_LEN);
+        const entry = id ? this._toasts?.get(id) : null;
+        if (!entry || !title)
+            return;
+        const previous = entry.textLabel.text;
+        entry.textLabel.text = title;
+        if (entry.statusLabel.text === previous || entry.statusLabel.text === title) {
+            entry.statusLabel.text = '';
+            entry.statusLabel.visible = false;
+        }
         this._positionToasts();
     }
 

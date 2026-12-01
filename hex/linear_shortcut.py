@@ -4,6 +4,8 @@ import argparse
 import base64
 from dataclasses import replace
 from html import escape
+import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -14,12 +16,16 @@ import sys
 from tempfile import TemporaryFile
 from threading import Event, Thread
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from linear_images import MAX_IMAGES, MAX_TOTAL_BYTES, ImageContextError, validate_image
 
 from linear_issue import Dictation, FilingError, ReplyNeeded, file_dictation, record_history
-from typing_replay import Playback, TypingError, capture_destination, on_main_thread, progress_clear, progress_update
+from typing_replay import (
+    Playback, TypingError, capture_destination, on_main_thread,
+    progress_clear, progress_title, progress_update,
+)
 
 
 APP = "io.github.KianBahasadri.Clusterfork.LinearDictation"
@@ -34,6 +40,17 @@ HOLD_MS = 250
 DOUBLE_TAP_MS = 350
 REPLY_TIMEOUT_SECONDS = 300
 RECORDING_LIMIT_SECONDS = 300
+TITLE_SUMMARY_MODEL = ("opencode-go", "claude-haiku-5-5")
+TITLE_SUMMARY_VARIANT = "none"
+TITLE_SUMMARY_MIN_WORDS = 7
+TITLE_SUMMARY_TIMEOUT_SECONDS = 4.0
+TITLE_SUMMARY_MAX_INPUT_CHARS = 1500
+TITLE_SUMMARY_MAX_RESPONSE_BYTES = 16384
+TITLE_SUMMARY_PROMPT = (
+    "Summarize the following Linear issue request in 5 to 6 words as a plain title. "
+    "Return only the title on one line, with no quotes, markdown, prefix, or trailing period.\n\n"
+    "Request:\n"
+)
 
 
 def hex_command(*arguments, timeout=15):
@@ -129,6 +146,7 @@ def offer_reply(jobs, dictation, error):
                               images=(*dictation.images, *images), image_use="attach" if (images or dictation.images) else dictation.image_use)
             progress_update(dictation.issue_id, 1, 4, progress_excerpt(dictation.transcript), "active")
             jobs.put(updated)
+            start_title_summary(dictation.issue_id, dictation.transcript)
     except FilingError as failure:
         notify("Linear dictation", str(failure))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as failure:
@@ -139,6 +157,79 @@ def offer_reply(jobs, dictation, error):
 def progress_excerpt(text):
     summary = " ".join(text.split())
     return summary[:119].rstrip() + "…" if len(summary) > 120 else summary
+
+
+def _clean_summary_title(raw):
+    if not isinstance(raw, str):
+        return None
+    for line in raw.splitlines():
+        candidate = " ".join(line.strip().split()).strip("\"'`*#-•.:; ")
+        if not candidate or candidate[0] in "{[":
+            continue
+        return progress_excerpt(candidate)
+    return None
+
+
+def summarize_progress_title(text, timeout=TITLE_SUMMARY_TIMEOUT_SECONDS):
+    """Ask local OpenCode Haiku (non-reasoning) for a 5-6 word toast title; fail open."""
+    compact = " ".join(text.split())
+    if len(compact.split()) < TITLE_SUMMARY_MIN_WORDS:
+        return None
+    deadline = time.monotonic() + timeout
+    try:
+        state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        registration = json.loads((state_root / "opencode/service.json").read_text(encoding="utf-8"))
+        parsed = urlsplit(registration["url"])
+        if (
+            parsed.scheme != "http"
+            or not ipaddress.ip_address(parsed.hostname).is_loopback
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or parsed.path not in ("", "/")
+        ):
+            return None
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        password = registration.get("password")
+        if password:
+            credentials = base64.b64encode(("opencode:" + password).encode()).decode()
+            headers["Authorization"] = "Basic " + credentials
+        provider_id, model_id = TITLE_SUMMARY_MODEL
+        payload = json.dumps({
+            "prompt": TITLE_SUMMARY_PROMPT + compact[:TITLE_SUMMARY_MAX_INPUT_CHARS],
+            "model": {"providerID": provider_id, "id": model_id, "variant": TITLE_SUMMARY_VARIANT},
+        }, ensure_ascii=False).encode("utf-8")
+        for path in ("/api/experimental/generate", "/api/generate"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=remaining)
+            try:
+                connection.request("POST", path, body=payload, headers=headers)
+                response = connection.getresponse()
+                body = response.read(TITLE_SUMMARY_MAX_RESPONSE_BYTES + 1)
+            finally:
+                connection.close()
+            if response.status == 404:
+                continue
+            if response.status != 200 or len(body) > TITLE_SUMMARY_MAX_RESPONSE_BYTES:
+                return None
+            return _clean_summary_title(json.loads(body).get("data", {}).get("text"))
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return None
+    return None
+
+
+def start_title_summary(request_id, text, stopping=None):
+    if len(text.split()) < TITLE_SUMMARY_MIN_WORDS or (stopping is not None and stopping.is_set()):
+        return None
+
+    def worker():
+        summary = summarize_progress_title(text)
+        if summary and (stopping is None or not stopping.is_set()):
+            progress_title(request_id, summary)
+
+    thread = Thread(target=worker, daemon=True)
+    thread.start()
+    return thread
 
 
 def request_from_text(transcript, title, request_id, images=(), suggested_project=None):
@@ -154,6 +245,7 @@ def submit_linear(jobs, stopping, text, title, images, suggested_project=None):
             request = request_from_text(text, title, request_id, images, suggested_project=suggested_project)
             progress_update(request_id, 1, 4, progress_excerpt(text), "active")
             jobs.put(request)
+            start_title_summary(request_id, text, stopping)
             print(f"Hex Linear request {request_id} typed and queued.")
     except FilingError as error:
         notify("Linear request", str(error))

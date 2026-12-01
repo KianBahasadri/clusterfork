@@ -80,6 +80,10 @@ def progress_update(request_id, step, total, label, state="active", *, results=(
     _focus_notice("Progress", "(suussa(sss))", request_id, step, total, label, state, links)
 
 
+def progress_title(request_id, title):
+    _focus_notice("ProgressTitle", "(ss)", request_id, title)
+
+
 def progress_clear(request_id=""):
     _focus_notice("ProgressClear", "(s)", request_id)
 
