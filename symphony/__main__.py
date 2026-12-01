@@ -1169,6 +1169,7 @@ class Symphony:
             "autoUpdate": self.runner.auto_update_enabled(),
             "coordinatorSecrets": sorted(self.coordinator.coordinator_secrets),
             "customMcpServers": self.coordinator.custom_mcp_servers,
+            "skills": self.coordinator.available_skills(),
             "opencodeGo": {**self.runner.opencode_go_status(), "busy": self.runner.opencode_go_busy()},
             "antigravity": {
                 "signedIn": bool(self.coordinator.account),

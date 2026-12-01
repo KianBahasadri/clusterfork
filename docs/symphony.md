@@ -364,6 +364,10 @@ coordinator turn:
   canceling a login preserves the other saved accounts. Login sessions expire
   after 60 seconds. Conversation IDs and chat history survive account changes.
 
+- **Skills:** Lists every currently available coordinator skill (from the bundled
+  skills, Clusterfork checkout, and installed home directory) with its name,
+  description, and whether it is also exposed to workers.
+
 Symphony links `agents/AGENTS.md` into `worker-config/opencode/AGENTS.md` so
 OpenCode workers discover the shared defaults natively. The coordinator
 discovers all bundled directories with a `SKILL.md`, preferring matching skills

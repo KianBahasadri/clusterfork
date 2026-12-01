@@ -3419,6 +3419,99 @@ class ChatBrowserTests(unittest.TestCase):
                 timeout=2000)
         self.page.emulate_media(reduced_motion="no-preference")
 
+    def test_config_skills_scrollbar_gutter_and_outside_click_closes_modals(self):
+        self.page.set_viewport_size({"width": 1280, "height": 760})
+        self.page.evaluate("""() => {
+          currentProjects = [{
+            id: "proj-a", name: "Alpha", repo: "owner/a", icon: "🚀",
+            status: {name: "In Progress", type: "started"},
+            issues: [{
+              id: "iss-1", identifier: "KIAN-1", title: "Demo issue",
+              state: {name: "Backlog", type: "backlog", color: "#999"},
+              priority: 2, priorityLabel: "High", estimate: 2, labels: [],
+              updatedAt: "2026-11-30T10:00:00Z", projectId: "proj-a",
+            }],
+          }];
+          projectCache = new Map(currentProjects.map((project) => [project.id, project]));
+          projectRepos = new Map([["proj-a", "owner/a"]]);
+          selected = "proj-a";
+          selectedRepo = "owner/a";
+          renderRepoEnvButton();
+          window.fetch = async (url) => {
+            const path = String(url);
+            if (path.startsWith("/api/config")) {
+              return {ok: true, status: 200, json: async () => ({
+                control: {mode: "", active: []},
+                appearance: {showTimestamps: false, theme: "dark", syntaxTheme: "neutral"},
+                autoUpdate: true,
+                coordinatorSecrets: [],
+                customMcpServers: {},
+                skills: [
+                  {name: "guaranine", description: "Cluster context for K3s.", scope: "coordinator + workers"},
+                  {name: "linear", description: "Workspace issue conventions.", scope: "coordinator"},
+                ],
+                opencodeGo: {configured: true, malformed: false, busy: false},
+                antigravity: {signedIn: true, account: {name: "kian"}, accounts: [], login: null, busy: false},
+              })};
+            }
+            if (path.startsWith("/api/agents")) {
+              return {ok: true, status: 200, json: async () => ({content: "# Rules", html: "<h1>Rules</h1>"})};
+            }
+            if (path.startsWith("/api/repo-env")) {
+              return {ok: true, status: 200, json: async () => ({repo: "owner/a", keys: []})};
+            }
+            return {ok: true, status: 200, json: async () => ({})};
+          };
+        }""")
+
+        # 1. Config opens repeatedly with full opacity, lists skills, and keeps scrollbar clear of content.
+        for _ in range(3):
+            self.page.locator("#config-open").click()
+            self.page.wait_for_function(
+                "document.getElementById('config-dialog').open && !document.getElementById('config-skills-list').hidden",
+                timeout=2000)
+            self.page.wait_for_function("document.getElementById('config-dialog').getAnimations().length === 0", timeout=2000)
+            info = self.page.evaluate("""() => {
+              const dialog = document.getElementById("config-dialog");
+              const body = dialog.querySelector(".config-dialog-body");
+              const bodyRect = body.getBoundingClientRect();
+              const controlNote = document.getElementById("config-control-note").getBoundingClientRect();
+              const themeSelect = document.getElementById("config-appearance-theme").getBoundingClientRect();
+              const style = getComputedStyle(body);
+              const items = [...document.querySelectorAll("#config-skills-list .config-skill-name")].map((el) => el.textContent);
+              return {
+                opacity: getComputedStyle(dialog).opacity,
+                skills: items,
+                gutter: style.scrollbarGutter,
+                paddingRight: parseFloat(style.paddingRight),
+                overflowX: body.scrollWidth > body.clientWidth,
+                noteClearance: bodyRect.right - controlNote.right,
+                selectClearance: bodyRect.right - themeSelect.right,
+              };
+            }""")
+            self.assertEqual(info["opacity"], "1")
+            self.assertEqual(info["skills"], ["guaranine", "linear"])
+            self.assertEqual(info["gutter"], "stable")
+            self.assertGreaterEqual(info["paddingRight"], 12)
+            self.assertFalse(info["overflowX"])
+            self.assertGreaterEqual(info["noteClearance"], 10)
+            self.assertGreaterEqual(info["selectClearance"], 10)
+
+            # Clicking inside dialog padding must NOT close it.
+            box = self.page.locator("#config-dialog").bounding_box()
+            self.page.mouse.click(box["x"] + 6, box["y"] + 6)
+            self.assertTrue(self.page.evaluate("document.getElementById('config-dialog').open"))
+
+            # Clicking outside on the backdrop MUST close it.
+            self.page.mouse.click(5, 5)
+            self.page.wait_for_function("!document.getElementById('config-dialog').open", timeout=2000)
+
+        # 2. Clicking outside also closes the .env modal.
+        self.page.locator("#repo-env-open").click()
+        self.page.wait_for_function("document.getElementById('repo-env-dialog').open", timeout=2000)
+        self.page.mouse.click(5, 5)
+        self.page.wait_for_function("!document.getElementById('repo-env-dialog').open", timeout=2000)
+
 
 if __name__ == "__main__":
     unittest.main()

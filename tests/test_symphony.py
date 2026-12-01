@@ -1131,11 +1131,26 @@ EMPTY= # comment
         (bundled / "no-skill").mkdir()
         with patch("symphony.antigravity.SKILL_ROOT", bundled):
             agy.install_skills()
+            config_skills = (await app.config_state())["skills"]
         self.assertEqual((installed / "discovered").resolve(), checkout / "discovered")
         self.assertEqual((installed / "extra").resolve(), checkout / "extra")
         self.assertFalse((installed / "guaranine").is_symlink())
         self.assertFalse((installed / "personal").is_symlink())
         self.assertFalse((installed / "no-skill").exists())
+        self.assertEqual([item["name"] for item in config_skills],
+                         ["discovered", "extra", "guaranine", "personal"])
+        self.assertEqual({item["name"]: item["scope"] for item in config_skills}, {
+            "discovered": "coordinator",
+            "extra": "coordinator",
+            "guaranine": "coordinator + workers",
+            "personal": "coordinator",
+        })
+        (installed / "personal" / "SKILL.md").write_text(
+            "---\nname: personal-skill\ndescription: Custom local helper.\n---\nBody\n"
+        )
+        with patch("symphony.antigravity.SKILL_ROOT", bundled):
+            parsed = {item["name"]: item for item in (await app.config_state())["skills"]}
+        self.assertEqual(parsed["personal-skill"]["description"], "Custom local helper.")
         worker_skills = agy._prepare_worker_home("") / ".gemini/antigravity-cli/skills"
         self.assertEqual({path.name for path in worker_skills.iterdir()}, {"guaranine", "design-guide"})
 

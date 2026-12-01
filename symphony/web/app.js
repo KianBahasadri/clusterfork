@@ -381,18 +381,21 @@ function bindAnimatedDialog(dialog, {backdropClose = false, canCancel = null} = 
   });
   if (backdropClose) {
     let backdropPressed = false;
-    dialog.addEventListener("pointerdown", (event) => {
+    const outside = (event) => {
+      if (event.target !== dialog) return false;
       const bounds = dialog.getBoundingClientRect?.();
-      if (!bounds) {
-        backdropPressed = event.target === dialog;
-        return;
-      }
-      backdropPressed = event.target === dialog
-        && (event.clientX < bounds.left || event.clientX > bounds.right
-          || event.clientY < bounds.top || event.clientY > bounds.bottom);
+      if (!bounds || (bounds.width === 0 && bounds.height === 0)) return true;
+      return event.clientX < bounds.left || event.clientX > bounds.right
+        || event.clientY < bounds.top || event.clientY > bounds.bottom;
+    };
+    dialog.addEventListener("pointerdown", (event) => {
+      backdropPressed = outside(event);
+    });
+    dialog.addEventListener("pointercancel", () => {
+      backdropPressed = false;
     });
     dialog.addEventListener("click", (event) => {
-      if (backdropPressed && event.target === dialog) closeModal(dialog);
+      if (backdropPressed && outside(event)) closeModal(dialog);
       backdropPressed = false;
     });
   }
@@ -774,6 +777,30 @@ function renderConfigProviders() {
     configAutoUpdate.checked = data?.autoUpdate !== false;
     configAutoUpdate.disabled = !data || configPending;
   }
+  const skillsStatus = byId("config-skills-status");
+  const skillsList = byId("config-skills-list");
+  if (skillsStatus && skillsList) {
+    if (!data) {
+      skillsStatus.textContent = "Loading available skills…";
+      skillsList.hidden = true;
+      skillsList.replaceChildren();
+    } else {
+      const skills = Array.isArray(data.skills) ? data.skills : [];
+      skillsStatus.textContent = skills.length
+        ? `${skills.length} skill${skills.length === 1 ? "" : "s"} available to the coordinator.`
+        : "No skills are currently available.";
+      skillsList.hidden = !skills.length;
+      skillsList.replaceChildren(...skills.map((skill) => {
+        const item = element("li", "", "config-skill-item");
+        const head = element("div", "", "config-skill-head");
+        head.append(element("span", skill.name || "", "config-skill-name"));
+        if (skill.scope) head.append(element("span", skill.scope, "config-skill-scope"));
+        item.append(head);
+        if (skill.description) item.append(element("p", skill.description, "config-skill-desc"));
+        return item;
+      }));
+    }
+  }
   const openCode = data?.opencodeGo;
   if (!openCode) {
     configOpenCodeStatus.textContent = "Loading OpenCode Go status…";
@@ -1104,7 +1131,7 @@ repoEnvButton?.addEventListener("click", async () => {
 
 byId("repo-env-add")?.addEventListener("click", () => addRepoEnvRow().focus());
 byId("repo-env-cancel")?.addEventListener("click", () => closeModal(repoEnvDialog));
-bindAnimatedDialog(repoEnvDialog);
+bindAnimatedDialog(repoEnvDialog, {backdropClose: true});
 repoEnvDialog?.addEventListener("close", () => {
   repoEnvRequest?.abort();
   repoEnvRequest = null;
@@ -4881,7 +4908,7 @@ configDialog.addEventListener("keydown", (event) => {
     first.focus();
   }
 });
-bindAnimatedDialog(configDialog);
+bindAnimatedDialog(configDialog, {backdropClose: true});
 configDialog.addEventListener("close", () => {
   if (configDialog.open) return;
   configRequest++;

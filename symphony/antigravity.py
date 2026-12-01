@@ -920,6 +920,40 @@ class Antigravity:
             if target.is_symlink() or not target.exists():
                 self._ensure_symlink(target, source)
 
+    def available_skills(self):
+        installed_root = self.home_dir / ".gemini" / "antigravity-cli" / "skills"
+        checkout_root = self.runner.repo_dir("kianbahasadri/clusterfork") / "skills"
+        sources = {}
+        for root in (SKILL_ROOT, checkout_root, installed_root):
+            if not root.is_dir():
+                continue
+            with suppress(OSError):
+                for skill in sorted(root.iterdir(), key=lambda item: item.name):
+                    if (skill / "SKILL.md").is_file():
+                        sources[skill.name] = skill
+        skills = []
+        for directory_name, skill_dir in sorted(sources.items()):
+            name = directory_name
+            description = ""
+            with suppress(OSError, UnicodeError, yaml.YAMLError):
+                text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+                if text.startswith("---\n"):
+                    frontmatter, sep, _ = text[4:].partition("\n---")
+                    if sep:
+                        meta = yaml.safe_load(frontmatter)
+                        if isinstance(meta, dict):
+                            if isinstance(meta.get("name"), str) and meta["name"].strip():
+                                name = meta["name"].strip()
+                            if isinstance(meta.get("description"), str):
+                                description = " ".join(meta["description"].split())
+            worker_available = directory_name in WORKER_SKILLS and (SKILL_ROOT / directory_name).is_dir()
+            skills.append({
+                "name": name,
+                "description": description[:280],
+                "scope": "coordinator + workers" if worker_available else "coordinator",
+            })
+        return skills
+
     def _prepare_account_home(self, account_id):
         self.install_mcp_config()
         shared_brain = self.home_dir / ".gemini" / "antigravity-cli" / "brain"

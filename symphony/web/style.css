@@ -887,7 +887,7 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   border-color: var(--caution);
   color: var(--caution);
 }
-.config-appearance-grid { display: grid; gap: 10px; margin-top: 8px; }
+.config-appearance-grid { display: grid; gap: 10px; margin-top: 8px; min-width: 0; }
 .config-toggle-row { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 .button-danger {
   border-radius: 0;
@@ -1390,7 +1390,7 @@ dialog[data-closing="true"]::backdrop { pointer-events: none; }
 #config-dialog {
   width: min(760px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
-  padding: 24px;
+  padding: 24px 12px 24px 24px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
   background: var(--surface-raised);
@@ -1407,6 +1407,7 @@ dialog[data-closing="true"]::backdrop { pointer-events: none; }
   align-items: center;
   gap: 24px;
   margin-bottom: 20px;
+  padding-inline-end: 12px;
 }
 #config-dialog-title { font-size: 20px; line-height: 1.35; font-weight: 600; }
 #config-close { flex: none; }
@@ -1415,12 +1416,15 @@ dialog[data-closing="true"]::backdrop { pointer-events: none; }
   flex: 1 1 auto;
   flex-direction: column;
   gap: 20px;
+  min-width: 0;
   min-height: 0;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
-  padding: 2px;
+  padding: 2px 14px 2px 2px;
 }
-.config-section { display: flex; flex: none; flex-direction: column; }
+.config-section { display: flex; flex: none; flex-direction: column; min-width: 0; }
 .config-provider { padding-bottom: 16px; border-bottom: 1px solid var(--line); }
 .config-section h2 { margin-bottom: 6px; }
 .config-editor { display: grid; gap: 6px; min-width: 0; margin-top: 8px; }
@@ -1509,8 +1513,8 @@ button.editor-primary:hover:not(:disabled) {
 @media (max-width: 600px) {
   .repo-env-entry { grid-template-columns: minmax(0, 1fr); }
 }
-.config-note { margin-bottom: 8px; }
-.config-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.config-note { margin-bottom: 8px; overflow-wrap: anywhere; }
+.config-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; min-width: 0; }
 .config-controls input, .config-controls select {
   flex: 1 1 220px;
   min-width: 0;
@@ -1537,6 +1541,42 @@ button.editor-primary:hover:not(:disabled) {
 .config-feedback[data-error="true"],
 #config-opencode-status[data-error="true"],
 #config-agents-status[data-error="true"] { color: var(--danger); }
+.config-skills-list {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+.config-skill-item {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--canvas);
+}
+.config-skill-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.config-skill-name { font: 600 13.5px/1.3 var(--mono); color: var(--ink-strong); overflow-wrap: anywhere; }
+.config-skill-scope {
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--muted);
+  background: var(--surface);
+}
+.config-skill-desc { margin: 0; font-size: 13px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
 .config-agents { min-height: 0; }
 #config-agents-status { min-height: 1.5em; margin-bottom: 8px; overflow-wrap: anywhere; }
 .config-agents-content {
