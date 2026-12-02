@@ -83,28 +83,19 @@ cc() {
         launch_args+=("$@")
         break
         ;;
-      --profile|-p)
+      --profile|-p|--profile=*|-p?*)
         if [[ -n "$profile" ]]; then
           printf 'cc: --profile can be used only once\n' >&2
           return 2
         fi
-        if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
-          printf 'cc: --profile requires a profile name\n' >&2
-          return 2
-        fi
-        profile="$2"
-        shift 2
-        ;;
-      --profile=*|-p?*)
-        if [[ -n "$profile" ]]; then
-          printf 'cc: --profile can be used only once\n' >&2
-          return 2
-        fi
-        if [[ "$1" == --profile=* ]]; then
-          profile="${1#--profile=}"
-        else
-          profile="${1#-p}"
-        fi
+        case "$1" in
+          --profile|-p)
+            profile="${2:-}"
+            shift
+            ;;
+          --profile=*) profile="${1#--profile=}" ;;
+          -p?*) profile="${1#-p}" ;;
+        esac
         if [[ -z "$profile" || "$profile" == -* ]]; then
           printf 'cc: --profile requires a profile name\n' >&2
           return 2

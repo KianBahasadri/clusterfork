@@ -198,9 +198,8 @@ def sample(key, model, route, effort, thinking=THINKING, prompt=PROMPT,
             return {"error": f"no choices in response: {json.dumps(data)[:120]}"}
         message = choices[0].get("message") or {}
         thought = message.get("reasoning_content") or ""
-        tokens = ((data.get("usage") or {}).get("completion_tokens_details") or {}) \
-            .get("reasoning_tokens")
-        return {"volume": len(thought), "tokens": tokens}
+        details = (data.get("usage") or {}).get("completion_tokens_details") or {}
+        return {"volume": len(thought), "tokens": details.get("reasoning_tokens")}
 
     usage = data.get("usage") or {}
     volume = (usage.get("output_tokens_details") or {}).get("reasoning_tokens")
@@ -234,15 +233,13 @@ def mann_whitney_p(a, b):
     enough that levels reorder run to run on noise. A rank test on the raw
     samples is what separates "no effect" from "small sample".
     """
-    combined = sorted((v, i) for i, group in enumerate((a, b)) for v in group)
+    combined = sorted([*a, *b])
     ranks, pos = {}, 0
     while pos < len(combined):
         end = pos
-        while end + 1 < len(combined) and combined[end + 1][0] == combined[pos][0]:
+        while end + 1 < len(combined) and combined[end + 1] == combined[pos]:
             end += 1
-        shared = (pos + end) / 2 + 1
-        for idx in range(pos, end + 1):
-            ranks.setdefault(combined[idx][0], shared)
+        ranks[combined[pos]] = (pos + end) / 2 + 1
         pos = end + 1
 
     n1, n2 = len(a), len(b)
@@ -297,14 +294,10 @@ def main():
             for lv in levels:
                 pending[lv].append(pool.submit(sample, key, args.model, args.route,
                                                lv, **sample_kw))
-        if args.route == "messages":
-            control_futs = [pool.submit(sample, key, args.model, args.route, None,
-                                        {"type": "disabled"}, **sample_kw)
-                            for _ in range(max(4, args.samples // 3))]
-        else:
-            control_futs = [pool.submit(sample, key, args.model, args.route, "none",
-                                        **sample_kw)
-                            for _ in range(max(4, args.samples // 3))]
+        control_count = max(4, args.samples // 3)
+        control_args = (None, {"type": "disabled"}) if args.route == "messages" else ("none",)
+        control_futs = [pool.submit(sample, key, args.model, args.route, *control_args, **sample_kw)
+                        for _ in range(control_count)]
         bogus = pool.submit(sample, key, args.model, args.route, "banana",
                             **sample_kw)
         samples = {lv: summarise(f"effort={lv}", [f.result() for f in futs],

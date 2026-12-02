@@ -105,37 +105,18 @@ if (( occ )); then
   occ_link=${occ_link##*/}
   [[ $occ_link == auth.json.* ]] && acct=${occ_link#auth.json.}
 else
-  # Show which stored account Claude Code is currently logged in as. This
-  # replicates conky-linear-HUP's account detection directly
-  # (scripts/fetch_claude_usage.py -> is_selected_credentials) instead of reading
-  # that project's cache file as a fallback, so the segment no longer breaks when
-  # conky has not run or its directory moves.
-  #
-  # Why the label can't come from the filename: Claude Code keeps the live login
-  # in ~/.claude/.credentials.json and rewrites it as a plain file on every login
-  # and OAuth token refresh. Any symlink placed there is destroyed by that
-  # rewrite, and the plain file's name carries no account label. (This is what
-  # silently removed the segment before: a token refresh replaced our symlink with
-  # a regular file.)
-  #
-  # How the label is recovered: each account is stored as a copy named
-  # .credentials.json.<label> (e.g. .credentials.json.kian). The selected account
-  # is the copy whose OAuth access token equals the live file's token -- the exact
-  # match conky uses. conky's fetcher keeps those copies' tokens in sync with the
-  # live file, so the matching copy's <label> suffix is the current account name.
-  # This also subsumes the old symlink scheme: a symlinked .credentials.json reads
-  # back the same token as its target copy, so it still matches. Empty (segment
-  # skipped) when no copy matches, e.g. briefly after a refresh before conky
-  # re-syncs the copies.
+  # Claude Code rewrites ~/.claude/.credentials.json as a plain file on login
+  # and OAuth refresh, destroying symlinks. Recover the active account label by
+  # matching the live OAuth access token against .credentials.json.<label>.
   live_token=$(jq -r '.claudeAiOauth.accessToken // empty' \
     "$HOME/.claude/.credentials.json" 2>/dev/null)
   if [[ -n $live_token ]]; then
     for cred in "$HOME/.claude"/.credentials.json.*; do
-      [[ -e $cred ]] || continue          # unmatched glob stays literal; skip it
+      [[ -e $cred ]] || continue
       tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$cred" 2>/dev/null)
       if [[ -n $tok && $tok == "$live_token" ]]; then
-        acct=${cred##*/}                  # drop dir  -> .credentials.json.<label>
-        acct=${acct#.credentials.json.}   # drop head -> <label>
+        acct=${cred##*/}
+        acct=${acct#.credentials.json.}
         break
       fi
     done
@@ -143,12 +124,12 @@ else
 fi
 
 # 256-color helpers
-c() { printf '\e[38;5;%sm' "$1"; }   # set fg color
-r=$'\e[0m'                            # reset
+c() { printf '\e[38;5;%sm' "$1"; }
+r=$'\e[0m'
 
 # Pick a color for a usage percentage: green < 50, yellow < 80, else red.
 usage_color() {
-  local p=${1%%.*}                    # integer part only
+  local p=${1%%.*}
   [[ -z $p ]] && { printf '245'; return; }
   if   (( p < 50 )); then printf '114'
   elif (( p < 80 )); then printf '221'

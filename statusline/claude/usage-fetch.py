@@ -38,7 +38,7 @@ def read_cache():
     try:
         with open(CACHE) as f:
             return json.load(f)
-    except Exception:
+    except (OSError, ValueError):
         return {}
 
 
@@ -58,7 +58,7 @@ def read_stdin_json():
             return None
         raw = sys.stdin.read().strip()
         return json.loads(raw) if raw else None
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -66,10 +66,10 @@ def harvest_from_statusline(payload):
     """Pull rate_limits straight out of the statusline JSON (no API call)."""
     rl = (payload or {}).get("rate_limits") or {}
     out = {}
-    for src, dst in (("five_hour", "five_hour"), ("seven_day", "seven_day")):
-        w = rl.get(src)
+    for key in ("five_hour", "seven_day"):
+        w = rl.get(key)
         if isinstance(w, dict) and w.get("used_percentage") is not None:
-            out[dst] = {
+            out[key] = {
                 "used_percentage": float(w["used_percentage"]),
                 "resets_at": w.get("resets_at"),
             }
@@ -87,35 +87,38 @@ def fetch_from_api():
         "messages": [{"role": "user", "content": "quota"}],
     }).encode()
     req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages", data=body, method="POST")
-    req.add_header("authorization", f"Bearer {tok}")
-    req.add_header("anthropic-version", "2023-06-01")
-    req.add_header("anthropic-beta", "oauth-2025-04-20")
-    req.add_header("content-type", "application/json")
-    req.add_header("user-agent", "claude-cli/2.1.162 (external, cli)")
+        "https://api.anthropic.com/v1/messages",
+        data=body,
+        method="POST",
+        headers={
+            "authorization": f"Bearer {tok}",
+            "anthropic-version": "2023-06-01",
+            "anthropic-beta": "oauth-2025-04-20",
+            "content-type": "application/json",
+            "user-agent": "claude-cli/2.1.162 (external, cli)",
+        },
+    )
     try:
-        h = urllib.request.urlopen(req, timeout=20).headers
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            headers = resp.headers
     except urllib.error.HTTPError as e:
-        h = e.headers  # rate-limit headers are present even on 429/4xx
-
-    def util(window):
-        v = h.get(f"anthropic-ratelimit-unified-{window}-utilization")
-        return float(v) if v not in (None, "") else None
-
-    def reset(window):
-        v = h.get(f"anthropic-ratelimit-unified-{window}-reset")
-        return int(v) if v not in (None, "") else None
+        with e:
+            headers = e.headers  # rate-limit headers are present even on 429/4xx
 
     out = {}
-    if util("5h") is not None:
-        out["five_hour"] = {"used_percentage": util("5h") * 100, "resets_at": reset("5h")}
-    if util("7d") is not None:
-        out["seven_day"] = {"used_percentage": util("7d") * 100, "resets_at": reset("7d")}
+    for window, key in (("5h", "five_hour"), ("7d", "seven_day")):
+        util = headers.get(f"anthropic-ratelimit-unified-{window}-utilization")
+        if util not in (None, ""):
+            reset = headers.get(f"anthropic-ratelimit-unified-{window}-reset")
+            out[key] = {
+                "used_percentage": float(util) * 100,
+                "resets_at": int(reset) if reset not in (None, "") else None,
+            }
     return out
 
 
 def fresh(cache):
-    has_data = cache.get("five_hour") or cache.get("seven_day")
+    has_data = bool(cache.get("five_hour") or cache.get("seven_day"))
     return has_data and (time.time() - cache.get("fetched_at", 0) < TTL)
 
 
@@ -134,25 +137,23 @@ def main():
         return
     try:
         lock = open(LOCK, "w")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except Exception:
-        return  # another fetch is already running
-    try:
-        if fresh(read_cache()):
-            return
-        data = fetch_from_api()
-        if data:
-            data["fetched_at"] = int(time.time())
-            data["source"] = "api"
-            write_cache(data)
-    except Exception:
-        pass  # keep the previous cache on any failure
-    finally:
+    except OSError:
+        return
+    with lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            lock.close()
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # another fetch is already running
+        try:
+            if fresh(read_cache()):
+                return
+            data = fetch_from_api()
+            if data:
+                data["fetched_at"] = int(time.time())
+                data["source"] = "api"
+                write_cache(data)
         except Exception:
-            pass
+            pass  # keep the previous cache on any failure
 
 
 if __name__ == "__main__":

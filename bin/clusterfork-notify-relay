@@ -36,7 +36,9 @@ def parse_request(data: bytes) -> tuple[str, str, str, str]:
     request = json.loads(data)
     if not isinstance(request, dict) or set(request) != {"agent", "project", "channels", "spoken_name"}:
         raise ValueError("invalid fields")
-    agent, project, channels = (request[key] for key in ("agent", "project", "channels"))
+    agent = request["agent"]
+    project = request["project"]
+    channels = request["channels"]
     spoken_name = request["spoken_name"]
     if not all(isinstance(value, str) for value in (agent, project, channels, spoken_name)):
         raise ValueError("invalid types")
@@ -95,6 +97,21 @@ def bind_socket(path: Path) -> socket.socket:
     return server
 
 
+def read_request(connection: socket.socket) -> bytes:
+    data = bytearray()
+    deadline = time.monotonic() + 0.25
+    while len(data) <= MAX_REQUEST:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        connection.settimeout(remaining)
+        part = connection.recv(MAX_REQUEST + 1 - len(data))
+        if not part:
+            break
+        data.extend(part)
+    return bytes(data)
+
+
 def serve(path: Path) -> None:
     # Executable and all configuration live on the host, outside guest-writable
     # mounts. Guest data becomes only arguments to this one fixed executable.
@@ -120,20 +137,9 @@ def serve(path: Path) -> None:
                 except TimeoutError:
                     continue
                 with connection:
-                    connection.settimeout(0.25)
                     try:
-                        data = bytearray()
-                        deadline = time.monotonic() + 0.25
-                        while len(data) <= MAX_REQUEST:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise TimeoutError("request deadline exceeded")
-                            connection.settimeout(remaining)
-                            part = connection.recv(MAX_REQUEST + 1 - len(data))
-                            if not part:
-                                break
-                            data.extend(part)
-                        agent, project, channels, spoken_name = parse_request(bytes(data))
+                        agent, project, channels, spoken_name = parse_request(read_request(connection))
+                        connection.settimeout(0.25)
                         now = time.monotonic()
                         if now < next_allowed or (child is not None and child.poll() is None):
                             connection.sendall(b"rate limited; wait 10 seconds\n")

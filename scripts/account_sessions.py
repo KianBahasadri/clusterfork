@@ -91,6 +91,21 @@ def _read_first_line_readonly(path):
         return stream.readline()
 
 
+def _parse_scoped_session_meta(header):
+    if _SCOPED_MARKER not in header:
+        return None
+    try:
+        data = json.loads(header)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("type") != "session_meta":
+        return None
+    payload = data.get("payload")
+    if not isinstance(payload, dict) or payload.get("account_scoped") is not True:
+        return None
+    return data
+
+
 def share_codex_history(home):
     """Remove discovery scope in place, preserving creator IDs and byte offsets."""
     changed = 0
@@ -131,22 +146,8 @@ def share_codex_history(home):
             fcntl.flock(stream, fcntl.LOCK_EX)
             info = os.fstat(stream.fileno())
             header = stream.readline()
-            if _SCOPED_MARKER not in header:
-                next_index[rel] = _stat_signature(info)
-                index_dirty = True
-                continue
-            try:
-                data = json.loads(header)
-            except ValueError:
-                next_index[rel] = _stat_signature(info)
-                index_dirty = True
-                continue
-            if not isinstance(data, dict) or data.get("type") != "session_meta":
-                next_index[rel] = _stat_signature(info)
-                index_dirty = True
-                continue
-            payload = data.get("payload")
-            if not isinstance(payload, dict) or payload.get("account_scoped") is not True:
+            data = _parse_scoped_session_meta(header)
+            if data is None:
                 next_index[rel] = _stat_signature(info)
                 index_dirty = True
                 continue
@@ -156,7 +157,7 @@ def share_codex_history(home):
                 raise ValueError(f"Unrecognized scoped session header: {entry.path}")
             padding = b" " * len(marker.group())
             updated = header[:marker.start()] + padding + header[marker.end():]
-            del payload["account_scoped"]
+            del data["payload"]["account_scoped"]
             if json.loads(updated) != data:
                 raise ValueError(f"Cannot preserve session metadata: {entry.path}")
             record = {"path": rel, "offset": marker.start(),

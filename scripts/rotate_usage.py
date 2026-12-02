@@ -87,6 +87,7 @@ def measure(provider, auth, account_id, model):
 
 
 def measure_logins(provider, logins, account_id, model):
+    error = None
     for name, auth in logins:
         snapshot, error = measure(provider, auth, account_id, model)
         if snapshot is not None:
@@ -108,12 +109,7 @@ def read_usage_cache(provider):
         home / "conky-linear-HUP" / "cache",
         home / "live-wallpaper" / "conky-linear-HUP" / "cache",
     ])
-    cache_path = None
-    for d in dirs:
-        candidate = d / filename
-        if candidate.is_file():
-            cache_path = candidate
-            break
+    cache_path = next((d / filename for d in dirs if (d / filename).is_file()), None)
     if cache_path is None:
         return None
     try:
@@ -125,9 +121,33 @@ def read_usage_cache(provider):
         return None
 
 
+def _parse_cached_windows(provider, raw_windows):
+    if not isinstance(raw_windows, list) or not raw_windows:
+        return None
+    windows = []
+    for w in raw_windows:
+        if not isinstance(w, dict) or not finite_number(w.get("usedPercent")):
+            if provider == "codex":
+                return None
+            continue
+        reset = w.get("resetAtEpoch")
+        if reset is None and "resetsAt" in w:
+            try:
+                reset = timestamp(w["resetsAt"])
+            except (UsageError, ValueError, TypeError, OverflowError):
+                if provider == "codex":
+                    return None
+                reset = None
+        duration_sec = w.get("windowSeconds")
+        duration_min = duration_sec / 60 if finite_number(duration_sec) else None
+        label = w.get("label") or ""
+        windows.append(QuotaWindow(w["usedPercent"], reset, f"{provider}/{label}", duration_min))
+    return tuple(windows) if windows else None
+
+
 def read_cached_snapshots(provider, logins, model, max_age_seconds=300):
     accounts = read_usage_cache(provider)
-    if accounts is None:
+    if accounts is None or not logins:
         return None
     try:
         cache_by_id = {}
@@ -146,41 +166,14 @@ def read_cached_snapshots(provider, logins, model, max_age_seconds=300):
             observed = cached.get("observedAt")
             if not finite_number(observed) or not (0 <= now - observed <= max_age_seconds):
                 return None
-            raw_windows = cached.get("windows")
-            if not isinstance(raw_windows, list) or not raw_windows:
+            windows = _parse_cached_windows(provider, cached.get("windows"))
+            if windows is None:
                 return None
-            windows = []
-            for w in raw_windows:
-                if not isinstance(w, dict):
-                    if provider == "codex":
-                        return None
-                    continue
-                used = w.get("usedPercent")
-                if not finite_number(used):
-                    if provider == "codex":
-                        return None
-                    continue
-                reset = w.get("resetAtEpoch")
-                if reset is None and "resetsAt" in w:
-                    try:
-                        reset = timestamp(w["resetsAt"])
-                    except Exception:
-                        if provider == "codex":
-                            return None
-                        reset = None
-                duration_sec = w.get("windowSeconds")
-                duration_min = duration_sec / 60 if finite_number(duration_sec) else None
-                label = w.get("label") or ""
-                windows.append(QuotaWindow(used, reset, f"{provider}/{label}", duration_min))
-            if not windows:
-                return None
-            snapshots.append(AccountQuota(account_id, provider, model, observed, tuple(windows)))
+            snapshots.append(AccountQuota(account_id, provider, model, observed, windows))
             measured_profiles[account_id] = choices[0][0]
-        if snapshots:
-            return snapshots, measured_profiles
+        return snapshots, measured_profiles
     except Exception:
         return None
-    return None
 
 
 def codex_profiles_in_use():
@@ -269,8 +262,7 @@ def choose_codex_profile(backend, logins, aliases, profile, policy, current):
         name = measured_profiles.get(account_id) or min(aliases[account_id], key=lambda name: (name != current, name))
         return (not known, -remaining, account_id in busy_ids, name != current, name)
 
-    account_id = min(logins, key=last_resort)
-    name = last_resort(account_id)[-1]
+    name = min(last_resort(account_id) for account_id in logins)[-1]
     print(f"{backend.command}: using {name}: tier 3 (last resort, without fresh quota)", flush=True)
     return name
 
@@ -281,12 +273,12 @@ def choose_profile(backend, names):
     current = backend.current_suffix()
 
     excluded_ids = set()
-    for name in list(names):
+    for name in names:
         if name in EXCLUDED_AUTO_PROFILES:
             try:
                 auth = read_credentials(backend, name, provider)
                 excluded_ids.add(identity(provider, auth))
-            except Exception:
+            except (UsageError, OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
                 pass
 
     logins, aliases = {}, {}

@@ -40,10 +40,17 @@ def check_path(home, path, kind, *, writable=True):
         return
     if kind in {"drop", "link"} and (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
         return
-    if not (stat.S_ISDIR(mode) if kind in {"dir", "drop"} else stat.S_ISREG(mode)):
+    is_valid = stat.S_ISDIR(mode) if kind in {"dir", "drop"} else stat.S_ISREG(mode)
+    if not is_valid:
         raise ValueError(f"managed path must be a regular {kind}: {path}")
     if writable and (not mode & 0o222 or not os.access(path, os.W_OK)):
         raise ValueError(f"managed {kind} is unwritable: {path}")
+
+
+def _change_status(existed, changed):
+    if not existed:
+        return "created"
+    return "updated" if changed else "unchanged"
 
 
 def write_file(path, content, mode):
@@ -103,6 +110,20 @@ def render_codex(src, dest, home, roster, dotenv):
     return result.encode()
 
 
+def _read_regular_tree(source, label):
+    files = {}
+    for path in sorted(source.rglob("*")):
+        relative = path.relative_to(source)
+        if "__pycache__" in relative.parts:
+            continue
+        if path.is_symlink():
+            raise ValueError(f"{label} must contain regular files: {path}")
+        if path.is_file():
+            mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+            files[relative] = (path.read_bytes(), mode)
+    return files
+
+
 def read_skills(source, *, normalize=False, aliases_only=False):
     if not source.is_dir():
         raise ValueError(f"missing skill source: {source}")
@@ -112,35 +133,19 @@ def read_skills(source, *, normalize=False, aliases_only=False):
         name = directory.name.replace("_", "-") if normalize else directory.name
         if aliases_only and directory.name == name:
             continue
-        for path in sorted(directory.rglob("*")):
-            relative = path.relative_to(directory)
-            if "__pycache__" in relative.parts:
-                continue
-            if path.is_symlink():
-                raise ValueError(f"skill source must contain regular files: {path}")
-            if path.is_file():
-                content = path.read_bytes()
-                if path == skill and name != directory.name:
-                    text = content.decode()
-                    content = text.replace(f"name: {directory.name}\n", f"name: {name}\n").replace(
-                        f"/{directory.name}", f"/{name}").encode()
-                files[Path(name) / relative] = (content, 0o755 if path.stat().st_mode & 0o111 else 0o644)
+        for relative, (content, mode) in _read_regular_tree(directory, "skill source").items():
+            if relative == Path("SKILL.md") and name != directory.name:
+                text = content.decode()
+                content = text.replace(f"name: {directory.name}\n", f"name: {name}\n").replace(
+                    f"/{directory.name}", f"/{name}").encode()
+            files[Path(name) / relative] = (content, mode)
     return files
 
 
 def read_tree(source):
     if not source.is_dir():
         raise ValueError(f"missing configuration source: {source}")
-    files = {}
-    for path in sorted(source.rglob("*")):
-        relative = path.relative_to(source)
-        if "__pycache__" in relative.parts:
-            continue
-        if path.is_symlink():
-            raise ValueError(f"configuration source must contain regular files: {path}")
-        if path.is_file():
-            files[relative] = (path.read_bytes(), 0o755 if path.stat().st_mode & 0o111 else 0o644)
-    return files
+    return _read_regular_tree(source, "configuration source")
 
 
 def plan_tree(home, root, tree, files, directories, drops):
@@ -221,10 +226,12 @@ def install(repo):
     occ = input_path("OCC_CLAUDE_CONFIG_DIR", root / "occ-claude")
     roots = [*codexes, *claudes, *cursors, *opencodes, *qwens, *groks, occ,
              home / ".commandcode", home / ".gemini/config", home / ".gemini/antigravity-cli"]
-    if (len(roots) != len(set(roots)) or any(
+    root_set = set(roots)
+    forbidden_parents = root_set | directories
+    if len(roots) != len(root_set) or any(
             directory in (root, *root.parents)
-            or any(parent in roots or parent in directories for parent in directory.parents)
-            for directory in roots)):
+            or any(parent in forbidden_parents for parent in directory.parents)
+            for directory in roots):
         raise ValueError("agent configuration roots must be separate from one another and the Clusterfork install root")
 
     qwen = render_json("qwen", roster, dotenv, template("qwen.json"))
@@ -258,12 +265,13 @@ def install(repo):
         existing = state.read_text(encoding="utf-8") if state.exists() else None
         write(state, render_claude_user(existing, roster, dotenv))
 
-    for name in ("statusline-command.sh", "claude-usage-fetch.py"):
-        source = "statusline.sh" if name.endswith(".sh") else "usage-fetch.py"
-        write(home / ".claude" / name, (statusline / "claude" / source).read_bytes(), 0o755)
-    for name in ("statusline.sh", "cursor-usage-fetch.py"):
-        source = name if name.endswith(".sh") else "usage-fetch.py"
-        write(home / ".cursor" / name, (statusline / "cursor" / source).read_bytes(), 0o755)
+    for dest, src in (
+        (home / ".claude/statusline-command.sh", statusline / "claude/statusline.sh"),
+        (home / ".claude/claude-usage-fetch.py", statusline / "claude/usage-fetch.py"),
+        (home / ".cursor/statusline.sh", statusline / "cursor/statusline.sh"),
+        (home / ".cursor/cursor-usage-fetch.py", statusline / "cursor/usage-fetch.py"),
+    ):
+        write(dest, src.read_bytes(), 0o755)
 
     shared_status = home / ".local/share/clusterfork-auth/codex/statusline.config.toml"
     status_bytes = (statusline / "codex/statusline.config.toml").read_bytes()
@@ -369,14 +377,14 @@ def install(repo):
         changed = stat.S_IMODE(path.stat().st_mode) != 0o700
         if changed:
             path.chmod(0o700)
-        report(("updated" if changed else "unchanged") if existed else "created", path)
+        report(_change_status(existed, changed), path)
     print("\n  Files")
     if shared_read_only:
         report("unchanged", shared_status)
     for path, (content, mode) in sorted(files.items()):
         existed = path.exists()
         changed = write_file(path, content, mode)
-        report(("updated" if existed else "created") if changed else "unchanged", path)
+        report(_change_status(existed, changed), path)
     print("\n  Links")
     for path, target in sorted(links.items()):
         relative = os.path.relpath(target, path.parent)
@@ -385,7 +393,7 @@ def install(repo):
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             remove(path)
             path.symlink_to(relative)
-            report("updated" if existed else "created", path)
+            report(_change_status(existed, True), path)
         else:
             report("unchanged", path)
 

@@ -48,33 +48,14 @@ _occ_api_key() {
 }
 
 _occ_model_limits() {
-  # Query both context and output ceilings in one jq pass on models.json.
+  # Claude Code defaults unrecognized model ids to a 200k context window and
+  # 32k max output; read the real ceilings from OpenCode's models.dev cache.
   local cache="${OCC_MODELS_CACHE:-$HOME/.cache/opencode/models.json}"
   [[ -r "$cache" ]] || return 1
   jq -r --arg m "$1" '
     (.["opencode-go"].models[$m].limit // {}) |
     "\(.context // "")|\(.output // "")"
   ' "$cache" 2>/dev/null
-}
-
-_occ_context_tokens() {
-  # Claude Code assumes a 200k window for models it doesn't ship metadata for,
-  # which would auto-compact these sessions far too early — the working models
-  # range from 204k to 1M. Read the real window from the models.dev cache
-  # OpenCode already maintains, so an OCC_MODEL override stays correct.
-  local cache="${OCC_MODELS_CACHE:-$HOME/.cache/opencode/models.json}"
-  [[ -r "$cache" ]] || return 1
-  jq -re --arg m "$1" '.["opencode-go"].models[$m].limit.context // empty' "$cache" 2>/dev/null
-}
-
-_occ_output_tokens() {
-  # Claude Code defaults CLAUDE_CODE_MAX_OUTPUT_TOKENS to 32000 for model ids it
-  # does not recognise — which is every opencode-go id. That ceiling was the
-  # main reason high effort on flash looked inert in live sessions; flash
-  # advertises 384000. Pull limit.output from the same models.dev cache.
-  local cache="${OCC_MODELS_CACHE:-$HOME/.cache/opencode/models.json}"
-  [[ -r "$cache" ]] || return 1
-  jq -re --arg m "$1" '.["opencode-go"].models[$m].limit.output // empty' "$cache" 2>/dev/null
 }
 
 _occ_has_effort_flag() {
@@ -142,14 +123,13 @@ occ() {
 
   context="${OCC_MAX_CONTEXT_TOKENS:-}"
   output="${OCC_MAX_OUTPUT_TOKENS:-}"
-  if [[ -z "$context" && -z "$output" ]]; then
-    local limits
+  if [[ -z "$context" || -z "$output" ]]; then
+    local limits cached_context cached_output
     if limits="$(_occ_model_limits "$OCC_MODEL")" && [[ -n "$limits" ]]; then
-      IFS='|' read -r context output <<< "$limits"
+      IFS='|' read -r cached_context cached_output <<< "$limits"
+      [[ -z "$context" ]] && context="$cached_context"
+      [[ -z "$output" ]] && output="$cached_output"
     fi
-  else
-    [[ -z "$context" ]] && context="$(_occ_context_tokens "$OCC_MODEL")"
-    [[ -z "$output" ]] && output="$(_occ_output_tokens "$OCC_MODEL")"
   fi
 
   (

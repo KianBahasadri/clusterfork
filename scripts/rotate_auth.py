@@ -19,6 +19,7 @@ import sys
 from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from account_sessions import account_identity
@@ -55,7 +56,7 @@ class RotateError(Exception):
         super().__init__("\n".join(lines))
 
 
-def fail(*lines: str) -> None:
+def fail(*lines: str) -> NoReturn:
     raise RotateError(list(lines))
 
 
@@ -123,15 +124,7 @@ def atomic_symlink(target: str, dest: Path) -> None:
 
 
 def atomic_write_text(dest: Path, text: str, mode: int = 0o600) -> None:
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-    tmp.unlink(missing_ok=True)
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.chmod(tmp, mode)
-    except OSError:
-        tmp.unlink(missing_ok=True)
-        raise
-    atomic_replace(tmp, dest)
+    atomic_write_bytes(dest, text.encode("utf-8"), mode)
 
 
 def atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o600) -> None:
@@ -293,42 +286,30 @@ def parse_action(command: str, args: list[str]) -> tuple[str, str | list[str] | 
     if not args:
         return "rotate", None
     first = args[0]
-    if first in ("-h", "--help"):
+    no_arg_actions = {"-h": "help", "--help": "help", "--list": "list", "--unhook": "unhook"}
+    if first in no_arg_actions:
         if len(args) != 1:
             fail(*usage(command))
-        return "help", None
-    if first == "--list":
-        if len(args) != 1:
-            fail(*usage(command))
-        return "list", None
-    if first == "--unhook":
-        if len(args) != 1:
-            fail(*usage(command))
-        return "unhook", None
+        return no_arg_actions[first], None
     if first == "--kickoff":
         profiles = args[1:]
-        if any(n.startswith("-") or not n for n in profiles):
+        if any(n.startswith("-") or not n for n in profiles) or len(profiles) != len(set(profiles)):
             fail(*usage(command))
-        if len(profiles) != len(set(profiles)):
-            fail(*usage(command))
-        if profiles:
-            for name in profiles:
-                validate_suffix(command, name)
-        return "kickoff", profiles or None  # type: ignore[return-value]
+        for name in profiles:
+            validate_suffix(command, name)
+        return "kickoff", profiles or None
     if first == "--save":
         if len(args) == 1:
             return "save", None
         if len(args) != 2:
             fail(*usage(command))
-        return first[2:], args[1]
+        return "save", args[1]
     if first == "--delete":
         if len(args) != 2:
             fail(*usage(command))
         validate_suffix(command, args[1])
         return "delete", args[1]
-    if first.startswith("--"):
-        fail(*usage(command))
-    if len(args) != 1:
+    if first.startswith("--") or len(args) != 1:
         fail(*usage(command))
     # Old bash treated `rotate-claude ""` as a bare rotate (`${1:-}`).
     if not first:
@@ -447,7 +428,7 @@ class ClaudeBackend:
         print(f"  Log in, then: {self.command} --save NAME")
         return 0
 
-    def kickoff(self, selected: list[str] | None = None) -> int:  # noqa: C901
+    def kickoff(self, selected: list[str] | None = None) -> int:
         names = self.suffixes()
         if not names:
             fail(
@@ -455,15 +436,11 @@ class ClaudeBackend:
                 f"  Save the active account first: {self.command} --save NAME",
             )
         if selected is not None:
-            missing = [n for n in selected if n not in set(names)]
-            if missing:
-                extra = format_suffixes("suffixes", names)
-                lines = [f"{self.command}: no matching {CLAUDE_PREFIX}{missing[0]} file"]
-                if extra:
-                    lines.append(extra)
-                fail(*lines)
+            for name in selected:
+                self._choose(names, name)
+            selected_set = set(selected)
             # Preserve the on-disk sorted order for determinism.
-            names = [n for n in names if n in set(selected)]
+            names = [n for n in names if n in selected_set]
 
         active_bytes: bytes | None = None
         if self.active.is_file():
@@ -482,8 +459,8 @@ class ClaudeBackend:
                     # Refresh may succeed before a failed/interrupted model request.
                     if self._read_token(self.active):
                         atomic_copy(self.active, profile)
-                mark = "ok" if ok else "FAIL"
-                print(f"  {name}: {mark}" + (f" ({detail})" if not ok else ""))
+                status = "ok" if ok else f"FAIL ({detail})"
+                print(f"  {name}: {status}")
                 if not ok:
                     failures += 1
         finally:
@@ -539,7 +516,7 @@ class SharedStoreBackend:
     def list_profiles(self) -> int:
         return print_profile_list(self.command, self.suffixes(), self.current_suffix())
 
-    def select(self, requested: str | None) -> int:
+    def _require_store(self) -> None:
         if self.auth.exists() and not self.auth.is_symlink():
             fail(
                 f"{self.command}: {self.auth} exists but is not a symlink",
@@ -550,6 +527,9 @@ class SharedStoreBackend:
                 f"{self.command}: missing shared auth directory: {self.store_dir}",
                 "  Run install-clusterfork.sh to migrate existing profiles.",
             )
+
+    def select(self, requested: str | None) -> int:
+        self._require_store()
         names = self.suffixes()
         next_suffix = self._choose(names, requested)
         atomic_symlink(f"{PROFILE_PREFIX}{next_suffix}", self.current)
@@ -612,16 +592,7 @@ class SharedStoreBackend:
         return 0
 
     def kickoff(self, selected: list[str] | None = None) -> int:
-        if self.auth.exists() and not self.auth.is_symlink():
-            fail(
-                f"{self.command}: {self.auth} exists but is not a symlink",
-                f"  Save it as a named profile first: {self.command} --save NAME",
-            )
-        if not self.store_dir.is_dir():
-            fail(
-                f"{self.command}: missing shared auth directory: {self.store_dir}",
-                "  Run install-clusterfork.sh to migrate existing profiles.",
-            )
+        self._require_store()
         names = self.suffixes()
         if not names:
             fail(
@@ -629,14 +600,10 @@ class SharedStoreBackend:
                 f"  Save the active account first: {self.command} --save NAME",
             )
         if selected is not None:
-            missing = [n for n in selected if n not in set(names)]
-            if missing:
-                extra = format_suffixes("suffixes", names)
-                lines = [f"{self.command}: no matching {PROFILE_PREFIX}{missing[0]} file"]
-                if extra:
-                    lines.append(extra)
-                fail(*lines)
-            names = [n for n in names if n in set(selected)]
+            for name in selected:
+                self._choose(names, name)
+            selected_set = set(selected)
+            names = [n for n in names if n in selected_set]
 
         orig_current = readlink_text(self.current) if self.current.is_symlink() else None
         orig_auth_hooked = self.auth.is_symlink()
@@ -664,8 +631,8 @@ class SharedStoreBackend:
                                 fail(f"{self.command}: kickoff login changed; active credentials were kept")
                         atomic_copy(self.auth, profile)
                         self._restore_auth_link()
-                mark = "ok" if ok else "FAIL"
-                print(f"  {name}: {mark}" + (f" ({detail})" if not ok else ""))
+                status = "ok" if ok else f"FAIL ({detail})"
+                print(f"  {name}: {status}")
                 if not ok:
                     failures += 1
         finally:
@@ -969,6 +936,14 @@ class AntigravityBackend:
     def list_profiles(self) -> int:
         return print_profile_list(self.command, self.suffixes(), self.current_suffix())
 
+    def _require_profile(self, names: list[str], name: str) -> None:
+        if name not in names:
+            lines = [f"{self.command}: no matching profile: {name}"]
+            extra = format_suffixes("profiles", names)
+            if extra:
+                lines.append(extra)
+            fail(*lines)
+
     def select(self, requested: str | None) -> int:
         if requested is not None:
             validate_suffix(self.command, requested)
@@ -976,20 +951,20 @@ class AntigravityBackend:
         self._prepare_state()
         names = self.suffixes()
         lookup = set(names)
-        extra = format_suffixes("profiles", names)
 
         if requested is not None:
-            if requested not in lookup:
-                lines = [f"{self.command}: no matching profile: {requested}"]
-                if extra:
-                    lines.append(extra)
-                fail(*lines)
+            self._require_profile(names, requested)
+            current = self.current_suffix()
+            if current and current not in lookup:
+                print(
+                    f"{self.command}: warning: current profile marker is unknown; "
+                    "active item was not backed up before switching",
+                    file=sys.stderr,
+                )
+                current = None
             next_suffix = requested
         else:
-            next_suffix = None
-
-        current = self.current_suffix()
-        if requested is None:
+            current = self.current_suffix()
             if current not in lookup and self._lookup(self.active_service, self.active_user) is not None:
                 fail(
                     f"{self.command}: active keyring item is not saved as a profile",
@@ -998,15 +973,7 @@ class AntigravityBackend:
             next_suffix = choose_by_usage(self, names)
             if current not in lookup:
                 current = None
-        elif current and current not in lookup:
-            print(
-                f"{self.command}: warning: current profile marker is unknown; "
-                "active item was not backed up before switching",
-                file=sys.stderr,
-            )
-            current = None
 
-        assert next_suffix is not None
         if current:
             self._save_active_to_profile(current, required=False)
         self._install_profile(next_suffix)
@@ -1020,14 +987,10 @@ class AntigravityBackend:
         self._prepare_state()
         names = self.suffixes()
         if selected is not None:
-            missing = [n for n in selected if n not in set(names)]
-            if missing:
-                extra = format_suffixes("profiles", names)
-                lines = [f"{self.command}: no matching profile: {missing[0]}"]
-                if extra:
-                    lines.append(extra)
-                fail(*lines)
-            names = [n for n in names if n in set(selected)]
+            for name in selected:
+                self._require_profile(names, name)
+            selected_set = set(selected)
+            names = [n for n in names if n in selected_set]
         if not names:
             fail(
                 f"{self.command}: no saved profiles",
@@ -1056,8 +1019,8 @@ class AntigravityBackend:
         for name in names:
             self._install_profile(name)
             ok, detail = ping_agent(self.command)
-            mark = "ok" if ok else "FAIL"
-            print(f"  {name}: {mark}" + (f" ({detail})" if not ok else ""))
+            status = "ok" if ok else f"FAIL ({detail})"
+            print(f"  {name}: {status}")
             if not ok:
                 failures += 1
 
@@ -1084,12 +1047,7 @@ class AntigravityBackend:
         validate_suffix(self.command, name)
         self._require_secret_tool()
         names = self.suffixes()
-        if name not in names:
-            lines = [f"{self.command}: no matching profile: {name}"]
-            extra = format_suffixes("profiles", names)
-            if extra:
-                lines.append(extra)
-            fail(*lines)
+        self._require_profile(names, name)
         selected = self.current_suffix() == name
         if selected and self._lookup(self.active_service, self.active_user) is not None:
             refuse_active_delete(self.command, name)
@@ -1223,46 +1181,47 @@ class AntigravityBackend:
         self._store("antigravity on gemini", self.active_service, self.active_user, secret)
 
 
+SHARED_BACKENDS = {
+    "codex": dict(
+        command="rotate-codex",
+        label="Codex",
+        agent_dir_env="ROTATE_CODEX_CODEX_DIR",
+        store_dir_env="ROTATE_CODEX_AUTH_STORE_DIR",
+        default_agent=Path(".codex"),
+        default_store=Path(".local/share/clusterfork-auth/codex"),
+    ),
+    "grok": dict(
+        command="rotate-grok",
+        label="Grok",
+        agent_dir_env="ROTATE_GROK_DIR",
+        store_dir_env="ROTATE_GROK_AUTH_STORE_DIR",
+        default_agent=Path(".grok"),
+        default_store=Path(".local/share/clusterfork-auth/grok"),
+    ),
+    "opencode": dict(
+        command="rotate-opencode",
+        label="OpenCode",
+        agent_dir_env="ROTATE_OPENCODE_DIR",
+        store_dir_env="ROTATE_OPENCODE_AUTH_STORE_DIR",
+        default_agent=Path(".local/share/opencode"),
+        default_store=Path(".local/share/clusterfork-auth/opencode"),
+    ),
+}
+
+
 def make_backend(agent: str) -> ClaudeBackend | SharedStoreBackend | AntigravityBackend:
-    shared = {
-        "codex": dict(
-            command="rotate-codex",
-            label="Codex",
-            agent_dir_env="ROTATE_CODEX_CODEX_DIR",
-            store_dir_env="ROTATE_CODEX_AUTH_STORE_DIR",
-            default_agent=Path(".codex"),
-            default_store=Path(".local/share/clusterfork-auth/codex"),
-        ),
-        "grok": dict(
-            command="rotate-grok",
-            label="Grok",
-            agent_dir_env="ROTATE_GROK_DIR",
-            store_dir_env="ROTATE_GROK_AUTH_STORE_DIR",
-            default_agent=Path(".grok"),
-            default_store=Path(".local/share/clusterfork-auth/grok"),
-        ),
-        "opencode": dict(
-            command="rotate-opencode",
-            label="OpenCode",
-            agent_dir_env="ROTATE_OPENCODE_DIR",
-            store_dir_env="ROTATE_OPENCODE_AUTH_STORE_DIR",
-            default_agent=Path(".local/share/opencode"),
-            default_store=Path(".local/share/clusterfork-auth/opencode"),
-        ),
-    }
     if agent == "claude":
         return ClaudeBackend()
     if agent == "cursor":
         return CursorBackend()
     if agent == "antigravity":
         return AntigravityBackend()
-    if agent in shared:
-        return SharedStoreBackend(**shared[agent])
+    if agent in SHARED_BACKENDS:
+        return SharedStoreBackend(**SHARED_BACKENDS[agent])
     fail(
         f"rotate-auth: unknown agent: {agent}",
         "  agents: claude, codex, cursor, grok, opencode, antigravity",
     )
-    raise AssertionError
 
 
 def run(argv: list[str]) -> int:
@@ -1301,12 +1260,9 @@ def apply_action(backend, action: str, name: str | list[str] | None) -> int:
         selected = name if isinstance(name, list) else None
         return backend.kickoff(selected)
     if action == "save":
-        assert name is not None and isinstance(name, str)
         return backend.save(name)
     if action == "delete":
-        assert name is not None and isinstance(name, str)
         return backend.delete(name)
-    assert name is None or isinstance(name, str)
     return backend.select(name)
 
 

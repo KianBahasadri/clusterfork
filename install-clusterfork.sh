@@ -45,7 +45,6 @@ step() {
   fi
 }
 
-
 # A fatal error with an optional hint line, then exit.
 fail() {
   printf '  ✗  %s\n' "$1" >&2
@@ -56,6 +55,25 @@ fail() {
 warn() {
   printf '  !  %s\n' "$1" >&2
   [[ -n "${2:-}" ]] && printf '       %s\n' "$2" >&2
+}
+
+validate_profile_file() {
+  local label="$1" path="$2"
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    printf '%s auth: profile must be a regular file: %s\n' "$label" "$path" >&2
+    return 1
+  fi
+  if [[ -z "${path##*/auth.json.}" ]]; then
+    printf '%s auth: profile suffix is empty: %s\n' "$label" "$path" >&2
+    return 1
+  fi
+}
+
+atomic_symlink() {
+  local target="$1" dest="$2" tmp_link="$3"
+  rm -f -- "$tmp_link" || return 1
+  ln -s "$target" "$tmp_link" || return 1
+  mv -Tf -- "$tmp_link" "$dest" || return 1
 }
 
 # Ensure agent auth.json points through the shared store/current link when
@@ -73,7 +91,7 @@ configure_shared_auth() {
   local current_path="$store_dir/current"
   local agent_link_target
   local active_suffix="" stored_suffix="" only_suffix=""
-  local path dest target target_base suffix tmp_link
+  local path dest target target_base suffix
   local -a legacy_profiles=()
   local -A available=()
 
@@ -113,16 +131,8 @@ configure_shared_auth() {
 
   for path in "$store_dir"/auth.json.*; do
     [[ -e "$path" || -L "$path" ]] || continue
-    if [[ ! -f "$path" || -L "$path" ]]; then
-      printf '%s auth: profile must be a regular file: %s\n' "$label" "$path" >&2
-      return 1
-    fi
-    suffix="${path##*/auth.json.}"
-    if [[ -z "$suffix" ]]; then
-      printf '%s auth: profile suffix is empty: %s\n' "$label" "$path" >&2
-      return 1
-    fi
-    available["$suffix"]=1
+    validate_profile_file "$label" "$path" || return 1
+    available["${path##*/auth.json.}"]=1
   done
 
   for path in "$agent_dir"/auth.json.*; do
@@ -130,15 +140,8 @@ configure_shared_auth() {
     # Grok maintains this runtime sidecar next to auth.json. It is a lock,
     # not a legacy named profile to migrate into the shared auth store.
     [[ "${path##*/}" == "auth.json.lock" ]] && continue
-    if [[ ! -f "$path" || -L "$path" ]]; then
-      printf '%s auth: profile must be a regular file: %s\n' "$label" "$path" >&2
-      return 1
-    fi
+    validate_profile_file "$label" "$path" || return 1
     suffix="${path##*/auth.json.}"
-    if [[ -z "$suffix" ]]; then
-      printf '%s auth: profile suffix is empty: %s\n' "$label" "$path" >&2
-      return 1
-    fi
     dest="$store_dir/auth.json.$suffix"
     if [[ -e "$dest" || -L "$dest" ]]; then
       if [[ ! -f "$dest" || -L "$dest" ]] || ! cmp -s -- "$path" "$dest"; then
@@ -163,9 +166,7 @@ configure_shared_auth() {
     return 1
   fi
 
-  if [[ -z "$active_suffix" ]]; then
-    active_suffix="$stored_suffix"
-  fi
+  active_suffix="${active_suffix:-$stored_suffix}"
   if [[ -z "$active_suffix" ]]; then
     if (( ${#available[@]} != 1 )); then
       printf '%s auth: cannot determine the active profile\n' "$label" >&2
@@ -199,17 +200,23 @@ configure_shared_auth() {
     chmod 600 "$path" || return 1
   done
 
-  tmp_link="$store_dir/.current.tmp.$$"
-  rm -f -- "$tmp_link" || return 1
-  ln -s "auth.json.$active_suffix" "$tmp_link" || return 1
-  mv -Tf -- "$tmp_link" "$current_path" || return 1
-
-  tmp_link="$agent_dir/.auth.json.clusterfork.tmp.$$"
-  rm -f -- "$tmp_link" || return 1
-  ln -s "$agent_link_target" "$tmp_link" || return 1
-  mv -Tf -- "$tmp_link" "$auth_path" || return 1
+  atomic_symlink "auth.json.$active_suffix" "$current_path" "$store_dir/.current.tmp.$$" || return 1
+  atomic_symlink "$agent_link_target" "$auth_path" "$agent_dir/.auth.json.clusterfork.tmp.$$" || return 1
 
   AUTH_STORE_CONFIGURED=1
+}
+
+apply_shared_auth() {
+  local label="$1" step_label="$2" agent_dir="$3" store_dir="$4"
+  if configure_shared_auth "$label" "$agent_dir" "$store_dir"; then
+    if (( AUTH_STORE_CONFIGURED )); then
+      step "$step_label" "$store_dir"
+    fi
+  else
+    warn \
+      "$label shared auth was not configured; the rest of the install is complete." \
+      "Fix the reported auth state, then re-run the installer."
+  fi
 }
 
 usage() {
@@ -268,22 +275,16 @@ if [[ -f "$BASHRC" ]] && grep -qxF "$SOURCE_LINE" "$BASHRC"; then
   step "unchanged" "$BASHRC"
 else
   bashrc_status=created
-  [[ ! -e "$BASHRC" ]] || bashrc_status=updated
+  if [[ -e "$BASHRC" ]]; then
+    bashrc_status=updated
+  fi
   printf '\n# clusterfork\n%s\n' "$SOURCE_LINE" >> "$BASHRC"
   step "$bashrc_status" "$BASHRC"
 fi
 
 # Shared auth link repair depends on pre-existing home-directory state, so it
 # is intentionally best-effort and runs after the deterministic install steps.
-if configure_shared_auth "Codex" "$CODEX_AUTH_DIR" "$CODEX_AUTH_STORE_DIR"; then
-  if (( AUTH_STORE_CONFIGURED )); then
-    step "codex auth" "$CODEX_AUTH_STORE_DIR"
-  fi
-else
-  warn \
-    "Codex shared auth was not configured; the rest of the install is complete." \
-    "Fix the reported auth state, then re-run the installer."
-fi
+apply_shared_auth "Codex" "codex auth" "$CODEX_AUTH_DIR" "$CODEX_AUTH_STORE_DIR"
 
 if timeout 20s python3 -BS "$ROTATE_AUTH_DEST" cursor --repair; then
   if [[ -L "$CURSOR_AUTH_STORE_DIR/current" ]]; then
@@ -295,25 +296,8 @@ else
     "Fix the reported auth state, then re-run the installer."
 fi
 
-if configure_shared_auth "Grok" "$GROK_AUTH_DIR" "$GROK_AUTH_STORE_DIR"; then
-  if (( AUTH_STORE_CONFIGURED )); then
-    step "grok auth" "$GROK_AUTH_STORE_DIR"
-  fi
-else
-  warn \
-    "Grok shared auth was not configured; the rest of the install is complete." \
-    "Fix the reported auth state, then re-run the installer."
-fi
-
-if configure_shared_auth "OpenCode" "$OPENCODE_AUTH_DIR" "$OPENCODE_AUTH_STORE_DIR"; then
-  if (( AUTH_STORE_CONFIGURED )); then
-    step "opencode auth" "$OPENCODE_AUTH_STORE_DIR"
-  fi
-else
-  warn \
-    "OpenCode shared auth was not configured; the rest of the install is complete." \
-    "Fix the reported auth state, then re-run the installer."
-fi
+apply_shared_auth "Grok" "grok auth" "$GROK_AUTH_DIR" "$GROK_AUTH_STORE_DIR"
+apply_shared_auth "OpenCode" "opencode auth" "$OPENCODE_AUTH_DIR" "$OPENCODE_AUTH_STORE_DIR"
 
 # Activate only after the helper, dependencies and auth links are installed.
 # A disposable HOME must never change the real user's systemd configuration.
@@ -361,40 +345,41 @@ import textwrap
 skills = []
 for status, directory in (("enabled", sys.argv[1]), ("disabled", sys.argv[2])):
     skills.extend((status, skill) for skill in sorted(Path(directory).glob("*/SKILL.md")))
-if skills:
-    name_width = min(32, max(len(skill.parent.name) for _, skill in skills))
-    tag_width = len("[disabled]")
-    columns = shutil.get_terminal_size(fallback=(120, 24)).columns
-    description_width = max(24, columns - name_width - tag_width - 7)
-    print("\n  Skills")
-    previous_status = None
-    for status, skill in skills:
-        if previous_status is not None and status != previous_status:
-            print()
-        previous_status = status
-        header = skill.read_text(encoding="utf-8", errors="replace").partition("\n---")[0]
-        description = []
-        collecting = False
-        for line in header.splitlines():
-            if line.startswith("description:"):
-                value = line.partition(":")[2].strip()
-                collecting = value in {">", ">-", ">+", "|", "|-", "|+"}
-                if not collecting:
-                    description.append(value)
-                    break
-            elif collecting:
-                if line and not line[0].isspace():
-                    break
-                description.append(line.strip())
-        summary = " ".join(" ".join(description).split()).strip("\"'")
-        summary = summary.partition(". ")[0].rstrip(".")
-        summary = textwrap.shorten(summary, width=description_width, placeholder="…")
-        name = skill.parent.name
-        tag = f"[{status}]"
-        if len(name) > name_width:
-            print(f"    {tag:<{tag_width}} {name}")
-            tag, name = "", ""
-        print(f"    {tag:<{tag_width}} {name:<{name_width}}  {summary}")
+if not skills:
+    sys.exit(0)
+name_width = min(32, max(len(skill.parent.name) for _, skill in skills))
+tag_width = len("[disabled]")
+columns = shutil.get_terminal_size(fallback=(120, 24)).columns
+description_width = max(24, columns - name_width - tag_width - 7)
+print("\n  Skills")
+previous_status = None
+for status, skill in skills:
+    if previous_status is not None and status != previous_status:
+        print()
+    previous_status = status
+    header = skill.read_text(encoding="utf-8", errors="replace").partition("\n---")[0]
+    description = []
+    collecting = False
+    for line in header.splitlines():
+        if line.startswith("description:"):
+            value = line.partition(":")[2].strip()
+            collecting = value in {">", ">-", ">+", "|", "|-", "|+"}
+            if not collecting:
+                description.append(value)
+                break
+        elif collecting:
+            if line and not line[0].isspace():
+                break
+            description.append(line.strip())
+    summary = " ".join(" ".join(description).split()).strip("\"'")
+    summary = summary.partition(". ")[0].rstrip(".")
+    summary = textwrap.shorten(summary, width=description_width, placeholder="…")
+    name = skill.parent.name
+    tag = f"[{status}]"
+    if len(name) > name_width:
+        print(f"    {tag:<{tag_width}} {name}")
+        tag, name = "", ""
+    print(f"    {tag:<{tag_width}} {name:<{name_width}}  {summary}")
 PY
 
 # MCP: enabled and disabled groups, with each server's URL or command.

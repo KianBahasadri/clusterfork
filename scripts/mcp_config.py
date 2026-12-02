@@ -61,6 +61,39 @@ def _identifier(value: object, label: str) -> str:
     return value
 
 
+def _parse_header(name: str, header: object) -> dict:
+    if not isinstance(header, dict) or set(header) - HEADER_KEYS or "name" not in header:
+        _fail(f"{name}: invalid header")
+    if ("env" in header) == ("value" in header):
+        _fail(f"{name}: header {header.get('name')!r} needs env or value")
+    agents = header.get("agents")
+    if agents is not None and (
+        not isinstance(agents, list) or not all(isinstance(item, str) for item in agents)
+    ):
+        _fail(f"{name}: header agents must be an array of strings")
+    item = {"name": header["name"], "agents": agents}
+    if "env" in header:
+        item["env"] = _identifier(header["env"], f"{name} header env")
+    else:
+        if not isinstance(header["value"], str):
+            _fail(f"{name}: header value must be a string")
+        item["value"] = header["value"]
+    return item
+
+
+def _parse_bearer(name: str, bearer: object) -> dict | None:
+    if bearer is None:
+        return None
+    if not isinstance(bearer, dict) or set(bearer) - BEARER_KEYS or "env" not in bearer:
+        _fail(f"{name}: invalid bearer")
+    if "optional" in bearer and not isinstance(bearer["optional"], bool):
+        _fail(f"{name}: bearer optional must be a boolean")
+    return {
+        "env": _identifier(bearer["env"], f"{name} bearer env"),
+        "optional": bool(bearer.get("optional", False)),
+    }
+
+
 def load_roster(path: Path) -> list[dict]:
     """Return normalized servers in roster order."""
     try:
@@ -94,43 +127,14 @@ def load_roster(path: Path) -> list[dict]:
                 _fail(f"{name}: command requires args")
         if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
             _fail(f"{name}: args must be an array of strings")
-        headers = []
-        for header in raw.get("headers", []):
-            if not isinstance(header, dict) or set(header) - HEADER_KEYS or "name" not in header:
-                _fail(f"{name}: invalid header")
-            if ("env" in header) == ("value" in header):
-                _fail(f"{name}: header {header.get('name')!r} needs env or value")
-            agents = header.get("agents")
-            if agents is not None and (
-                not isinstance(agents, list) or not all(isinstance(item, str) for item in agents)
-            ):
-                _fail(f"{name}: header agents must be an array of strings")
-            item = {"name": header["name"], "agents": agents}
-            if "env" in header:
-                item["env"] = _identifier(header["env"], f"{name} header env")
-            else:
-                if not isinstance(header["value"], str):
-                    _fail(f"{name}: header value must be a string")
-                item["value"] = header["value"]
-            headers.append(item)
-        bearer = raw.get("bearer")
-        if bearer is not None:
-            if not isinstance(bearer, dict) or set(bearer) - BEARER_KEYS or "env" not in bearer:
-                _fail(f"{name}: invalid bearer")
-            if "optional" in bearer and not isinstance(bearer["optional"], bool):
-                _fail(f"{name}: bearer optional must be a boolean")
-            bearer = {
-                "env": _identifier(bearer["env"], f"{name} bearer env"),
-                "optional": bool(bearer.get("optional", False)),
-            }
         servers.append({
             "name": name,
             "enabled": raw["enabled"],
             "url": raw.get("url"),
             "command": raw.get("command"),
             "args": args,
-            "headers": headers,
-            "bearer": bearer,
+            "headers": [_parse_header(name, header) for header in raw.get("headers", [])],
+            "bearer": _parse_bearer(name, raw.get("bearer")),
         })
     return servers
 
@@ -154,7 +158,6 @@ def _secret(agent: str, values: dict[str, str], env_name: str, *, optional: bool
             return None
         if agent in EXPAND_AGENTS:
             _fail(f"${{{env_name}}} not set in installed .env")
-        return _reference(agent, env_name)
     if agent in EXPAND_AGENTS:
         return values[env_name]
     return _reference(agent, env_name)
@@ -166,16 +169,18 @@ def _header_visible(header: dict, agent: str) -> bool:
 
 
 def _headers(agent: str, server: dict, values: dict[str, str]) -> list[tuple[str, str]]:
+    if agent == "codex":
+        return []
     items = []
     for header in server["headers"]:
-        if not _header_visible(header, agent) or agent == "codex":
+        if not _header_visible(header, agent):
             continue
         if "env" in header:
             items.append((header["name"], _secret(agent, values, header["env"], optional=False)))
         else:
             items.append((header["name"], header["value"]))
     bearer = server["bearer"]
-    if bearer and agent != "codex":
+    if bearer:
         token = _secret(agent, values, bearer["env"], optional=bearer["optional"])
         if token is not None:
             items.append(("Authorization", "Bearer " + token))
@@ -232,7 +237,7 @@ def _json_entry(agent: str, server: dict, values: dict[str, str]) -> dict:
             if agent == "claude-plugins":
                 entry = {"type": "stdio", **entry}
         return _with_headers(entry, headers)
-    raise SystemExit(f"mcp config: {agent} has no JSON server entry")
+    _fail(f"{agent} has no JSON server entry")
 
 
 def _toml_quote(value: object) -> str:
@@ -242,7 +247,11 @@ def _toml_quote(value: object) -> str:
         return "[" + ", ".join(json.dumps(item) for item in value) + "]"
     if isinstance(value, str):
         return json.dumps(value)
-    raise SystemExit(f"mcp config: cannot encode TOML value {value!r}")
+    _fail(f"cannot encode TOML value {value!r}")
+
+
+def _toml_table(title: str, rows: list[tuple[str, str]]) -> str:
+    return "\n".join([f"[{title}]", *(f"{key} = {_toml_quote(value)}" for key, value in rows)])
 
 
 def render_toml(agent: str, roster: list[dict], values: dict[str, str]) -> str:
@@ -273,19 +282,13 @@ def render_toml(agent: str, roster: list[dict], values: dict[str, str]) -> str:
                 if "value" in header and _header_visible(header, agent)
             ]
             if env_headers:
-                rows = [f"[mcp_servers.{server['name']}.env_http_headers]"]
-                rows.extend(f"{name} = {_toml_quote(env_name)}" for name, env_name in env_headers)
-                blocks.append("\n".join(rows))
+                blocks.append(_toml_table(f"mcp_servers.{server['name']}.env_http_headers", env_headers))
             if static_headers:
-                rows = [f"[mcp_servers.{server['name']}.headers]"]
-                rows.extend(f"{name} = {_toml_quote(value)}" for name, value in static_headers)
-                blocks.append("\n".join(rows))
+                blocks.append(_toml_table(f"mcp_servers.{server['name']}.headers", static_headers))
         else:
             headers = _headers(agent, server, values)
             if headers:
-                rows = [f"[mcp_servers.{server['name']}.headers]"]
-                rows.extend(f"{name} = {_toml_quote(value)}" for name, value in headers)
-                blocks.append("\n".join(rows))
+                blocks.append(_toml_table(f"mcp_servers.{server['name']}.headers", headers))
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
@@ -294,8 +297,6 @@ def _table_name(line: str) -> str | None:
     if not text.startswith("["):
         return None
     text = text.lstrip("[").strip()
-    if text.startswith("["):
-        text = text[1:].strip()
     end = text.find("]")
     if end == -1:
         return None
@@ -381,12 +382,10 @@ def render_json(agent: str, roster: list[dict], values: dict[str, str], template
         existing = data.get("enabledPlugins") or {}
         if not isinstance(existing, dict):
             _fail("enabledPlugins must be an object")
-        generated = _claude_plugins(roster)
-        managed = set(generated)
-        managed.update(f"{server['name']}@skills-dir" for server in roster)
+        managed = {f"{server['name']}@skills-dir" for server in roster}
         data["enabledPlugins"] = {
             **{key: value for key, value in existing.items() if key not in managed},
-            **generated,
+            **_claude_plugins(roster),
         }
     else:
         _fail(f"{agent} is not a JSON template agent")
@@ -492,18 +491,10 @@ def format_summary(roster: list[dict], *, columns: int) -> str:
 
 
 def selected_names(agent: str, roster: list[dict]) -> list[str]:
-    if agent == "cursor":
+    if agent in ("cursor", "claude-user"):
         return [server["name"] for server in roster if server["enabled"]]
     if agent == "claude-plugins":
-        return [
-            server["name"] for server in roster
-            if not server["enabled"]
-        ]
-    if agent == "claude-user":
-        return [
-            server["name"] for server in roster
-            if server["enabled"]
-        ]
+        return [server["name"] for server in roster if not server["enabled"]]
     if agent == "claude-settings":
         return list(_claude_plugins(roster))
     if agent not in AGENTS:

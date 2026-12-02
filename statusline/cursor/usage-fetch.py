@@ -3,13 +3,13 @@
 
 Run in the background from statusline.sh on each render. Throttled by TTL.
 """
+from datetime import datetime
 import fcntl
 import json
 import os
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
+import time
+import urllib.request
 
 HOME = Path.home()
 CURSOR_HOME = Path(
@@ -28,7 +28,7 @@ def read_cache():
     try:
         with open(CACHE) as f:
             return json.load(f)
-    except Exception:
+    except (OSError, ValueError):
         return {}
 
 
@@ -62,12 +62,17 @@ def read_token(path):
 
 
 def fetch_usage(token):
-    body = b"{}"
-    req = urllib.request.Request(f"{API_BASE_URL}/GetCurrentPeriodUsage", data=body, method="POST")
-    req.add_header("Authorization", f"Bearer {token}")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Connect-Protocol-Version", "1")
-    req.add_header("User-Agent", USER_AGENT)
+    req = urllib.request.Request(
+        f"{API_BASE_URL}/GetCurrentPeriodUsage",
+        data=b"{}",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "User-Agent": USER_AGENT,
+        },
+    )
     with urllib.request.urlopen(req, timeout=20) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     plan_usage = payload.get("planUsage") or {}
@@ -82,18 +87,16 @@ def fetch_usage(token):
 def harvest_from_conky_cache():
     try:
         raw = json.loads(CONKY_CACHE.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
         return {}
     updated = raw.get("updatedAt")
-    if not updated:
+    if not isinstance(updated, str) or not updated:
         return {}
     try:
-        from datetime import datetime
-
         ts = datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp()
         if time.time() - ts > TTL:
             return {}
-    except Exception:
+    except ValueError:
         return {}
 
     accounts = raw.get("accounts") or []
@@ -111,39 +114,37 @@ def harvest_from_conky_cache():
 
 
 def main():
-    cache = read_cache()
-    if fresh(cache):
+    if fresh(read_cache()):
         return
 
     try:
         lock = open(LOCK, "w")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except Exception:
+    except OSError:
         return
 
-    try:
-        if fresh(read_cache()):
-            return
-
-        harvested = harvest_from_conky_cache()
-        if harvested:
-            harvested["fetched_at"] = int(time.time())
-            harvested["source"] = "conky-cache"
-            write_cache(harvested)
-            return
-
-        token = read_token(selected_auth_path())
-        data = fetch_usage(token)
-        if data:
-            data["fetched_at"] = int(time.time())
-            data["source"] = "api"
-            write_cache(data)
-    except Exception:
-        pass
-    finally:
+    with lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            lock.close()
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+
+        try:
+            if fresh(read_cache()):
+                return
+
+            harvested = harvest_from_conky_cache()
+            if harvested:
+                harvested["fetched_at"] = int(time.time())
+                harvested["source"] = "conky-cache"
+                write_cache(harvested)
+                return
+
+            token = read_token(selected_auth_path())
+            data = fetch_usage(token)
+            if data:
+                data["fetched_at"] = int(time.time())
+                data["source"] = "api"
+                write_cache(data)
         except Exception:
             pass
 
