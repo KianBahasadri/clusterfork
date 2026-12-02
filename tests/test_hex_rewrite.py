@@ -381,6 +381,44 @@ class ShortDictationPassthroughTests(unittest.TestCase):
         self.assertTrue(hung.waited)
         self.assertEqual(popen.call_args_list[1].args[0][0], "notify-send")
 
+    def test_refusal_retries_automatically_with_qwen4_max_none(self):
+        text = long_text("dark humor brainstorm about world wars")
+        refusal = (
+            "I can't rewrite this one. It describes harm, and I won't polish that.\n\n"
+            "If you're in the US, you can call or text 988."
+        )
+        with (
+            patch.object(rewrite, "read_history", return_value=[]),
+            patch.object(rewrite, "generate", side_effect=[refusal, "Clean fallback rewrite."]) as gen,
+            patch.object(rewrite.subprocess, "Popen") as notify,
+        ):
+            self.assertEqual(rewrite.rewrite(text, {}), "Clean fallback rewrite.")
+        self.assertEqual(gen.call_count, 2)
+        self.assertEqual(gen.call_args_list[1].args[1], rewrite.REFUSAL_FALLBACK_PROFILE)
+        notify.assert_not_called()
+
+    def test_double_refusal_preserves_original_transcript_and_notifies(self):
+        text = long_text("dark humor brainstorm about world wars")
+        refusal = "I'm sorry, I cannot assist with editing that transcript."
+        with (
+            patch.object(rewrite, "read_history", return_value=[]),
+            patch.object(rewrite, "generate", side_effect=[refusal, "As an AI, I can't help with that."]) as gen,
+            patch.object(rewrite.subprocess, "Popen") as notify,
+        ):
+            self.assertEqual(rewrite.rewrite(text, {}), text)
+        self.assertEqual(gen.call_count, 2)
+        notify.assert_called_once()
+
+    def test_spoken_cant_rewrite_is_not_mistaken_for_a_refusal(self):
+        text = long_text("I can't rewrite this module until the tests pass")
+        edited = "I can't rewrite this module until the tests pass."
+        with (
+            patch.object(rewrite, "read_history", return_value=[]),
+            patch.object(rewrite, "generate", return_value=edited) as gen,
+        ):
+            self.assertEqual(rewrite.rewrite(text, {}), edited)
+        self.assertEqual(gen.call_count, 1)
+
 
 class VocabularyLearningTests(unittest.TestCase):
     def setUp(self):

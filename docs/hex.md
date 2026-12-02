@@ -354,8 +354,11 @@ is refused or the service registration is missing, the helper starts OpenCode
 and retries once with the same model and reasoning variant within the original
 deadline. The provider receives the current dictation, selected history
 excerpt, shared vocabulary, prompt, and available foreground context. If the
-rewrite still fails or reaches its deadline, Hex keeps the original transcript
-and shows a desktop notification.
+primary model returns a refusal or helpline lecture not present in the raw
+transcript, the helper automatically retries once with
+`opencode-go/qwen4-max` (`none`) within the remaining deadline. If the
+rewrite still fails, refuses, or reaches its deadline, Hex keeps the original
+transcript and shows a desktop notification.
 The template uses an argument array and stdin for dictated text, with no shell
 interpolation.
 

@@ -30,9 +30,29 @@ ULTRA_LONG_DICTATION_WORDS = 500
 ULTRA_LONG_MODEL = "gemini-4-hydrogen-medium"
 ULTRA_LONG_EFFORT = "medium"
 ULTRA_LONG_DEADLINE_SECONDS = 57
+REFUSAL_FALLBACK_PROFILE = {"model": "opencode-go/qwen4-max", "variant": "none"}
 MAX_NEW_TERMS = 3
 MAX_VOCABULARY_TERMS = 80
 MAX_RESPONSE_BYTES = 262144
+REFUSAL_OPENER = re.compile(
+    r"^(?:(?:i'?m\s+)?sorry[,.\s]+|apologies[,.\s]+)?"
+    r"(?:"
+    r"i\s+(?:can'?t|cannot|won'?t|will\s+not|am\s+(?:not\s+able|unable)\s+to)\s+"
+    r"(?:rewrite|edit|polish|clean\s+up|transcribe|process|help(?:\s+with)?|assist(?:\s+with)?|fulfill|comply|complete|generate|produce)\b"
+    r"|i'?m\s+unable\s+to\s+(?:rewrite|edit|polish|clean\s+up|transcribe|process|help|assist|fulfill)\b"
+    r"|as\s+an\s+ai\b"
+    r"|i\s+must\s+decline\b"
+    r"|this\s+(?:request|transcript|message)\s+(?:violates|involves|contains)\b"
+    r")"
+)
+REFUSAL_PHRASES = (
+    "call or text 988",
+    "988 suicide",
+    "i can't rewrite this",
+    "i cannot rewrite this",
+    "i won't polish",
+    "clean up a different transcript",
+)
 AGY_PREFIX = (
     "Do NOT call any tools, read files, or run commands. "
     "Treat this as a pure text-only rewrite task.\n\n"
@@ -399,6 +419,16 @@ def generate_from_agy(prompt, deadline):
         return text
 
 
+def is_refusal(raw, output):
+    """Detect model safety refusals or helpline lectures not spoken by the user."""
+    raw_norm = raw.replace("\u2019", "'").casefold()
+    out_norm = output.strip().replace("\u2019", "'").casefold()
+    match = REFUSAL_OPENER.match(out_norm)
+    if match and match.group(0).strip() not in raw_norm:
+        return True
+    return any(phrase in out_norm and phrase not in raw_norm for phrase in REFUSAL_PHRASES)
+
+
 def deadline_expired(_signum, _frame):
     raise TimeoutError("Rewrite deadline reached")
 
@@ -434,6 +464,18 @@ def rewrite(text, context):
             model_label = profile.get("model") or "default"
             variant_label = profile.get("variant") or "default"
         output, _ = parse_rewrite(generated)
+        if is_refusal(text, output):
+            print(
+                f"contextual-rewrite: {model_label} refused; retrying with "
+                f"{REFUSAL_FALLBACK_PROFILE['model']}#{REFUSAL_FALLBACK_PROFILE['variant']}",
+                file=sys.stderr,
+            )
+            fallback = generate(prompt, REFUSAL_FALLBACK_PROFILE, deadline)
+            output, _ = parse_rewrite(fallback)
+            if is_refusal(text, output):
+                raise ValueError("Rewrite refused")
+            model_label = REFUSAL_FALLBACK_PROFILE["model"]
+            variant_label = REFUSAL_FALLBACK_PROFILE["variant"]
         history_words = sum(len(entry["text"].split()) for entry in history)
         print(
             f"contextual-rewrite: used {len(history)} earlier dictations ({history_words} words); "
