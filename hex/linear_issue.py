@@ -50,6 +50,17 @@ HISTORY_LIMIT = 50
 RECENT_CONTEXT_COUNT = 5
 RECENT_CONTEXT_AGE_SECONDS = 3600
 RECENT_CONTEXT_MAX_CHARS = 1500
+MCP_TERMINAL_STATES = {
+    "connected": None,
+    "needs_auth": ("Linear MCP needs authentication. Check LINEAR_API_KEY in "
+                   "~/.config/clusterfork/.env and the Hex service journal."),
+    "failed": "Linear MCP failed to start. Check the Linear credential and the Hex service journal.",
+    "disabled": ("Linear MCP is disabled in the Hex OpenCode workspace. "
+                 "Reinstall Hex and check the Hex service journal."),
+}
+HISTORY_STATUS_TYPES = frozenset({
+    "triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate",
+})
 PROJECTS_QUERY = """query($after: String) {
     projects(first: 50, after: $after) {
         nodes { id name icon archivedAt status { name type } }
@@ -108,10 +119,10 @@ def _write_private_json(path, payload):
             os.chmod(temp_path, 0o600)
             json.dump(payload, temp, ensure_ascii=False, indent=2)
             temp.write("\n")
-        except Exception:
+            temp.close()
+            temp_path.replace(path)
+        finally:
             temp_path.unlink(missing_ok=True)
-            raise
-    temp_path.replace(path)
 
 
 @cache
@@ -140,13 +151,17 @@ def _normalize_projects(items):
         if pid in seen:
             continue
         seen.add(pid)
-        status = item.get("status") if isinstance(item.get("status"), dict) else {}
+        raw_status = item.get("status")
+        if isinstance(raw_status, dict):
+            status_name, status_type = raw_status.get("name"), raw_status.get("type")
+        else:
+            status_name, status_type = raw_status, item.get("type")
         cleaned.append({
             "id": pid,
             "name": name.strip(),
             "icon": _project_icon(item.get("icon")),
-            "status": str(status.get("name") or item.get("status") or ""),
-            "type": str(status.get("type") or item.get("type") or ""),
+            "status": str(status_name or ""),
+            "type": str(status_type or "").lower(),
         })
     return cleaned
 
@@ -162,7 +177,7 @@ def load_cached_projects():
 def fetch_linear_projects(timeout=5):
     try:
         token = linear_api_key()
-    except ValueError:
+    except (OSError, ValueError):
         return load_cached_projects()
     if not token:
         return load_cached_projects()
@@ -177,23 +192,16 @@ def fetch_linear_projects(timeout=5):
             )
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = json.load(response)
-            if payload.get("errors"):
+            if not isinstance(payload, dict) or payload.get("errors"):
                 return load_cached_projects()
             connection = ((payload.get("data") or {}).get("projects") or {})
             for node in connection.get("nodes") or ():
                 if not isinstance(node, dict) or node.get("archivedAt"):
                     continue
                 status = node.get("status") if isinstance(node.get("status"), dict) else {}
-                stype = str(status.get("type") or "").lower()
-                if stype in {"completed", "canceled"}:
+                if str(status.get("type") or "").lower() in {"completed", "canceled"}:
                     continue
-                projects.append({
-                    "id": str(node.get("id") or ""),
-                    "name": str(node.get("name") or "").strip(),
-                    "icon": node.get("icon"),
-                    "status": str(status.get("name") or ""),
-                    "type": stype,
-                })
+                projects.append(node)
             page = connection.get("pageInfo") or {}
             if not page.get("hasNextPage") or not page.get("endCursor"):
                 break
@@ -220,6 +228,32 @@ def load_history(limit=HISTORY_LIMIT):
     return [entry for entry in data[:limit] if isinstance(entry, dict)]
 
 
+def _history_issue(item, project_icons):
+    result = {key: str(item.get(key) or "") for key in ("title", "message", "url")}
+    for key in ("issueTitle", "project", "status"):
+        if isinstance(item.get(key), str) and item[key].strip():
+            result[key] = item[key].strip()[:200]
+    if project := result.get("project"):
+        result["projectIcon"] = _project_icon(item.get("projectIcon")) or project_icons.get(project, "")
+    priority = item.get("priority")
+    if type(priority) is int and 0 <= priority <= 4:
+        result["priority"] = priority
+    estimate = item.get("estimate")
+    if type(estimate) in (int, float) and 0 <= estimate < float("inf"):
+        result["estimate"] = estimate
+    status_type = item.get("statusType")
+    if isinstance(status_type, str) and status_type in HISTORY_STATUS_TYPES:
+        result["statusType"] = status_type
+    if isinstance(item.get("labels"), list):
+        result["labels"] = [label.strip()[:100] for label in item["labels"][:30]
+                            if isinstance(label, str) and label.strip()]
+        if isinstance(colors := item.get("labelColors"), dict):
+            result["labelColors"] = {label: color for label in result["labels"]
+                                     if isinstance(color := colors.get(label), str)
+                                     and re.fullmatch(r"#[\da-fA-F]{6}", color)}
+    return result
+
+
 def record_history(dictation, notifications):
     root = state_dir()
     images_dir = root / "history-images"
@@ -240,32 +274,7 @@ def record_history(dictation, notifications):
             print(f"Hex Linear dictation {dictation.issue_id} could not save history screenshot "
                   f"({type(error).__name__}).", file=sys.stderr)
     project_icons = {item["name"]: item["icon"] for item in load_cached_projects()}
-    issues = []
-    for item in notifications:
-        if not isinstance(item, dict):
-            continue
-        result = {key: str(item.get(key) or "") for key in ("title", "message", "url")}
-        for key in ("issueTitle", "project", "status"):
-            if isinstance(item.get(key), str) and item[key].strip():
-                result[key] = item[key].strip()[:200]
-        if project := result.get("project"):
-            result["projectIcon"] = _project_icon(item.get("projectIcon")) or project_icons.get(project, "")
-        priority = item.get("priority")
-        if type(priority) is int and 0 <= priority <= 4:
-            result["priority"] = priority
-        estimate = item.get("estimate")
-        if type(estimate) in (int, float) and 0 <= estimate < float("inf"):
-            result["estimate"] = estimate
-        if item.get("statusType") in ("triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"):
-            result["statusType"] = item["statusType"]
-        if isinstance(item.get("labels"), list):
-            result["labels"] = [label.strip()[:100] for label in item["labels"][:30]
-                                if isinstance(label, str) and label.strip()]
-            if isinstance(colors := item.get("labelColors"), dict):
-                result["labelColors"] = {label: color for label in result["labels"]
-                                         if isinstance(color := colors.get(label), str)
-                                         and re.fullmatch(r"#[\da-fA-F]{6}", color)}
-        issues.append(result)
+    issues = [_history_issue(item, project_icons) for item in notifications if isinstance(item, dict)]
     entry = {
         "id": dictation.issue_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -278,13 +287,14 @@ def record_history(dictation, notifications):
     updated = [entry, *existing]
     kept, dropped = updated[:HISTORY_LIMIT], updated[HISTORY_LIMIT:]
     retained_paths = {path for item in kept for path in (item.get("screenshots") or ())}
+    resolved_images_dir = images_dir.resolve()
     for item in dropped:
         for path_str in item.get("screenshots") or ():
             if path_str in retained_paths:
                 continue
             try:
                 candidate = Path(path_str).resolve()
-                if candidate.is_relative_to(images_dir.resolve()):
+                if candidate.is_relative_to(resolved_images_dir):
                     candidate.unlink(missing_ok=True)
             except OSError:
                 pass
@@ -545,24 +555,9 @@ def wait_for_linear_mcp(server, attempt, secret=""):
             responded = True
             status = linear_status(servers)
             state = status.get("status") if status else None
-            if state == "connected":
-                save_mcp_diagnostic(attempt, outcome="connected", servers=servers, process=server.process,
-                                    secret=secret)
-                return None
-            if state == "needs_auth":
-                save_mcp_diagnostic(attempt, outcome="needs_auth", servers=servers, process=server.process,
-                                    secret=secret)
-                return ("Linear MCP needs authentication. Check LINEAR_API_KEY in "
-                        "~/.config/clusterfork/.env and the Hex service journal.")
-            if state == "failed":
-                save_mcp_diagnostic(attempt, outcome="failed", servers=servers, process=server.process,
-                                    secret=secret)
-                return "Linear MCP failed to start. Check the Linear credential and the Hex service journal."
-            if state == "disabled":
-                save_mcp_diagnostic(attempt, outcome="disabled", servers=servers, process=server.process,
-                                    secret=secret)
-                return ("Linear MCP is disabled in the Hex OpenCode workspace. "
-                        "Reinstall Hex and check the Hex service journal.")
+            if isinstance(state, str) and state in MCP_TERMINAL_STATES:
+                save_mcp_diagnostic(attempt, outcome=state, servers=servers, process=server.process, secret=secret)
+                return MCP_TERMINAL_STATES[state]
         time.sleep(max(0, min(MCP_POLL_SECONDS, deadline - time.monotonic())))
 
 
@@ -581,13 +576,17 @@ def parse_response(output, *, error=None):
         if isinstance(session, str) and re.fullmatch(r"ses_[A-Za-z0-9]+", session):
             session_id = session
         part = event.get("part") or {}
-        if event.get("type") == "error":
+        event_type = event.get("type")
+        if event_type == "error":
             error = error or "OpenCode reported an error. Check Linear and the Hex service journal."
-        if event.get("type") == "text":
+            continue
+        if event_type == "text":
             text_parts.setdefault(part["messageID"], []).append(part["text"])
-        if event.get("type") == "step_finish":
+            continue
+        if event_type == "step_finish":
             final = part
-        if event.get("type") != "tool_use" or part.get("tool") not in {"hex_notify", "hex_reply"}:
+            continue
+        if event_type != "tool_use" or part.get("tool") not in {"hex_notify", "hex_reply"}:
             continue
         state = part.get("state") or {}
         call_id = part["id"]

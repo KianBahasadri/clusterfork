@@ -136,7 +136,8 @@ def eligible_terms(candidates, original, output, vocabulary, previous_originals=
             continue
         if len(term.split()) > 8:
             continue
-        words = normalized_words(term).split()
+        normalized = normalized_words(term)
+        words = normalized.split()
         if not words or words[0] in LEADING_STOPWORDS:
             continue
         if len(words) > 1 and words[-1] in GENERIC_TRAILING_WORDS:
@@ -144,7 +145,7 @@ def eligible_terms(candidates, original, output, vocabulary, previous_originals=
         key = term_key(term)
         if len(key) < 2 or key in COMMON_TERMS:
             continue
-        phrase = " " + normalized_words(term) + " "
+        phrase = f" {normalized} "
         if key in known or phrase not in original_words or phrase not in output_words:
             continue
         if not any(phrase in text for text in previous_words):
@@ -355,12 +356,13 @@ def rewrite(text, context):
             file=sys.stderr,
         )
         return text
+    previous_handler = None
     try:
         settings = json.loads(SETTINGS_PATH.read_text())
         profile = settings["dictation_processing"]["default_mode"]["post_processing"]
         budget = max(1, min(profile.get("deadline_seconds", 30), 27))
         deadline = time.monotonic() + budget
-        signal.signal(signal.SIGALRM, deadline_expired)
+        previous_handler = signal.signal(signal.SIGALRM, deadline_expired)
         signal.setitimer(signal.ITIMER_REAL, budget)
         now_ms = int(time.time() * 1000)
         history = read_history(context, now_ms)
@@ -377,6 +379,8 @@ def rewrite(text, context):
         print(f"contextual-rewrite: {type(error).__name__}; preserving input", file=sys.stderr)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
+        if previous_handler is not None:
+            signal.signal(signal.SIGALRM, previous_handler)
     try:
         subprocess.Popen(
             ["notify-send", "--app-name", "Hex", "--icon", "dialog-warning", "Hex rewrite failed",

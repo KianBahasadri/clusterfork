@@ -27,6 +27,11 @@ const projectColumns = [
   ["url", "URL"],
 ];
 
+const listTools = new Map([
+  ["linear_list_issues", { limit: 10, field: "issues", columns: issueColumns }],
+  ["linear_list_projects", { limit: 50, field: "projects", columns: projectColumns }],
+]);
+
 function searchRows(output, field, columns) {
   if (typeof output === "string") {
     try {
@@ -39,9 +44,9 @@ function searchRows(output, field, columns) {
   if (output[field].length === 0 && !output.hasNextPage) return `No matching ${field}.`;
 
   const lines = [columns.map(([, heading]) => heading).join("\t")];
-  for (const issue of output[field]) {
-    const cells = columns.map(([field, , format]) => {
-      const value = format ? format(issue[field]) : issue[field];
+  for (const row of output[field]) {
+    const cells = columns.map(([key, , format]) => {
+      const value = format ? format(row[key]) : row[key];
       return String(value ?? "").replace(/\s+/g, " ").trim() || "-";
     });
     lines.push(cells.join("\t"));
@@ -134,11 +139,9 @@ export default {
     });
     await ctx.tool.hook("execute.before", (event) => {
       if (!isHex(event)) return;
-      if (event.tool === "linear_list_issues") {
-        event.input = { limit: 10, ...event.input, fields: issueColumns.map(([field]) => field) };
-      }
-      if (event.tool === "linear_list_projects") {
-        event.input = { limit: 50, ...event.input, fields: projectColumns.map(([field]) => field) };
+      const spec = listTools.get(event.tool);
+      if (spec) {
+        event.input = { limit: spec.limit, ...event.input, fields: spec.columns.map(([key]) => key) };
       }
     });
     await ctx.tool.hook("execute.after", (event) => {
@@ -160,9 +163,9 @@ export default {
         }
         return;
       }
-      let text;
-      if (event.tool === "linear_list_issues") text = searchRows(event.result.output, "issues", issueColumns);
-      if (event.tool === "linear_list_projects") text = searchRows(event.result.output, "projects", projectColumns);
+      const spec = listTools.get(event.tool);
+      if (!spec) return;
+      const text = searchRows(event.result.output, spec.field, spec.columns);
       if (text !== undefined) {
         event.result = { ...event.result, output: undefined, content: [{ type: "text", text }] };
       }

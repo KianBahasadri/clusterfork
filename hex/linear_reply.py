@@ -43,6 +43,28 @@ REPLY_SHORTCUTS = (
     ("Escape", "Close"),
 )
 LINEAR_WINDOW_SIZE = (640, 480)
+STATUS_KINDS = {
+    "duplicate": "duplicate",
+    "backlog": "backlog",
+    "unsure": "backlog",
+    "triage": "triage",
+    "in progress": "started",
+    "in review": "started",
+    "done": "completed",
+    "canceled": "canceled",
+    "cancelled": "canceled",
+}
+PRIORITY_KINDS = ("none", "urgent", "high", "medium", "low")
+
+
+def _clear_children(container):
+    while (child := container.get_first_child()) is not None:
+        container.remove(child)
+
+
+def _preview_picture(texture):
+    return Gtk.Picture(paintable=texture, height_request=96, hexpand=True,
+                       can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN)
 
 
 @cache
@@ -223,9 +245,7 @@ def history_issue_card(item):
         card.append(identifier)
     heading = Gtk.Box(spacing=6)
     status = str(item.get("status") or "")
-    state = {"duplicate": "duplicate", "backlog": "backlog", "unsure": "backlog", "triage": "triage",
-             "in progress": "started", "in review": "started", "done": "completed",
-             "canceled": "canceled", "cancelled": "canceled"}.get(status.casefold())
+    state = STATUS_KINDS.get(status.casefold())
     heading.append(history_icon(state or item.get("statusType") or "unstarted", status or "Status unavailable"))
     title = str(item.get("issueTitle") or item.get("message") or item.get("title") or url)
     title_label = Gtk.Label(label=title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
@@ -251,8 +271,7 @@ def history_issue_card(item):
         metadata.append(box)
 
     priority = item.get("priority")
-    priorities = ("none", "urgent", "high", "medium", "low")
-    kind = priorities[priority] if type(priority) is int and 0 <= priority < len(priorities) else "none"
+    kind = PRIORITY_KINDS[priority] if type(priority) is int and 0 <= priority < len(PRIORITY_KINDS) else "none"
     pill(icon=history_icon(kind, kind.title() if kind != "none" else "No priority",
                           "#d36d68" if kind == "urgent" else ""))
     if type(estimate := item.get("estimate")) in (int, float) and 0 <= estimate < float("inf"):
@@ -267,6 +286,69 @@ def history_issue_card(item):
         pill(f"{item.get('projectIcon') or '📁'} {project}")
     card.append(metadata)
     return card
+
+
+def _populate_history(history_list):
+    _clear_children(history_list)
+    entries = load_history()
+    if not entries:
+        empty = Gtk.Label(label="No Linear issues created yet.", xalign=0)
+        empty.add_css_class("dim-label")
+        history_list.append(empty)
+        return
+    for entry in entries:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        stamp = format_timestamp(entry.get("created_at"))
+        if stamp:
+            time_label = Gtk.Label(label=stamp, xalign=0)
+            time_label.add_css_class("dim-label")
+            card.append(time_label)
+        transcript = str(entry.get("transcript") or "")
+        if transcript:
+            card.append(Gtk.Label(label=transcript, selectable=True, xalign=0, wrap=True,
+                                  wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=48))
+        for item in entry.get("issues") or ():
+            if isinstance(item, dict):
+                card.append(history_issue_card(item))
+        for shot_path in entry.get("screenshots") or ():
+            if not isinstance(shot_path, str) or not Path(shot_path).is_file():
+                continue
+            try:
+                texture = Gdk.Texture.new_from_filename(shot_path)
+            except GLib.Error:
+                continue
+            card.append(_preview_picture(texture))
+        history_list.append(card)
+
+
+def _build_shortcuts_window(parent, rows, on_close):
+    dialog = Gtk.Window(title="Keyboard shortcuts", transient_for=parent,
+                        destroy_with_parent=True, resizable=False)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=16,
+                   margin_bottom=16, margin_start=16, margin_end=16)
+    grid = Gtk.Grid(column_spacing=16, row_spacing=8)
+    for index, (keys_text, description) in enumerate(rows):
+        key_label = Gtk.Label(xalign=0)
+        key_label.set_markup(f"<b>{GLib.markup_escape_text(keys_text)}</b>")
+        grid.attach(key_label, 0, index, 1, 1)
+        grid.attach(Gtk.Label(label=description, xalign=0, wrap=True), 1, index, 1, 1)
+    body.append(grid)
+    close_btn = Gtk.Button(label="Close", halign=Gtk.Align.END)
+    close_btn.connect("clicked", lambda _: dialog.close())
+    body.append(close_btn)
+    dialog.set_child(body)
+
+    def help_key(_controller, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            dialog.close()
+            return True
+        return False
+
+    help_keys = Gtk.EventControllerKey()
+    help_keys.connect("key-pressed", help_key)
+    dialog.add_controller(help_keys)
+    dialog.connect("close-request", on_close)
+    return dialog
 
 
 def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None, typing_error=None):
@@ -420,23 +502,23 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
                 model.append((suggestion,))
 
         def apply_projects(items):
-            if not window_closed:
-                project_icons.clear()
-                project_icons.update((item["name"], item.get("icon") or "📁") for item in items)
-                while (child := project_bar.get_first_child()) is not None:
-                    project_bar.remove(child)
-                chips.clear()
-                for name in (None, *project_icons):
-                    label = f"{project_icons[name]} {name}" if name else "Auto"
-                    button = Gtk.ToggleButton(label=label)
-                    button.add_css_class("hex-project-chip")
-                    if name is not None:
-                        button.set_group(chips[None])
-                    button.connect("clicked", select_project, name)
-                    chips[name] = button
-                    project_bar.append(button)
-                project_scroll.set_visible(bool(project_icons))
-                update_completion()
+            if window_closed:
+                return GLib.SOURCE_REMOVE
+            project_icons.clear()
+            project_icons.update((item["name"], item.get("icon") or "📁") for item in items)
+            _clear_children(project_bar)
+            chips.clear()
+            for name in (None, *project_icons):
+                label = f"{project_icons[name]} {name}" if name else "Auto"
+                button = Gtk.ToggleButton(label=label)
+                button.add_css_class("hex-project-chip")
+                if name is not None:
+                    button.set_group(chips[None])
+                button.connect("clicked", select_project, name)
+                chips[name] = button
+                project_bar.append(button)
+            project_scroll.set_visible(bool(project_icons))
+            update_completion()
             return GLib.SOURCE_REMOVE
 
         def select_project(_button, name):
@@ -451,89 +533,31 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         apply_projects(load_cached_projects())
         Thread(target=load_projects, daemon=True).start()
 
-    def refresh_history():
-        while (child := history_list.get_first_child()) is not None:
-            history_list.remove(child)
-        entries = load_history()
-        if not entries:
-            empty = Gtk.Label(label="No Linear issues created yet.", xalign=0)
-            empty.add_css_class("dim-label")
-            history_list.append(empty)
-            return
-        for entry in entries:
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            stamp = format_timestamp(entry.get("created_at"))
-            if stamp:
-                time_label = Gtk.Label(label=stamp, xalign=0)
-                time_label.add_css_class("dim-label")
-                card.append(time_label)
-            transcript = str(entry.get("transcript") or "")
-            if transcript:
-                card.append(Gtk.Label(label=transcript, selectable=True, xalign=0, wrap=True,
-                                      wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=48))
-            for item in entry.get("issues") or ():
-                if isinstance(item, dict):
-                    card.append(history_issue_card(item))
-            for shot_path in entry.get("screenshots") or ():
-                if not isinstance(shot_path, str) or not Path(shot_path).is_file():
-                    continue
-                try:
-                    texture = Gdk.Texture.new_from_filename(shot_path)
-                except GLib.Error:
-                    continue
-                card.append(Gtk.Picture(paintable=texture, height_request=96, hexpand=True,
-                                        can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN))
-            history_list.append(card)
-
     def open_shortcuts(_button):
         nonlocal help_window
         if help_window is not None:
             help_window.present()
             return
-        dialog = Gtk.Window(title="Keyboard shortcuts", transient_for=window,
-                            destroy_with_parent=True, resizable=False)
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=16,
-                       margin_bottom=16, margin_start=16, margin_end=16)
-        grid = Gtk.Grid(column_spacing=16, row_spacing=8)
-        rows = TABBED_SHORTCUTS if tabs is not None else REPLY_SHORTCUTS
-        for index, (keys_text, description) in enumerate(rows):
-            key_label = Gtk.Label(xalign=0)
-            key_label.set_markup(f"<b>{GLib.markup_escape_text(keys_text)}</b>")
-            grid.attach(key_label, 0, index, 1, 1)
-            grid.attach(Gtk.Label(label=description, xalign=0, wrap=True), 1, index, 1, 1)
-        body.append(grid)
-        close_btn = Gtk.Button(label="Close", halign=Gtk.Align.END)
-        close_btn.connect("clicked", lambda _: dialog.close())
-        body.append(close_btn)
-        dialog.set_child(body)
-
-        def help_key(_controller, keyval, _keycode, _state):
-            if keyval == Gdk.KEY_Escape:
-                dialog.close()
-                return True
-            return False
 
         def help_close(_win):
             nonlocal help_window
             help_window = None
             return False
 
-        help_keys = Gtk.EventControllerKey()
-        help_keys.connect("key-pressed", help_key)
-        dialog.add_controller(help_keys)
-        dialog.connect("close-request", help_close)
-        help_window = dialog
-        dialog.present()
+        rows = TABBED_SHORTCUTS if tabs is not None else REPLY_SHORTCUTS
+        help_window = _build_shortcuts_window(window, rows, help_close)
+        help_window.present()
 
     def submit(_button):
         nonlocal submitted
         if submitted or not send.get_sensitive():
             return
         submitted = True
-        active = "typing" if typing() else "linear"
+        on_typing = typing()
+        active = "typing" if on_typing else "linear"
         draft = text()
-        attached = () if typing() else tuple(("image/png", image) for image in images)
-        suggested = best_project(project_icons, project.get_text()) if project is not None and not typing() else None
+        attached = () if on_typing else tuple(("image/png", image) for image in images)
+        suggested = best_project(project_icons, project.get_text()) if project is not None and not on_typing else None
         window.close()
         submit_text(active, draft, attached, suggested)
 
@@ -546,18 +570,19 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         draft_hint.set_visible(on_typing and ready and not has_text)
 
     def tab_changed(*_args):
-        send.set_label("Type text" if typing() else "Send request")
-        paste.set_visible(not typing())
+        on_typing = typing()
+        send.set_label("Type text" if on_typing else "Send request")
+        paste.set_visible(not on_typing)
         if history_btn is not None:
-            history_btn.set_visible(not typing())
-        project_picker.set_visible(not typing())
-        scroll.set_margin_top(0 if typing() else 16)
-        answer.set_top_margin(8 if typing() else 26)
-        previews.set_visible(bool(images) and not typing())
-        placeholders.set_visible(typing())
+            history_btn.set_visible(not on_typing)
+        project_picker.set_visible(not on_typing)
+        scroll.set_margin_top(0 if on_typing else 16)
+        answer.set_top_margin(8 if on_typing else 26)
+        previews.set_visible(bool(images) and not on_typing)
+        placeholders.set_visible(on_typing)
         error.set_visible(False)
         update_send()
-        window.set_focus(answer if typing() else project)
+        window.set_focus(answer if on_typing else project)
 
     def present(name, token=None):
         if stack is not None:
@@ -591,8 +616,7 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
             if len(images) >= MAX_IMAGES:
                 raise ImageContextError("You can attach up to six images per message.")
             row = Gtk.Box(spacing=8)
-            picture = Gtk.Picture(paintable=texture, height_request=96, hexpand=True,
-                                  can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN)
+            picture = _preview_picture(texture)
             remove = Gtk.Button(icon_name="edit-delete-symbolic", tooltip_text="Remove image", valign=Gtk.Align.CENTER)
 
             def remove_image(_button):
@@ -635,11 +659,18 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
             view.stop_emission_by_name("paste-clipboard")
             paste_image()
 
+    def show_history(_button):
+        _populate_history(history_list)
+        stack.set_visible_child_name("history")
+
+    def show_compose(*_args):
+        stack.set_visible_child_name("compose")
+        window.set_focus(answer)
+
     def key_pressed(_controller, keyval, _keycode, state):
         if stack is not None and stack.get_visible_child_name() == "history":
             if keyval == Gdk.KEY_Escape:
-                stack.set_visible_child_name("compose")
-                window.set_focus(answer)
+                show_compose()
                 return True
             if keyval in {Gdk.KEY_Return, Gdk.KEY_KP_Enter} and state & Gdk.ModifierType.CONTROL_MASK:
                 return True
@@ -671,8 +702,8 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
     answer.connect("paste-clipboard", paste_clipboard)
     paste.connect("clicked", paste_image)
     if history_btn is not None:
-        history_btn.connect("clicked", lambda _: (refresh_history(), stack.set_visible_child_name("history")))
-        back_btn.connect("clicked", lambda _: (stack.set_visible_child_name("compose"), window.set_focus(answer)))
+        history_btn.connect("clicked", show_history)
+        back_btn.connect("clicked", show_compose)
     send.connect("clicked", submit)
     cancel.connect("clicked", lambda _: window.close())
     keys = Gtk.EventControllerKey()

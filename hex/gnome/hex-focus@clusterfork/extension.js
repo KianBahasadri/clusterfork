@@ -24,7 +24,13 @@ const STAGE_DURATIONS_MS = {
 };
 const RESULT_TTL_SECONDS = 6;
 const ERROR_TTL_SECONDS = 20;
-const TOAST_STATES = new Set(['active', 'done', 'error']);
+const TOAST_TTL_SECONDS = {
+    active: STALE_TTL_SECONDS,
+    done: RESULT_TTL_SECONDS,
+    error: ERROR_TTL_SECONDS,
+};
+const LINEAR_URL_PATTERN = /^https:\/\/linear\.app\/[^/\s]+\/(?:issue|project)\/[^\s]+$/;
+const LINEAR_ISSUE_PATTERN = /\/issue\/([a-z][a-z0-9]*-\d+)(?=[/?#]|$)/i;
 const INTERFACE = `<node>
   <interface name="io.github.KianBahasadri.Clusterfork.HexFocus">
     <method name="Get">
@@ -353,6 +359,53 @@ export default class HexFocus extends Extension {
             });
     }
 
+    _createToast(label, total) {
+        const card = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            style: 'spacing: 4px;',
+        });
+        const textLabel = new St.Label({
+            text: label || 'Linear request',
+            style: 'font-size: 13px; font-weight: 600;',
+        });
+        textLabel.clutter_text.single_line_mode = true;
+        textLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        const statusLabel = new St.Label({style: 'font-size: 12px; color: #dbe3e6;'});
+        statusLabel.clutter_text.line_wrap = true;
+        const bar = new St.DrawingArea({style: 'height: 8px;'});
+        const links = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style: 'spacing: 4px;'});
+        card.add_child(textLabel);
+        card.add_child(statusLabel);
+        card.add_child(bar);
+        card.add_child(links);
+        this._toastList.insert_child_at_index(card, 0);
+        const entry = {
+            card, textLabel, statusLabel, bar, links, urls: new Set(),
+            ttlId: 0, progressId: 0, fraction: 0, total,
+        };
+        bar.connect('repaint', () => {
+            const [width, height] = bar.get_surface_size();
+            const cr = bar.get_context();
+            cr.setSourceRGBA(1, 1, 1, 0.16);
+            pillPath(cr, width, height);
+            cr.fill();
+            if (entry.fraction > 0 && height > 0) {
+                const fill = new Cairo.LinearGradient(0, 0, 0, height);
+                fill.addColorStopRGB(0, 0.66, 0.77, 0.78);
+                fill.addColorStopRGB(1, 0.46, 0.60, 0.62);
+                cr.setSource(fill);
+                pillPath(cr, width * entry.fraction, height);
+                cr.fill();
+            }
+            cr.setSourceRGBA(0.04, 0.08, 0.09, 0.42);
+            for (let index = 1; index < entry.total; index++)
+                cr.rectangle(Math.round(width * index / entry.total), 2, 1, Math.max(0, height - 4));
+            cr.fill();
+            cr.$dispose();
+        });
+        return entry;
+    }
+
     _setProgress(sender, rawId, rawStep, rawTotal, rawLabel, rawState, results) {
         this._toasts ??= new Map();
         const id = this._sanitizeText(rawId, MAX_ID_LEN);
@@ -360,7 +413,7 @@ export default class HexFocus extends Extension {
             return;
         const total = Math.max(1, Math.min(MAX_STEPS, Number(rawTotal) || 1));
         const step = Math.max(0, Math.min(total, Number(rawStep) || 0));
-        const state = TOAST_STATES.has(rawState) ? rawState : 'active';
+        const state = Object.hasOwn(TOAST_TTL_SECONDS, rawState) ? rawState : 'active';
         const label = this._sanitizeText(rawLabel, MAX_LABEL_LEN);
 
         this._watchToastOwner(sender);
@@ -368,47 +421,7 @@ export default class HexFocus extends Extension {
 
         let entry = this._toasts.get(id);
         if (!entry) {
-            const card = new St.BoxLayout({
-                orientation: Clutter.Orientation.VERTICAL,
-                style: 'spacing: 4px;',
-            });
-            const textLabel = new St.Label({
-                text: label || 'Linear request',
-                style: 'font-size: 13px; font-weight: 600;',
-            });
-            textLabel.clutter_text.single_line_mode = true;
-            textLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-            const statusLabel = new St.Label({style: 'font-size: 12px; color: #dbe3e6;'});
-            statusLabel.clutter_text.line_wrap = true;
-            const bar = new St.DrawingArea({style: 'height: 8px;'});
-            const links = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style: 'spacing: 4px;'});
-            card.add_child(textLabel);
-            card.add_child(statusLabel);
-            card.add_child(bar);
-            card.add_child(links);
-            this._toastList.insert_child_at_index(card, 0);
-            entry = {card, textLabel, statusLabel, bar, links, urls: new Set(),
-                ttlId: 0, progressId: 0, fraction: 0, total};
-            bar.connect('repaint', () => {
-                const [width, height] = bar.get_surface_size();
-                const cr = bar.get_context();
-                cr.setSourceRGBA(1, 1, 1, 0.16);
-                pillPath(cr, width, height);
-                cr.fill();
-                if (entry.fraction > 0 && height > 0) {
-                    const fill = new Cairo.LinearGradient(0, 0, 0, height);
-                    fill.addColorStopRGB(0, 0.66, 0.77, 0.78);
-                    fill.addColorStopRGB(1, 0.46, 0.60, 0.62);
-                    cr.setSource(fill);
-                    pillPath(cr, width * entry.fraction, height);
-                    cr.fill();
-                }
-                cr.setSourceRGBA(0.04, 0.08, 0.09, 0.42);
-                for (let index = 1; index < entry.total; index++)
-                    cr.rectangle(Math.round(width * index / entry.total), 2, 1, Math.max(0, height - 4));
-                cr.fill();
-                cr.$dispose();
-            });
+            entry = this._createToast(label, total);
             this._toasts.set(id, entry);
         }
 
@@ -438,7 +451,7 @@ export default class HexFocus extends Extension {
         }
 
         for (const [, message, url] of results) {
-            if (entry.urls.has(url) || !/^https:\/\/linear\.app\/[^/\s]+\/(?:issue|project)\/[^\s]+$/.test(url))
+            if (entry.urls.has(url) || !LINEAR_URL_PATTERN.test(url))
                 continue;
             entry.urls.add(url);
             if (state === 'error' && message) {
@@ -446,7 +459,7 @@ export default class HexFocus extends Extension {
                 text.clutter_text.line_wrap = true;
                 entry.links.add_child(text);
             }
-            const issue = url.match(/\/issue\/([a-z][a-z0-9]*-\d+)(?=[/?#]|$)/i)?.[1];
+            const issue = url.match(LINEAR_ISSUE_PATTERN)?.[1];
             const link = new St.Button({label: issue ? `Open ${issue.toUpperCase()}` : 'Open in Linear',
                 x_align: Clutter.ActorAlign.START, can_focus: true, style_class: 'button',
                 style: 'padding: 3px 8px; font-size: 12px; min-height: 0; min-width: 0;'});
@@ -454,8 +467,7 @@ export default class HexFocus extends Extension {
             entry.links.add_child(link);
         }
         entry.links.visible = entry.urls.size > 0;
-        const lifetime = state === 'active' ? STALE_TTL_SECONDS :
-            state === 'error' ? ERROR_TTL_SECONDS : RESULT_TTL_SECONDS;
+        const lifetime = TOAST_TTL_SECONDS[state];
         entry.ttlId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, lifetime, () => {
             entry.ttlId = 0;
             if (state === 'active')

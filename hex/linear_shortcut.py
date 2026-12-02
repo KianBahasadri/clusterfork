@@ -142,11 +142,14 @@ def offer_reply(jobs, dictation, error):
         if entry := text_entry(question, environment):
             answer, images = entry
             answers = (*dictation.answers, (question, answer)) if answer.strip() else dictation.answers
-            updated = replace(dictation, answers=answers,
-                              images=(*dictation.images, *images), image_use="attach" if (images or dictation.images) else dictation.image_use)
-            progress_update(dictation.issue_id, 1, 4, progress_excerpt(dictation.transcript), "active")
-            jobs.put(updated)
-            start_title_summary(dictation.issue_id, dictation.transcript)
+            all_images = (*dictation.images, *images)
+            updated = replace(
+                dictation,
+                answers=answers,
+                images=all_images,
+                image_use="attach" if all_images else dictation.image_use,
+            )
+            _queue_linear(jobs, updated)
     except FilingError as failure:
         notify("Linear dictation", str(failure))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as failure:
@@ -163,7 +166,7 @@ def _clean_summary_title(raw):
     if not isinstance(raw, str):
         return None
     for line in raw.splitlines():
-        candidate = " ".join(line.strip().split()).strip("\"'`*#-•.:; ")
+        candidate = " ".join(line.split()).strip("\"'`*#-•.:; ")
         if not candidate or candidate[0] in "{[":
             continue
         return progress_excerpt(candidate)
@@ -172,9 +175,10 @@ def _clean_summary_title(raw):
 
 def summarize_progress_title(text, timeout=TITLE_SUMMARY_TIMEOUT_SECONDS):
     """Ask local OpenCode Haiku (non-reasoning) for a 5-6 word toast title; fail open."""
-    compact = " ".join(text.split())
-    if len(compact.split()) < TITLE_SUMMARY_MIN_WORDS:
+    words = text.split()
+    if len(words) < TITLE_SUMMARY_MIN_WORDS:
         return None
+    compact = " ".join(words)
     deadline = time.monotonic() + timeout
     try:
         state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -212,7 +216,9 @@ def summarize_progress_title(text, timeout=TITLE_SUMMARY_TIMEOUT_SECONDS):
                 continue
             if response.status != 200 or len(body) > TITLE_SUMMARY_MAX_RESPONSE_BYTES:
                 return None
-            return _clean_summary_title(json.loads(body).get("data", {}).get("text"))
+            parsed_body = json.loads(body)
+            data = parsed_body.get("data") if isinstance(parsed_body, dict) else None
+            return _clean_summary_title(data.get("text") if isinstance(data, dict) else None)
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return None
     return None
@@ -238,14 +244,18 @@ def request_from_text(transcript, title, request_id, images=(), suggested_projec
                      suggested_project=suggested_project)
 
 
+def _queue_linear(jobs, request, stopping=None):
+    progress_update(request.issue_id, 1, 4, progress_excerpt(request.transcript), "active")
+    jobs.put(request)
+    start_title_summary(request.issue_id, request.transcript, stopping)
+
+
 def submit_linear(jobs, stopping, text, title, images, suggested_project=None):
     request_id = str(uuid4())
     try:
         if not stopping.is_set() and text.strip():
             request = request_from_text(text, title, request_id, images, suggested_project=suggested_project)
-            progress_update(request_id, 1, 4, progress_excerpt(text), "active")
-            jobs.put(request)
-            start_title_summary(request_id, text, stopping)
+            _queue_linear(jobs, request, stopping)
             print(f"Hex Linear request {request_id} typed and queued.")
     except FilingError as error:
         notify("Linear request", str(error))
@@ -334,10 +344,6 @@ def process_jobs(jobs, dry_run, stopping):
                     dictation.issue_id, step, total, label, "active"
                 ),
             )
-        except ReplyNeeded as error:
-            progress_clear(dictation.issue_id)
-            print(f"Hex Linear dictation {dictation.issue_id} needs a reply. See the desktop notification.")
-            Thread(target=offer_reply, args=(jobs, dictation, error), daemon=True).start()
         except FilingError as error:
             progress_update(dictation.issue_id, 4, 4, "Linear request failed", "error")
             print(f"Hex Linear dictation {dictation.issue_id} did not proceed. {error}")
@@ -488,7 +494,7 @@ def listen(dry_run):
                 last_tap = None
                 return
             hold_timer = GLib.timeout_add(HOLD_MS, begin_capture)
-        if member == "Deactivated" and released is not None and name == active_shortcut:
+        elif member == "Deactivated" and released is not None and name == active_shortcut:
             released.set()
             released = None
             active_shortcut = None
