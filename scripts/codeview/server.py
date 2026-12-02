@@ -19,14 +19,15 @@ import os
 import re
 import signal
 import socket
-import subprocess
 import sys
 import threading
 import time
 import traceback
 from collections import deque
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from codeview import cachestore, ci, fileview, modules_rt, scan  # noqa: E402
@@ -124,25 +125,12 @@ def resolve_repo(explicit: str | None) -> Path | None:
 
 # ----------------------------------------------------------------- scans --
 
-def run_section(section: str, repo: Path,
-                shape: scan.RepoShape) -> tuple[dict, str]:
-    """Scan one section, write its cache file atomically, return (data, fp)."""
-    if section == "meta":
-        data = scan.scan_meta(repo, shape)
-    elif section == "history":
-        data = scan.scan_history(repo, shape)
-    elif section == "files":
-        data = scan.scan_files(repo, shape)
-    elif section == "deps":
-        data = scan.scan_deps(repo, shape)
-    else:  # pragma: no cover - guarded by SCAN_SECTIONS
-        raise ValueError(f"unknown section {section}")
-    payload = {"section": section, "scanned_at": data.get("scanned_at_iso"),
-               "data": data}
-    cachestore.write_json_atomic(
-        cachestore.section_path(Path(".codeview"), section), {})
-    fp = cachestore.fingerprint([json.dumps(data, sort_keys=True)[:4096]])
-    return data, fp
+_SCANNERS = {
+    "meta": scan.scan_meta,
+    "history": scan.scan_history,
+    "files": scan.scan_files,
+    "deps": scan.scan_deps,
+}
 
 
 def current_data_fingerprint(repo: Path, shape: scan.RepoShape) -> str:
@@ -182,7 +170,6 @@ def _init_rescan_ts(state: AppState) -> None:
     if not iso:
         return
     try:
-        from datetime import datetime, timezone
         dt = datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(
             tzinfo=timezone.utc)
         with state.lock:
@@ -255,13 +242,7 @@ def scan_all(repo: Path, shape: scan.RepoShape, codeview_dir: Path,
 
 
 def run_section_now(section: str, repo: Path, shape: scan.RepoShape):
-    scanners = {
-        "meta": scan.scan_meta,
-        "history": scan.scan_history,
-        "files": scan.scan_files,
-        "deps": scan.scan_deps,
-    }
-    return scanners[section](repo, shape)
+    return _SCANNERS[section](repo, shape)
 
 
 def persist_state(codeview_dir: Path, state: AppState) -> None:
@@ -314,10 +295,7 @@ def remove_daemon_file(repo: Path) -> None:
     """Remove bookkeeping only if it still describes *this* process, so a
     successor server started in the meantime keeps its entry."""
     path = daemon_file(repo)
-    try:
-        data = cachestore.read_json(path) or {}
-    except OSError:
-        return
+    data = cachestore.read_json(path) or {}
     if data.get("pid") in (None, os.getpid()):
         path.unlink(missing_ok=True)
 
@@ -382,25 +360,23 @@ def watch_loop(ctx) -> None:
             if ctx["mod_seen_at"] is None:
                 log_line(state, "watch: module set changed, arming restart "
                                 f"({RESTART_QUIET:.0f}s quiet)")
-            ctx["mod_seen_at"] = ctx["mod_seen_at"] or time.time()
-            if time.time() - ctx["mod_seen_at"] >= RESTART_QUIET:
-                now = time.time()
-                if now - ctx["last_restart"] >= RESTART_MIN_INTERVAL:
-                    log_line(state, "watch: module set stable → self-restart")
-                    persist_state(codeview_dir, state)
-                    spawn_reloader(repo, ctx["port"],
-                                   shape.max_commits,
-                                   ctx["restart_count"] + 1)
-                    return  # unreachable under execve, kept for clarity
+                ctx["mod_seen_at"] = now
+            if (now - ctx["mod_seen_at"] >= RESTART_QUIET
+                    and now - ctx["last_restart"] >= RESTART_MIN_INTERVAL):
+                log_line(state, "watch: module set stable → self-restart")
+                persist_state(codeview_dir, state)
+                spawn_reloader(repo, ctx["port"],
+                               shape.max_commits,
+                               ctx["restart_count"] + 1)
+                return  # unreachable under execve, kept for clarity
         else:
             ctx["mod_seen_at"] = None
         with state.lock:
             known_meta = state.sections.get("meta")
-        dirty_changed = known_meta is not None and (
-            known_meta.get("dirty_hash") !=
-            _meta_dirty_hash(repo))
-        head_changed = known_meta is not None and (
-            known_meta.get("head") != _meta_head(repo))
+        if known_meta is None:
+            continue
+        dirty_changed = known_meta.get("dirty_hash") != _meta_dirty_hash(repo)
+        head_changed = known_meta.get("head") != _meta_head(repo)
         if head_changed or dirty_changed:
             what = ", ".join(w for w, yes in
                              (("head", head_changed),
@@ -438,6 +414,10 @@ MIME_BY_SUFFIX = {".html": CONTENT_TYPES["html"],
                   ".svg": "image/svg+xml", ".png": "image/png",
                   ".ico": "image/x-icon", ".woff2": "font/woff2",
                   ".txt": "text/plain; charset=utf-8"}
+
+_ALLOWED_ASSET_SUFFIXES = {
+    "html", "js", "css", "svg", "png", "ico", "woff2", "json", "map", "txt",
+}
 
 
 class DashHandler(BaseHTTPRequestHandler):
@@ -487,9 +467,7 @@ class DashHandler(BaseHTTPRequestHandler):
     def dispatch(self, verb: str) -> None:
         try:
             route = self.path.split("?", 1)[0].rstrip("/") or "/"
-            if route == "/":
-                route = "/"
-            handlers = [
+            handlers = (
                 self.h_index,
                 self.h_assets,
                 self.h_gen,
@@ -500,11 +478,9 @@ class DashHandler(BaseHTTPRequestHandler):
                 self.h_logs,
                 self.h_reload,
                 self.h_modules_http,
-                self.h_ui_fallback,
-            ]
+            )
             for handler_fn in handlers:
-                result = handler_fn(verb, route)
-                if result is not None:
+                if handler_fn(verb, route) is not None:
                     return
             self.send_error_page(404, f"no route for {route}")
         except BrokenPipeError:
@@ -540,17 +516,13 @@ class DashHandler(BaseHTTPRequestHandler):
             self.send_error_page(403, "forbidden")
             return True
         suffix = target.suffix.lower().lstrip(".")
-        allowed = {"html", "js", "css", "svg", "png", "ico", "woff2",
-                   "json", "map", "txt"}
-        if suffix not in allowed or target.name.startswith("."):
+        if (suffix not in _ALLOWED_ASSET_SUFFIXES
+                or target.name.startswith(".")
+                or not target.is_file()):
             self.send_error_page(404, "missing asset")
             return True
-        if not target.is_file():
-            self.send_error_page(404, "missing asset")
-        else:
-            mime = MIME_BY_SUFFIX.get("." + suffix,
-                                      "application/octet-stream")
-            self.send_body(200, target.read_bytes(), mime)
+        mime = MIME_BY_SUFFIX.get("." + suffix, "application/octet-stream")
+        self.send_body(200, target.read_bytes(), mime)
         return True
 
     def h_gen(self, verb: str, route: str):
@@ -644,17 +616,11 @@ class DashHandler(BaseHTTPRequestHandler):
         self.send_json(data)
         return True
 
-    _SECTION_RE_TPL = r"^/api/section/({})$".format("|".join(SCAN_SECTIONS))
-
-    @property
-    def _SECTION_RE(self):  # noqa: N802 — stdlib handler namespace
-        compiled = self.server._section_re  # type: ignore[attr-defined]
-        return compiled
+    _SECTION_RE = re.compile(r"^/api/section/({})$".format("|".join(SCAN_SECTIONS)))
 
     def h_file(self, verb: str, route: str):
         if route != "/api/file":
             return None
-        from urllib.parse import parse_qs, urlsplit
         rel = (parse_qs(urlsplit(self.path).query).get("path") or [""])[0]
         # Exact match against the tracked-files cache: traversal-proof by
         # construction — anything not in `git ls-files` has no entry.
@@ -729,25 +695,22 @@ class DashHandler(BaseHTTPRequestHandler):
             return True
         if isinstance(body, dict):
             self.send_json(body, status)
-        else:
-            ctype = ctype or ("application/octet-stream" if isinstance(body, bytes)
-                              else "text/html; charset=utf-8")
-            payload = body if isinstance(body, bytes) else str(body).encode()
-            if ctype.split(";", 1)[0].strip().lower() == "text/html":
-                # Modern browsers block loopback subresources from opaque
-                # sandbox origins. Embed the canonical host stylesheet instead
-                # of granting frames same-origin or local-network permissions.
-                try:
-                    payload = modules_rt.inline_host_styles(
-                        payload.decode("utf-8"), (UI_DIR / "app.css").read_text(),
-                        (UI_DIR / "explorer.js").read_text()).encode()
-                except UnicodeError:
-                    pass
-            self.send_body(status, payload, ctype)
+            return True
+        ctype = ctype or ("application/octet-stream" if isinstance(body, bytes)
+                          else "text/html; charset=utf-8")
+        payload = body if isinstance(body, bytes) else str(body).encode()
+        if ctype.split(";", 1)[0].strip().lower() == "text/html":
+            # Modern browsers block loopback subresources from opaque
+            # sandbox origins. Embed the canonical host stylesheet instead
+            # of granting frames same-origin or local-network permissions.
+            try:
+                payload = modules_rt.inline_host_styles(
+                    payload.decode("utf-8"), (UI_DIR / "app.css").read_text(),
+                    (UI_DIR / "explorer.js").read_text()).encode()
+            except UnicodeError:
+                pass
+        self.send_body(status, payload, ctype)
         return True
-
-    def h_ui_fallback(self, verb: str, route: str):
-        return None
 
 
 class ModuleRequest:
@@ -760,19 +723,19 @@ class ModuleRequest:
         self.headers = inner.headers
         self._inner = inner
 
-    def json(self):
+    def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length") or 0)
-        raw = self._inner.rfile.read(length) if length > 0 else b""
+        return self._inner.rfile.read(length) if length > 0 else b""
+
+    def json(self):
+        raw = self._read_body()
         return json.loads(raw.decode()) if raw else {}
 
     def text(self) -> str:
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self._inner.rfile.read(length) if length > 0 else b""
-        return raw.decode("utf-8", "replace")
+        return self._read_body().decode("utf-8", "replace")
 
 
 def _make_request(inner: DashHandler) -> ModuleRequest:
-    from urllib.parse import parse_qs, urlsplit
     parts = urlsplit(inner.path)
     q = {k: v[-1] for k, v in parse_qs(parts.query).items()}
     return ModuleRequest(inner, q)
@@ -849,7 +812,7 @@ def main(argv=None) -> int:
     sections, fps = {}, {}
     if not args.reindex:
         sections, fps = read_cached_sections(codeview_dir)
-    state.sections.update({k: v for k, v in sections.items()})
+    state.sections.update(sections)
     state.fingerprints.update(fps)
     _init_rescan_ts(state)
     log_line(state, f"boot: loaded cached sections "
@@ -862,8 +825,8 @@ def main(argv=None) -> int:
     persist_state(codeview_dir, state)
 
     mods = modules_rt.load_modules(codeview_dir / "modules")
-    log_line(state, f"boot: modules {sum(1 for m in mods if m['ok'])}/"
-             f"{len(mods)} ok")
+    ok_mods = sum(1 for m in mods if m["ok"])
+    log_line(state, f"boot: modules {ok_mods}/{len(mods)} ok")
     httpd = bind_with_retry(port)
 
     watchdog_ctx = {
@@ -884,8 +847,6 @@ def main(argv=None) -> int:
         "verbose": bool(os.environ.get("CODEVIEW_VERBOSE")),
         "_ctx": watchdog_ctx,
     }
-    httpd._section_re = __import__("re").compile(  # type: ignore[attr-defined]
-        r"^/api/section/(%s)$" % "|".join(SCAN_SECTIONS))
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
@@ -900,7 +861,7 @@ def main(argv=None) -> int:
                      daemon=True, name="codeview-ci").start()
 
     print(f"codeview: serving {repo.name} at http://127.0.0.1:{port}/ "
-          f"(modules: {sum(1 for m in mods if m['ok'])}/{len(mods)} ok)",
+          f"(modules: {ok_mods}/{len(mods)} ok)",
           flush=True)
     log_line(state, f"serving {repo.name} at http://127.0.0.1:{port}/")
     write_daemon_file(repo, port, args.max_commits, watch=not args.no_watch)

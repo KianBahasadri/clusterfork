@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from codeview import cachestore, metrics
@@ -100,7 +101,6 @@ def scan_meta(repo: Path, shape: RepoShape) -> dict:
 
 
 def _now_iso() -> str:
-    from datetime import datetime, timezone
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -118,6 +118,25 @@ def _numstat_destination(path: str) -> str:
     if substitutions:
         return normalized.replace("//", "/").lstrip("/")
     return path.split(" => ", 1)[1]
+
+
+def _record_churn(
+    table: dict[str, dict],
+    key_field: str,
+    key: str,
+    additions: int,
+    deletions: int,
+    changed: int,
+    date: str,
+) -> None:
+    row = table.setdefault(key, {
+        key_field: key, "additions": 0, "deletions": 0,
+        "churn": 0, "commits": 0, "last_date": None,
+    })
+    row["additions"] += additions
+    row["deletions"] += deletions
+    row["churn"] += changed
+    row["last_date"] = date
 
 
 def scan_history(repo: Path, shape: RepoShape) -> dict:
@@ -139,73 +158,55 @@ def scan_history(repo: Path, shape: RepoShape) -> dict:
     churn_files: dict[str, dict] = {}
     churn_dirs: dict[str, dict] = {}
     total = 0
-    if raw:
-        for chunk in raw.split("\x01"):
-            if not chunk.strip():
+    for chunk in (raw or "").split("\x01"):
+        if not chunk.strip():
+            continue
+        lines = chunk.splitlines()
+        head_parts = lines[0].split("\t", 2)
+        if len(head_parts) < 3:
+            continue
+        sha, date, subject = head_parts
+        delta = 0
+        chunk_dirs: dict[str, int] = {}
+        touched_files: set[str] = set()
+        touched_dirs: set[str] = set()
+        for line in lines[1:]:
+            parts = line.split("\t")
+            if len(parts) != 3:
                 continue
-            lines = chunk.splitlines()
-            head_parts = lines[0].split("\t", 2)
-            if len(head_parts) < 3:
+            add_s, del_s, path = parts
+            path = _numstat_destination(path)
+            if add_s == "-" or del_s == "-" or not path:
                 continue
-            sha, date, subject = head_parts[0], head_parts[1], head_parts[2]
-            delta = 0
-            chunk_dirs: dict[str, int] = {}
-            touched_files: set[str] = set()
-            touched_dirs: set[str] = set()
-            for line in lines[1:]:
-                parts = line.split("\t")
-                if len(parts) != 3:
-                    continue
-                add_s, del_s, path = parts
-                path = _numstat_destination(path)
-                if add_s == "-" or del_s == "-" or not path:
-                    continue
-                try:
-                    additions, deletions = int(add_s), int(del_s)
-                except ValueError:
-                    continue
-                d = additions - deletions
-                delta += d
-                top = path.split("/", 1)[0]
-                # Root-level files have no dir; bucket them under "(root)".
-                if "/" not in path:
-                    top = "(root)"
-                chunk_dirs[top] = chunk_dirs.get(top, 0) + d
+            try:
+                additions, deletions = int(add_s), int(del_s)
+            except ValueError:
+                continue
+            d = additions - deletions
+            delta += d
+            # Root-level files have no dir; bucket them under "(root)".
+            top = path.split("/", 1)[0] if "/" in path else "(root)"
+            chunk_dirs[top] = chunk_dirs.get(top, 0) + d
 
-                if _excluded(path):
-                    continue
-                changed = additions + deletions
-                if changed == 0:
-                    continue
-                file_row = churn_files.setdefault(path, {
-                    "path": path, "additions": 0, "deletions": 0,
-                    "churn": 0, "commits": 0, "last_date": None,
-                })
-                file_row["additions"] += additions
-                file_row["deletions"] += deletions
-                file_row["churn"] += changed
-                file_row["last_date"] = date
-                touched_files.add(path)
-
-                dir_row = churn_dirs.setdefault(top, {
-                    "name": top, "additions": 0, "deletions": 0,
-                    "churn": 0, "commits": 0, "last_date": None,
-                })
-                dir_row["additions"] += additions
-                dir_row["deletions"] += deletions
-                dir_row["churn"] += changed
-                dir_row["last_date"] = date
-                touched_dirs.add(top)
-            for path in touched_files:
-                churn_files[path]["commits"] += 1
-            for name in touched_dirs:
-                churn_dirs[name]["commits"] += 1
-            total += delta
-            all_dirs.update(chunk_dirs)
-            commits.append({
-                "sha": sha, "date": date, "subject": subject,
-                "delta": delta, "total": total, "dirs": chunk_dirs,
-            })
+            if _excluded(path):
+                continue
+            changed = additions + deletions
+            if changed == 0:
+                continue
+            _record_churn(churn_files, "path", path, additions, deletions, changed, date)
+            touched_files.add(path)
+            _record_churn(churn_dirs, "name", top, additions, deletions, changed, date)
+            touched_dirs.add(top)
+        for path in touched_files:
+            churn_files[path]["commits"] += 1
+        for name in touched_dirs:
+            churn_dirs[name]["commits"] += 1
+        total += delta
+        all_dirs.update(chunk_dirs)
+        commits.append({
+            "sha": sha, "date": date, "subject": subject,
+            "delta": delta, "total": total, "dirs": chunk_dirs,
+        })
     file_rows = sorted(
         churn_files.values(),
         key=lambda row: (-row["churn"], -row["commits"], row["path"]),
@@ -232,20 +233,9 @@ def scan_history(repo: Path, shape: RepoShape) -> dict:
 
 def _excluded(path: str) -> bool:
     parts = path.split("/")
-    if any(p in EXCLUDE_DIR_NAMES for p in parts[:-1]):
+    if any(p in EXCLUDE_DIR_NAMES or p == CODEVIEW_DIR_NAME for p in parts[:-1]):
         return True
-    name = parts[-1]
-    if CODEVIEW_DIR_NAME in parts[:-1]:
-        return True
-    return name.endswith(EXCLUDE_SUFFIXES)
-
-
-def _count_lines(path: Path) -> tuple[int | None, bool]:
-    """Return (lines|None, is_binary). None means skipped (too large/binary)."""
-    text, binary, _ = _read_source(path)
-    if text is None:
-        return None, binary
-    return len(text.splitlines()), False
+    return parts[-1].endswith(EXCLUDE_SUFFIXES)
 
 
 def _read_source(path: Path, size: int | None = None) -> tuple[str | None, bool, int | None]:
@@ -303,6 +293,28 @@ def _run_pending_analyses(tasks: list[tuple[Path, str, str, str, str, int]]) -> 
     return [_analyze_pending_file(task) for task in tasks]
 
 
+def _load_file_metrics_cache(cache_path: Path) -> dict:
+    payload = cachestore.read_json(cache_path)
+    if (isinstance(payload, dict)
+            and payload.get("schema_version") == _FILE_METRICS_CACHE_VERSION
+            and isinstance(payload.get("entries"), dict)):
+        return payload["entries"]
+    return {}
+
+
+def _cache_entry_matches(cached: object, st: os.stat_result, lang: str) -> bool:
+    return (
+        isinstance(cached, list)
+        and len(cached) == 6
+        and cached[0] == st.st_mtime_ns
+        and cached[1] == st.st_ctime_ns
+        and cached[2] == st.st_size
+        and cached[3] == st.st_ino
+        and cached[4] == lang
+        and isinstance(cached[5], dict)
+    )
+
+
 def scan_files(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001 (uniform signature)
     listing = try_git(["ls-files", "-z"], repo)
     files: list[dict] = []
@@ -313,14 +325,7 @@ def scan_files(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001 (uniform s
         codeview_dir = repo / CODEVIEW_DIR_NAME
         use_cache = codeview_dir.is_dir()
         cache_path = codeview_dir / "cache" / "file_metrics.json"
-        cached_entries: dict = {}
-        if use_cache:
-            payload = cachestore.read_json(cache_path)
-            if (isinstance(payload, dict)
-                    and payload.get("schema_version") == _FILE_METRICS_CACHE_VERSION):
-                raw_entries = payload.get("entries")
-                if isinstance(raw_entries, dict):
-                    cached_entries = raw_entries
+        cached_entries = _load_file_metrics_cache(cache_path) if use_cache else {}
 
         pending_indices: list[int] = []
         pending_tasks: list[tuple[Path, str, str, str, str, int]] = []
@@ -345,23 +350,13 @@ def scan_files(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001 (uniform s
             size = st.st_size
 
             cached = cached_entries.get(relpath) if use_cache else None
-            if (
-                isinstance(cached, list)
-                and len(cached) == 6
-                and cached[0] == st.st_mtime_ns
-                and cached[1] == st.st_ctime_ns
-                and cached[2] == size
-                and cached[3] == st.st_ino
-                and cached[4] == lang
-                and isinstance(cached[5], dict)
-            ):
+            if _cache_entry_matches(cached, st, lang):
                 files.append(cached[5])
                 new_cache_entries[relpath] = cached
                 continue
 
-            idx = len(files)
+            pending_indices.append(len(files))
             files.append({})
-            pending_indices.append(idx)
             pending_tasks.append((abs_path, relpath, top, ext.lstrip("."), lang, size))
             pending_metas.append((relpath, st.st_mtime_ns, st.st_ctime_ns, size, st.st_ino, lang))
 
@@ -370,8 +365,8 @@ def scan_files(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001 (uniform s
             computed = _run_pending_analyses(pending_tasks)
             for idx, meta, entry in zip(pending_indices, pending_metas, computed):
                 files[idx] = entry
-                relpath, mtime_ns, ctime_ns, size, ino, lang = meta
                 if use_cache:
+                    relpath, mtime_ns, ctime_ns, size, ino, lang = meta
                     new_cache_entries[relpath] = [mtime_ns, ctime_ns, size, ino, lang, entry]
 
         if use_cache and (cache_dirty or len(new_cache_entries) != len(cached_entries)):
@@ -434,16 +429,9 @@ def _toml_subset(text: str) -> dict:
     return parsed
 
 
-def _strip_req(req: str) -> str:
-    return req.strip()
-
-
 def _deps_from_pyproject(path: Path) -> list[dict]:
     out: list[dict] = []
     try:
-        data = json.loads(json.dumps(_toml_subset(path.read_text(errors="replace"))))
-        # deps may use inline arrays; subset parser only keeps scalars, so fall
-        # back to a regex sweep over the raw text for PEP 508 requirement lines.
         text = path.read_text(errors="replace")
     except OSError:
         return out
@@ -537,6 +525,27 @@ def _locked_from_cargo_lock(path: Path) -> list[dict]:
     return out
 
 
+def _locked_from_go_sum(path: Path) -> list[dict]:
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return out
+    for raw_line in text.splitlines():
+        parts = raw_line.split()
+        if len(parts) < 2 or not parts[0]:
+            continue
+        key = (parts[0], parts[1])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": parts[0], "version": parts[1]})
+        if len(out) >= MAX_LOCK_ENTRIES:
+            break
+    return out
+
+
 def scan_deps(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001
     ecosystems: list[dict] = []
 
@@ -551,14 +560,13 @@ def scan_deps(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001
             block = toml.get(section) or {}
             for dep_name, req in block.items():
                 declared.append({
-                    "name": dep_name, "req": _strip_req(str(req)),
+                    "name": dep_name, "req": str(req).strip(),
                     "kind": "normal" if section == "dependencies" else "dev",
                 })
-        lock_entries: list[dict] = []
         cargo_lock = repo / "Cargo.lock"
         has_lock = cargo_lock.exists()
-        if has_lock:
-            lock_entries = _locked_from_cargo_lock(cargo_lock)[:MAX_LOCK_ENTRIES]
+        lock_entries = (_locked_from_cargo_lock(cargo_lock)[:MAX_LOCK_ENTRIES]
+                        if has_lock else [])
         ecosystems.append({
             "name": "cargo", "manifest": "Cargo.toml",
             "lockfile": "Cargo.lock" if has_lock else None,
@@ -577,13 +585,10 @@ def scan_deps(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001
             for dep_name, req in (data.get(section) or {}).items():
                 declared.append({"name": dep_name, "req": str(req),
                                  "kind": kind})
-        npm_lock = repo / "package-lock.json"
-        yarn_lock = repo / "yarn.lock"
-        pnpm_lock = repo / "pnpm-lock.yaml"
-        lockfile = next((n for n, p in (
-            ("package-lock.json", npm_lock), ("pnpm-lock.yaml", pnpm_lock),
-            ("yarn.lock", yarn_lock)) if p.exists()), None)
-        lock_entries = _locked_from_lock_json(npm_lock)[:MAX_LOCK_ENTRIES]
+        lockfile = next((n for n in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
+                         if (repo / n).exists()), None)
+        lock_entries = (_locked_from_lock_json(repo / "package-lock.json")[:MAX_LOCK_ENTRIES]
+                        if lockfile == "package-lock.json" else [])
         ecosystems.append({
             "name": "npm", "manifest": "package.json", "lockfile": lockfile,
             "declared": declared, "locked": lock_entries,
@@ -591,12 +596,8 @@ def scan_deps(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001
 
     pyproject = repo / "pyproject.toml"
     if pyproject.exists():
-        lock_entries = []
-        lockfile = None
-        for lock_name in ("uv.lock", "poetry.lock", "requirements.txt"):
-            if (repo / lock_name).exists():
-                lockfile = lock_name
-                break
+        lockfile = next((n for n in ("uv.lock", "poetry.lock", "requirements.txt")
+                         if (repo / n).exists()), None)
         ecosystems.append({
             "name": "python", "manifest": "pyproject.toml",
             "lockfile": lockfile,
@@ -606,26 +607,12 @@ def scan_deps(repo: Path, shape: RepoShape) -> dict:  # noqa: ARG001
     go_mod = repo / "go.mod"
     if go_mod.exists():
         go_sum = repo / "go.sum"
-        lock_entries = []
-        if go_sum.exists():
-            seen: set[tuple[str, str]] = set()
-            try:
-                for raw_line in go_sum.read_text(errors="replace").splitlines():
-                    parts = raw_line.split()
-                    if len(parts) >= 2 and parts[0]:
-                        key = (parts[0], parts[1])
-                        if key not in seen:
-                            seen.add(key)
-                            lock_entries.append({"name": parts[0],
-                                                 "version": parts[1]})
-                            if len(lock_entries) >= MAX_LOCK_ENTRIES:
-                                break
-            except OSError:
-                pass
+        has_sum = go_sum.exists()
         ecosystems.append({
             "name": "go", "manifest": "go.mod",
-            "lockfile": "go.sum" if go_sum.exists() else None,
-            "declared": _deps_from_go_mod(go_mod), "locked": lock_entries,
+            "lockfile": "go.sum" if has_sum else None,
+            "declared": _deps_from_go_mod(go_mod),
+            "locked": _locked_from_go_sum(go_sum) if has_sum else [],
         })
 
     return {"ecosystems": ecosystems}

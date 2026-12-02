@@ -14,9 +14,9 @@ Broken modules never break boot: failures become a broken tab.
 from __future__ import annotations
 
 import importlib.util
-from html.parser import HTMLParser
 import re
 import traceback
+from html.parser import HTMLParser
 from pathlib import Path
 
 MODULE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -41,6 +41,8 @@ def inline_host_styles(page: str, css: str, script: str = "") -> str:
                 links.append((start, start + len(self.get_starttag_text())))
 
     StylesheetLinks().feed(page)
+    if not links:
+        return page
     style = '<style data-codeview-host-styles>\n' + css.replace("</style", "<\\/style") + "\n</style>"
     if script:
         style += '<script data-codeview-host-controls>\n' + script.replace("</script", "<\\/script") + "\n</script>"
@@ -59,7 +61,6 @@ class RouteRegistry:
     def __init__(self, slug: str) -> None:
         self.slug = slug
         self.routes: dict[tuple[str, str], object] = {}
-        self.description = ""
 
     def add_route(self, method: str, path: str, handler) -> None:
         method = method.upper()
@@ -71,7 +72,7 @@ class RouteRegistry:
             raise ModuleError("handler must be callable")
         # Namespace is enforced here; paths canonicalize to trailing-slash-
         # stripped form so "" and "/" are one route (dispatch rstrips too).
-        full = f"/m/{self.slug}{path}".rstrip("/") or f"/m/{self.slug}"
+        full = f"/m/{self.slug}{path}".rstrip("/")
         key = (method, full)
         if key in self.routes:
             raise ModuleError(f"duplicate route {method} {full}")

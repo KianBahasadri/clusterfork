@@ -21,6 +21,20 @@ REPO = Path(__file__).resolve().parents[2]
 PRICES_URL = "https://prices.azure.com/api/retail/prices"
 PRICE_DOC = "https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices"
 HOURS = 730
+_RECORDED_STATUSES = {"Recorded", "State only", "Deposed"}
+_SCALAR_TYPES = (str, int, float, bool)
+_DISK_TIERS = (
+    (4, 1), (8, 2), (16, 3), (32, 4), (64, 6), (128, 10), (256, 15),
+    (512, 20), (1024, 30), (2048, 40), (4096, 50), (8192, 60), (16384, 70),
+    (32768, 80),
+)
+_DISK_STORAGE_TYPES = {
+    "StandardSSD_LRS": ("E", "LRS", "Standard SSD Managed Disks"),
+    "StandardSSD_ZRS": ("E", "ZRS", "Standard SSD Managed Disks"),
+    "Premium_LRS": ("P", "LRS", "Premium SSD Managed Disks"),
+    "Premium_ZRS": ("P", "ZRS", "Premium SSD Managed Disks"),
+    "Standard_LRS": ("S", "LRS", "Standard HDD Managed Disks"),
+}
 PRICE_CACHE: dict = {}
 PRICE_LOCK = threading.Lock()
 RESOURCE = re.compile(r'(?m)^[ \t]*resource\s+"([\w-]+)"\s+"([\w-]+)"\s*\{')
@@ -99,16 +113,18 @@ def declarations(repo: Path) -> dict[Path, dict]:
         declared = stacks.setdefault(path.parent, {})
         try:
             text = path.read_text(encoding="utf-8")
+            rel_path = path.relative_to(repo)
             if path.name.endswith(".tf.json"):
                 for kind, resources in json.loads(text).get("resource", {}).items():
                     for name in resources:
-                        declared[f"{kind}.{name}"] = {"source": str(path.relative_to(repo)), "type": kind}
+                        declared[f"{kind}.{name}"] = {"source": str(rel_path), "type": kind}
                 continue
             clean = COMMENTS.sub(lambda m: m[1] if m[1] else "\n" * m[0].count("\n"), text)
             for match in RESOURCE.finditer(clean):
                 kind, name = match.groups()
+                line_no = clean.count("\n", 0, match.start()) + 1
                 declared[f"{kind}.{name}"] = {
-                    "source": f"{path.relative_to(repo)}:{clean.count(chr(10), 0, match.start()) + 1}",
+                    "source": f"{rel_path}:{line_no}",
                     "type": kind,
                 }
         except (OSError, UnicodeError, ValueError, AttributeError):
@@ -118,10 +134,8 @@ def declarations(repo: Path) -> dict[Path, dict]:
 
 def read_state(directory: Path) -> tuple[dict | None, str]:
     """Pull the configured backend without refreshing, planning, or writing state."""
-    env = dict(os.environ, TF_IN_AUTOMATION="true", TF_INPUT="0", CHECKPOINT_DISABLE="1")
-    for key in list(env):
-        if key.startswith("TF_CLI_ARGS"):
-            del env[key]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TF_CLI_ARGS")}
+    env.update(TF_IN_AUTOMATION="true", TF_INPUT="0", CHECKPOINT_DISABLE="1")
     try:
         proc = subprocess.run(["terraform", f"-chdir={directory}", "state", "pull"],
                               capture_output=True, text=True, timeout=20, env=env)
@@ -144,18 +158,20 @@ def safe_attributes(instance: dict) -> dict:
     blocked = {path[0].get("value") for path in instance.get("sensitive_attributes", [])
                if isinstance(path, list) and path and isinstance(path[0], dict)}
     attrs = instance.get("attributes") or {}
-    result = {key: value for key, value in attrs.items()
-              if key in SAFE_FIELDS and key not in blocked
-              and isinstance(value, (str, int, float, bool, type(None), list))}
-    # Lists on the scalar allowlist may contain only scalars, not arbitrary objects.
-    result = {key: value for key, value in result.items()
-              if not isinstance(value, list) or all(isinstance(v, (str, int, float, bool)) for v in value)}
+    result: dict = {}
+    for key, value in attrs.items():
+        if key not in SAFE_FIELDS or key in blocked:
+            continue
+        if value is None or isinstance(value, _SCALAR_TYPES):
+            result[key] = value
+        elif isinstance(value, list) and all(isinstance(v, _SCALAR_TYPES) for v in value):
+            result[key] = value
     for key, fields in NESTED_FIELDS.items():
         if key in blocked or key not in attrs:
             continue
         values = attrs[key] if isinstance(attrs[key], list) else [attrs[key]]
         projected = [{k: v for k, v in value.items() if k in fields
-                      and isinstance(v, (str, int, float, bool, type(None)))}
+                      and (v is None or isinstance(v, _SCALAR_TYPES))}
                      for value in values if isinstance(value, dict)]
         if projected:
             result[key] = projected if isinstance(attrs[key], list) else projected[0]
@@ -172,10 +188,16 @@ def state_resources(state: dict, declared: dict, stack: str) -> list[dict]:
             suffix = f'[{json.dumps(instance["index_key"], ensure_ascii=False)}]' if "index_key" in instance else ""
             address = base + suffix
             deposed = instance.get("deposed")
+            if deposed:
+                status = "Deposed"
+            elif base in declared:
+                status = "Recorded"
+            else:
+                status = "State only"
             attrs = safe_attributes(instance)
             rows.append({"address": address, "base": base, "type": resource["type"],
                          "name": attrs.get("name") or address, "stack": stack,
-                         "status": "Deposed" if deposed else "Recorded" if base in declared else "State only",
+                         "status": status,
                          "source": declared.get(base, {}).get("source", "Not declared in this root module"),
                          "details": attrs, "dependencies": instance.get("dependencies", []),
                          "deposed": deposed})
@@ -183,15 +205,20 @@ def state_resources(state: dict, declared: dict, stack: str) -> list[dict]:
 
 
 def price_query(**filters) -> str:
-    return " and ".join(f"{key} eq '{str(value).replace(chr(39), chr(39) * 2)}'"
-                        for key, value in dict(filters, priceType="Consumption").items())
+    parts = []
+    for key, value in {**filters, "priceType": "Consumption"}.items():
+        escaped = str(value).replace("'", "''")
+        parts.append(f"{key} eq '{escaped}'")
+    return " and ".join(parts)
 
 
 def retail_prices(query: str, refresh: bool = False) -> dict:
     with PRICE_LOCK:
         cached = PRICE_CACHE.get(query)
-        if cached and not refresh and time.monotonic() - cached[0] < (300 if cached[1].get("error") else 86400):
-            return cached[1]
+        if cached and not refresh:
+            ttl = 300 if cached[1].get("error") else 86400
+            if time.monotonic() - cached[0] < ttl:
+                return cached[1]
     url = PRICES_URL + "?" + urlencode({"$filter": query, "currencyCode": "USD",
                                        "api-version": "2023-01-01-preview"})
     result = {"items": [], "url": url, "checked_at": utc_now()}
@@ -199,7 +226,10 @@ def retail_prices(query: str, refresh: bool = False) -> dict:
     try:
         seen = set()
         while page:
-            if page in seen or len(seen) >= 10 or urlsplit(page).hostname != "prices.azure.com" or urlsplit(page).scheme != "https":
+            parsed = urlsplit(page)
+            if (page in seen or len(seen) >= 10
+                    or parsed.hostname != "prices.azure.com"
+                    or parsed.scheme != "https"):
                 raise ValueError("Invalid or incomplete pricing pagination")
             seen.add(page)
             with urlopen(page, timeout=12) as response:
@@ -208,7 +238,7 @@ def retail_prices(query: str, refresh: bool = False) -> dict:
                 raise ValueError("Invalid pricing response")
             if not all(isinstance(item, dict) for item in data["Items"]):
                 raise ValueError("Invalid pricing item")
-            result["items"].extend(data.get("Items", []))
+            result["items"].extend(data["Items"])
             page = data.get("NextPageLink")
     except (OSError, ValueError, TimeoutError):
         result["items"] = []
@@ -220,19 +250,15 @@ def retail_prices(query: str, refresh: bool = False) -> dict:
 
 def disk_spec(attrs: dict, region: str, label: str) -> tuple | None:
     size = attrs.get("disk_size_gb")
-    storage = attrs.get("storage_account_type", "")
     if not isinstance(size, (int, float)) or not 0 < size <= 32768:
         return None
-    if storage not in {"StandardSSD_LRS", "StandardSSD_ZRS", "Premium_LRS", "Premium_ZRS", "Standard_LRS"}:
+    spec = _DISK_STORAGE_TYPES.get(attrs.get("storage_account_type", ""))
+    if spec is None:
         return None
-    tiers = [(4, 1), (8, 2), (16, 3), (32, 4), (64, 6), (128, 10), (256, 15),
-             (512, 20), (1024, 30), (2048, 40), (4096, 50), (8192, 60), (16384, 70), (32768, 80)]
-    prefix = "E" if storage.startswith("StandardSSD") else "P" if storage.startswith("Premium") else "S"
-    if prefix == "S":
-        tiers = [(32, 4), *tiers[4:]]
+    prefix, redundancy, product = spec
+    tiers = _DISK_TIERS[3:] if prefix == "S" else _DISK_TIERS
     _, tier = next(pair for pair in tiers if pair[0] >= size)
-    sku = f"{prefix}{tier} {storage.rsplit('_', 1)[1]}"
-    product = {"E": "Standard SSD Managed Disks", "P": "Premium SSD Managed Disks", "S": "Standard HDD Managed Disks"}[prefix]
+    sku = f"{prefix}{tier} {redundancy}"
     return (label, price_query(serviceName="Storage", armRegionName=region,
                               productName=product, skuName=sku, meterName=f"{sku} Disk"), "1/Month", "month")
 
@@ -240,7 +266,7 @@ def disk_spec(attrs: dict, region: str, label: str) -> tuple | None:
 def charge_specs(row: dict) -> list[tuple]:
     attrs, kind = row["details"], row["type"]
     region = attrs.get("location", "")
-    if not region or row["status"] not in {"Recorded", "State only", "Deposed"}:
+    if not region or row["status"] not in _RECORDED_STATUSES:
         return []
     if kind == "azurerm_linux_virtual_machine":
         if attrs.get("priority", "Regular") != "Regular":
@@ -301,15 +327,17 @@ def choose_rate(catalog: dict, spec: tuple) -> dict | None:
 def add_costs(rows: list[dict], refresh: bool = False) -> None:
     specs = {id(row): charge_specs(row) for row in rows}
     queries = sorted({spec[1] for entries in specs.values() for spec in entries if spec[1]})
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        catalogs = dict(zip(queries, pool.map(lambda query: retail_prices(query, refresh), queries)))
+    catalogs: dict[str, dict] = {}
+    if queries:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            catalogs = dict(zip(queries, pool.map(lambda query: retail_prices(query, refresh), queries)))
     for row in rows:
         row["charges"] = []
         row["monthly"] = None
         row["hourly"] = 0
         row["cost_status"] = "Unpriced"
         row["cost_note"] = "No automatic estimate for this resource type or SKU."
-        if row["status"] not in {"Recorded", "State only", "Deposed"}:
+        if row["status"] not in _RECORDED_STATUSES:
             row["cost_status"] = "Unverified" if row["status"] == "Unverified" else "Not in state"
             row["cost_note"] = "Only resources recorded in state contribute to the estimate."
             continue
@@ -334,8 +362,12 @@ def add_costs(rows: list[dict], refresh: bool = False) -> None:
                 if basis == "vm_hours":
                     row["hourly"] += rate["retailPrice"]
         if any(charge["basis"] != "usage" for charge in row["charges"]):
-            row["cost_status"] = ("Unpriced" if row["monthly"] is None else "Partial estimate"
-                                  if any(charge["rate"] is None for charge in row["charges"]) else "Fixed estimate")
+            if row["monthly"] is None:
+                row["cost_status"] = "Unpriced"
+            elif any(charge["rate"] is None for charge in row["charges"]):
+                row["cost_status"] = "Partial estimate"
+            else:
+                row["cost_status"] = "Fixed estimate"
             row["cost_note"] = "730 allocated hours/month; compute uses the VM-hours assumption. Disk operations, traffic, backups, discounts, and tax are excluded."
         elif row["charges"]:
             row["cost_status"] = "Usage based"
@@ -348,8 +380,10 @@ def add_costs(rows: list[dict], refresh: bool = False) -> None:
 def scan(repo: Path, *, refresh: bool = False) -> dict:
     roots = declarations(repo)
     rows, stacks = [], []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        snapshots = list(pool.map(read_state, roots))
+    snapshots = []
+    if roots:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            snapshots = list(pool.map(read_state, roots))
     for (directory, declared), (snapshot, message) in zip(roots.items(), snapshots):
         name = str(directory.relative_to(repo)) or "."
         records = state_resources(snapshot, declared, name) if snapshot else []
@@ -363,7 +397,7 @@ def scan(repo: Path, *, refresh: bool = False) -> dict:
         rows.extend(records)
         stacks.append({"path": name, "available": snapshot is not None,
                        "serial": snapshot.get("serial") if snapshot else None,
-                       "message": message, "recorded": sum(row["status"] in {"Recorded", "State only", "Deposed"} for row in records)})
+                       "message": message, "recorded": sum(row["status"] in _RECORDED_STATUSES for row in records)})
     rows.sort(key=lambda row: (row["stack"], row["type"], row["address"]))
     add_costs(rows, refresh)
     return {"resources": rows, "stacks": stacks, "checked_at": utc_now(),
@@ -623,9 +657,12 @@ def render(data: dict) -> str:
 
 def render_resource(row: dict) -> str:
     attrs = row["details"]
-    recorded = row["status"] in {"Recorded", "State only", "Deposed"}
-    monthly = f' data-monthly="{row["monthly"]}" data-hourly="{row["hourly"]}"' if row["monthly"] is not None else ""
-    cost = f'<span data-monthly-label>{money(row["monthly"])}</span>' if row["monthly"] is not None else esc(row["cost_status"])
+    recorded = row["status"] in _RECORDED_STATUSES
+    has_monthly = row["monthly"] is not None
+    monthly = f' data-monthly="{row["monthly"]}" data-hourly="{row["hourly"]}"' if has_monthly else ""
+    cost = f'<span data-monthly-label>{money(row["monthly"])}</span>' if has_monthly else esc(row["cost_status"])
+    cost_class = "deployments-cost deployments-estimate" if has_monthly else "deployments-cost"
+    cost_label = f'<small class="deployments-cost-label">{esc(row["cost_status"])}</small>' if has_monthly else ""
     fields = {"Terraform address": row["address"], "State": row["status"], "Stack": row["stack"], "Source": row["source"], **attrs}
     if row["dependencies"]:
         fields["Depends on"] = row["dependencies"]
@@ -641,10 +678,11 @@ def render_resource(row: dict) -> str:
                 "1 GB": "GB", "1 GB/Month": "GB/month"}.get(charge["unit"], charge["unit"])
         desc = "Rate unavailable" if rate is None else f'${rate:g} / {unit}'
         amount = ""
-        if rate is not None and charge["basis"] == "vm_hours":
-            amount = f'<span data-compute-rate="{rate}">{money(rate * HOURS)} for {HOURS} VM hours</span>'
-        elif rate is not None and charge["basis"] == "allocated_hours":
-            amount = f'<span>{money(rate * HOURS)} per month</span>'
+        if rate is not None:
+            if charge["basis"] == "vm_hours":
+                amount = f'<span data-compute-rate="{rate}">{money(rate * HOURS)} for {HOURS} VM hours</span>'
+            elif charge["basis"] == "allocated_hours":
+                amount = f'<span>{money(rate * HOURS)} per month</span>'
         charges.append(f'<div class="deployments-charge"><strong>{esc(charge["label"])}</strong><span>{esc(desc)}</span>{amount}'
                        f'<small>{esc(charge["meter"] or "No matching retail meter")} · Effective {esc(charge["effective"] or "unknown")} · Checked {esc(charge["checked_at"] or "unknown")}</small>'
                        f'{copy_price(charge["url"])}</div>')
@@ -653,7 +691,7 @@ def render_resource(row: dict) -> str:
   <summary><svg class="icon deployments-chevron" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></svg>
     <span><span class="deployments-name">{esc(row['name'])}</span><span class="deployments-type">{esc(row['type'])} · {esc(row['stack'])} · {esc(row['status'])}</span></span>
     <span class="deployments-region">{esc(attrs.get('location', '—'))}</span>
-    <span class="deployments-cost{' deployments-estimate' if row['monthly'] is not None else ''}">{cost}{f'<small class="deployments-cost-label">{esc(row["cost_status"])}</small>' if row['monthly'] is not None else ''}</span>
+    <span class="{cost_class}">{cost}{cost_label}</span>
   </summary>
   <div class="deployments-details"><section><h3>Resource information</h3><dl class="deployments-fields">{details}</dl>{copy}</section>
     <section><h3>Monthly cost basis</h3>{''.join(charges)}<p class="deployments-note">{esc(row['cost_note'])}</p></section></div>

@@ -33,7 +33,6 @@ _TOKEN_RE = re.compile(
     r"\+=|-=|\*=|/=|%=|\*\*|//|<<|>>|\?\?|\?\.|::|->|:=|"
     r"[+\-*/%=<>!&|^~?:])"
 )
-_TRAILING_WS_RE = re.compile(r"[ \t]+$")
 
 _OPERATOR_WORDS = {
     "and", "as", "async", "await", "break", "case", "catch", "class",
@@ -45,6 +44,8 @@ _OPERATOR_WORDS = {
     "throw", "trait", "try", "type", "typeof", "use", "var", "void",
     "when", "while", "with", "yield",
 }
+
+
 def empty_metrics(reason: str = "not analyzed") -> dict:
     """Return the stable zero shape used for binary/oversized files."""
     return {
@@ -313,7 +314,7 @@ def _python_ast_info(text: str) -> tuple[dict | None, str | None]:
     }
 
     class Visitor(ast.NodeVisitor):
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             info["functions"] += 1
             info["function_names"].append(node.name)
             args = node.args
@@ -323,15 +324,7 @@ def _python_ast_info(text: str) -> tuple[dict | None, str | None]:
             _docstring_lines(node, info)
             self.generic_visit(node)
 
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            info["functions"] += 1
-            info["function_names"].append(node.name)
-            args = node.args
-            info["parameters"] += (len(args.posonlyargs) + len(args.args)
-                                    + len(args.kwonlyargs)
-                                    + bool(args.vararg) + bool(args.kwarg))
-            _docstring_lines(node, info)
-            self.generic_visit(node)
+        visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_Lambda(self, node: ast.Lambda) -> None:
             info["lambdas"] += 1
@@ -360,20 +353,13 @@ def _python_ast_info(text: str) -> tuple[dict | None, str | None]:
             info["decision_points"] += 1
             self.generic_visit(node)
 
-        def visit_For(self, node: ast.For) -> None:
+        def visit_For(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
             info["loops"] += 1
             info["decision_points"] += 1
             self.generic_visit(node)
 
-        def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-            info["loops"] += 1
-            info["decision_points"] += 1
-            self.generic_visit(node)
-
-        def visit_While(self, node: ast.While) -> None:
-            info["loops"] += 1
-            info["decision_points"] += 1
-            self.generic_visit(node)
+        visit_AsyncFor = visit_For
+        visit_While = visit_For
 
         def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
             info["exception_handlers"] += 1
@@ -402,13 +388,11 @@ def _python_ast_info(text: str) -> tuple[dict | None, str | None]:
         def visit_Continue(self, node: ast.Continue) -> None:
             info["continues"] += 1
 
-        def visit_Yield(self, node: ast.Yield) -> None:
+        def visit_Yield(self, node: ast.Yield | ast.YieldFrom) -> None:
             info["yields"] += 1
             self.generic_visit(node)
 
-        def visit_YieldFrom(self, node: ast.YieldFrom) -> None:
-            info["yields"] += 1
-            self.generic_visit(node)
+        visit_YieldFrom = visit_Yield
 
         def visit_Await(self, node: ast.Await) -> None:
             info["await_keywords"] += 1
@@ -487,8 +471,6 @@ def _generic_symbols(text: str, lang: str) -> dict:
         arrows = _RE_JS_ARROW_NAMED.findall(text)
         function_names = named + arrows + ["<anonymous>"] * named.count("")
         class_names = _RE_JS_CLASS.findall(text)
-        import_names = _RE_JS_IMPORT.findall(text)
-        import_names += _RE_JS_REQUIRE.findall(text)
         export_names = _RE_JS_EXPORT.findall(text)
     elif lang == "Go":
         function_names = _RE_GO_FN.findall(text)
@@ -696,16 +678,12 @@ def analyze_source(text: str, lang: str = "Other") -> dict:
                 "functions", "classes", "types", "imports", "conditionals",
                 "loops", "exception_handlers", "returns", "raises", "breaks",
                 "continues", "yields", "await_keywords", "decision_points",
+                "parameters", "lambdas", "docstring_lines",
             ):
                 counts[key] = ast_info[key]
-            counts["parameters"] = ast_info["parameters"]
-            counts["lambdas"] = ast_info["lambdas"]
-            counts["docstring_lines"] = ast_info["docstring_lines"]
-            symbols["function_names"] = ast_info["function_names"]
-            symbols["class_names"] = ast_info["class_names"]
-            symbols["import_names"] = ast_info["import_names"]
-            counts["declarations"] = (counts["functions"] + counts["classes"])
-            counts["async_keywords"] = len(_RE_ASYNC.findall(code))
+            for key in ("function_names", "class_names", "import_names"):
+                symbols[key] = ast_info[key]
+            counts["declarations"] = counts["functions"] + counts["classes"]
 
     halstead = _halstead(code)
     complexity = 1 + counts["decision_points"]
@@ -735,9 +713,7 @@ def analyze_source(text: str, lang: str = "Other") -> dict:
     for record in records:
         opens = record["analysis"].count("{")
         closes = record["analysis"].count("}")
-        brace_depth = max(0, brace_depth - closes)
-        max_brace_depth = max(max_brace_depth, brace_depth)
-        brace_depth += opens
+        brace_depth = max(0, brace_depth - closes) + opens
         max_brace_depth = max(max_brace_depth, brace_depth)
 
     markers = Counter(
@@ -837,14 +813,10 @@ def aggregate(metrics_list: list[dict]) -> dict:
         out[field] = sum(int(m.get(field) or 0) for m in analyzed)
     out["cyclomatic_complexity"] = sum(
         int(m.get("cyclomatic_complexity") or 1) for m in analyzed)
-    out["max_nesting_depth"] = max(
-        (int(m.get("max_nesting_depth") or 0) for m in analyzed), default=0)
-    out["max_brace_depth"] = max(
-        (int(m.get("max_brace_depth") or 0) for m in analyzed), default=0)
-    out["max_indent_level"] = max(
-        (int(m.get("max_indent_level") or 0) for m in analyzed), default=0)
-    out["max_line_length"] = max(
-        (int(m.get("max_line_length") or 0) for m in analyzed), default=0)
+    for field in ("max_nesting_depth", "max_brace_depth",
+                  "max_indent_level", "max_line_length"):
+        out[field] = max(
+            (int(m.get(field) or 0) for m in analyzed), default=0)
     if out["total_lines"]:
         out["avg_line_length"] = round(
             sum((m.get("avg_line_length") or 0) * (m.get("total_lines") or 0)
@@ -853,11 +825,10 @@ def aggregate(metrics_list: list[dict]) -> dict:
             out["comment_lines"] / out["total_lines"] * 100, 1)
         out["blank_ratio"] = round(
             out["blank_lines"] / out["total_lines"] * 100, 1)
-    out["todo_markers"] = dict(sorted(
-        (key, sum((m.get("todo_markers") or {}).get(key, 0)
-                  for m in analyzed))
-        for key in {key for m in analyzed for key in (m.get("todo_markers") or {})}
-    ))
+    todo_totals: Counter[str] = Counter()
+    for m in analyzed:
+        todo_totals.update(m.get("todo_markers") or {})
+    out["todo_markers"] = dict(sorted(todo_totals.items()))
     for key in ("vocabulary", "length", "volume", "difficulty", "effort",
                 "estimated_bugs"):
         out["halstead"][key] = round(sum(

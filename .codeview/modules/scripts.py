@@ -12,7 +12,6 @@ DESCRIPTION = "Launchers, PATH bins, scripts, and configs this repo installs"
 REPO = Path(__file__).resolve().parents[2]
 FUNC_RE = re.compile(
     r"^([A-Za-z_][A-Za-z0-9_-]*)\(\)\s*\{(.*)$", re.M)
-FLAG_RE = re.compile(r"--[A-Za-z0-9-]+(?:=[^\s\"']+)?")
 SKIP_FLAGS = {"--arg", "--slurpfile", "--argjson", "--agent"}
 ROTATE_FLAGS = "--list --save NAME --unhook --kickoff [names]"
 
@@ -43,6 +42,20 @@ def scan(repo: Path) -> dict:
     }
 
 
+def _extract_fn_body(text: str, rest: str, start: int) -> str:
+    if "}" in rest:
+        return rest[:rest.find("}")]
+    depth = 1
+    i = start
+    while i < len(text) and depth:
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    return text[start:i - 1]
+
+
 def scan_launchers(shell_dir: Path) -> list[dict]:
     rows = []
     if not shell_dir.is_dir():
@@ -53,20 +66,7 @@ def scan_launchers(shell_dir: Path) -> list[dict]:
             name, rest = match.group(1), match.group(2)
             if name.startswith("_"):
                 continue
-            body = rest
-            if "}" not in rest:
-                start = match.end()
-                depth = 1
-                i = start
-                while i < len(text) and depth:
-                    if text[i] == "{":
-                        depth += 1
-                    elif text[i] == "}":
-                        depth -= 1
-                    i += 1
-                body = text[start:i - 1]
-            else:
-                body = rest[:rest.find("}")]
+            body = _extract_fn_body(text, rest, match.end())
             kind = "rotate" if name.startswith("rotate-") else "launch"
             rows.append({
                 "name": name,
@@ -235,8 +235,9 @@ def first_doc(path: Path) -> str:
             tree = ast.parse(text)
         except SyntaxError:
             tree = None
-        if tree and ast.get_docstring(tree):
-            return collapse(ast.get_docstring(tree).splitlines()[0])
+        doc = ast.get_docstring(tree) if tree else None
+        if doc:
+            return collapse(doc.splitlines()[0])
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith("#!") or s.startswith("set ") or s.startswith("\"\"\""):
@@ -256,13 +257,8 @@ def flags_from_argparse(path: Path) -> str:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    flags: list[str] = []
-    seen: set[str] = set()
-    for flag in re.findall(r'add_argument\(\s*["\'](--[A-Za-z0-9-]+)', text):
-        if flag not in seen:
-            seen.add(flag)
-            flags.append(flag)
-    return " ".join(flags)
+    return " ".join(dict.fromkeys(
+        re.findall(r'add_argument\(\s*["\'](--[A-Za-z0-9-]+)', text)))
 
 
 def render(data: dict) -> str:

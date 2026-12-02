@@ -100,10 +100,10 @@ function applyTheme(theme) {
 }
 
 function toggleTheme() {
-  applyTheme(htmlEl.dataset.theme === "dark" ? "light" : "dark");
+  applyTheme(currentTheme() === "light" ? "dark" : "light");
 }
 
-applyTheme(htmlEl.dataset.theme === "light" ? "light" : "dark");
+applyTheme(currentTheme());
 themeToggle.addEventListener("click", toggleTheme);
 
 // ---------------------------------------------------------------- toasts --
@@ -148,7 +148,6 @@ function openToastHistory(trigger) {
 
 function closeToastHistory() {
   if (toastHistoryDialog.open) toastHistoryDialog.close();
-  toastHistoryReturnFocus?.focus?.();
 }
 
 function updateToastTrayState() {
@@ -386,12 +385,13 @@ function makeTableSortable(table) {
         const textB = cellB.dataset.sortValue ?? cellB.textContent.trim();
         let comparison;
         if (column.type === "number") {
-          const missingA = !Number.isFinite(parseFloat(String(textA).replace(/,/g, "")));
-          const missingB = !Number.isFinite(parseFloat(String(textB).replace(/,/g, "")));
+          const numA = parseFloat(String(textA).replace(/,/g, ""));
+          const numB = parseFloat(String(textB).replace(/,/g, ""));
+          const missingA = !Number.isFinite(numA);
+          const missingB = !Number.isFinite(numB);
           if (missingA !== missingB) return missingA ? 1 : -1;
           if (missingA) continue;
-          comparison = parseFloat(String(textA).replace(/,/g, ""))
-            - parseFloat(String(textB).replace(/,/g, ""));
+          comparison = numA - numB;
         } else {
           comparison = String(textA).localeCompare(String(textB), undefined,
             { sensitivity: "base" });
@@ -513,19 +513,15 @@ function bindRowActivation(table, onActivate) {
   table.addEventListener("focusout", e => {
     if (!table.contains(e.relatedTarget)) clearSelection();
   }, { signal });
-  table.addEventListener("codeview:rows", () => {
+  function syncTabStops() {
     const list = buttons();
     setTabStops(list.find(btn => btn.tabIndex === 0) || list[0]);
-  }, { signal });
-  return {
-    refresh() {
-      const list = buttons();
-      setTabStops(list.find(btn => btn.tabIndex === 0) || list[0]);
-    },
-  };
+  }
+  table.addEventListener("codeview:rows", syncTabStops, { signal });
+  return { refresh: syncTabStops };
 }
 
-function bindSearch(input, onFilter) {
+function bindSearch(input, onFilter = () => {}) {
   const clear = input.parentElement.querySelector(".input-clear-btn");
   function update() {
     if (clear) clear.hidden = !input.value;
@@ -592,14 +588,20 @@ function symbolList(items, empty = "none detected") {
 function complexityRating(metrics) {
   if (metrics.complexity_rating) return metrics.complexity_rating;
   const value = Number(metrics.cyclomatic_complexity || 1);
-  return value <= 10 ? "low" : value <= 20 ? "moderate" :
-    value <= 40 ? "high" : "very high";
+  if (value <= 10) return "low";
+  if (value <= 20) return "moderate";
+  if (value <= 40) return "high";
+  return "very high";
 }
 
 function complexityBadge(metrics) {
   const rating = complexityRating(metrics);
-  const tone = rating === "low" ? "good" : rating === "moderate" ? "caution" : "danger";
+  const tone = { low: "good", moderate: "caution" }[rating] || "danger";
   return `<span class="badge badge-${tone}">${esc(rating)}</span>`;
+}
+
+function topDirectory(path) {
+  return path.includes("/") ? path.split("/")[0] : "(root)";
 }
 
 function searchField(id, label) {
@@ -785,13 +787,8 @@ async function refresh() {
   const dirty = $("#dirty-badge");
   dirty.hidden = !m.dirty;
   ciBadge(summary.ci);
-  if (m.scanned_at_iso) {
-    state.scannedAt = m.scanned_at_iso;
-    updateScanTime();
-  } else {
-    state.scannedAt = null;
-    updateScanTime();
-  }
+  state.scannedAt = m.scanned_at_iso || null;
+  updateScanTime();
   if (state.active === "overview" || !state.active) await renderOverview(summary);
   else if (state.active === "logs") await renderLogs();
 }
@@ -830,15 +827,27 @@ async function renderOverview(s) {
   };
   const viewSummaries = state.tabs.map(tab => {
     const key = tabKey(tab);
-    const summary = tab.kind === "core" ? summaries[tab.name]
-      : tab.kind === "broken" ? "Module failed to load · Open for error details"
-      : tab.description || "Project dashboard module";
+    let summary;
+    if (tab.kind === "core") summary = summaries[tab.name];
+    else if (tab.kind === "broken") summary = "Module failed to load · Open for error details";
+    else summary = tab.description || "Project dashboard module";
     return `<li><a class="view-summary" href="#${esc(key)}" data-view="${esc(key)}"
         ${key === "overview" ? 'aria-current="page"' : ""}>
       <span class="view-summary-name">${esc(tab.name)}</span>
       <span class="view-summary-copy">${esc(summary || "Repository view")}</span>
     </a></li>`;
   }).join("");
+  const compactRecord = (attr, key, label, meta) =>
+    `<li><button type="button" class="compact-record" ${attr}="${esc(key)}" aria-label="Inspect ${esc(label)}">
+      <span class="record-copy" title="${esc(label)}">${esc(label)}</span>
+      <span class="record-meta">${meta}</span>
+    </button></li>`;
+  const hotspotRows = hotspots.map(file =>
+    compactRecord("data-file", file.path, file.path, `${fmt(file.churn)} lines`)).join("");
+  const attentionRows = attention.map(file =>
+    compactRecord("data-file", file.path, file.path, `${fmt(file.metrics.todo_count)} markers`)).join("");
+  const recentRows = recent.map(commit =>
+    compactRecord("data-commit", commit.sha, commit.subject, `${commit.delta >= 0 ? "+" : ""}${fmt(commit.delta)}`)).join("");
   panel.innerHTML = `
     <div class="panel-stack overview-compact">
       ${metricGrid([
@@ -863,19 +872,13 @@ async function renderOverview(s) {
       </div>
       <section>
         ${sectionHeading("Churn hotspots")}
-        <ul class="compact-list">${hotspots.map(file => `<li><button type="button" class="compact-record" data-file="${esc(file.path)}"
-          aria-label="Inspect ${esc(file.path)}"><span class="record-copy" title="${esc(file.path)}">${esc(file.path)}</span>
-          <span class="record-meta">${fmt(file.churn)} lines</span></button></li>`).join("") || '<li class="stats-note">No textual file changes.</li>'}</ul>
+        <ul class="compact-list">${hotspotRows || '<li class="stats-note">No textual file changes.</li>'}</ul>
         <h2 class="stats-subhead">Attention markers</h2>
-        <ul class="compact-list">${attention.map(file => `<li><button type="button" class="compact-record" data-file="${esc(file.path)}"
-          aria-label="Inspect ${esc(file.path)}"><span class="record-copy" title="${esc(file.path)}">${esc(file.path)}</span>
-          <span class="record-meta">${fmt(file.metrics.todo_count)} markers</span></button></li>`).join("") || '<li class="stats-note">No TODO, FIXME, or HACK markers.</li>'}</ul>
+        <ul class="compact-list">${attentionRows || '<li class="stats-note">No TODO, FIXME, or HACK markers.</li>'}</ul>
       </section>
       <section>
         ${sectionHeading("Recent commits")}
-        <ul class="compact-list">${recent.map(commit => `<li><button type="button" class="compact-record" data-commit="${esc(commit.sha)}"
-          aria-label="Inspect ${esc(commit.subject)}"><span class="record-copy" title="${esc(commit.subject)}">${esc(commit.subject)}</span>
-          <span class="record-meta">${commit.delta >= 0 ? "+" : ""}${fmt(commit.delta)}</span></button></li>`).join("") || '<li class="stats-note">No commits yet.</li>'}</ul>
+        <ul class="compact-list">${recentRows || '<li class="stats-note">No commits yet.</li>'}</ul>
       </section>
       </div>
       <details class="overview-views"><summary>Repository views · ${state.tabs.length}</summary>
@@ -990,7 +993,7 @@ async function renderHistory() {
     { esc, fmt, fmtDate, sortHeader, makeTableSortable, downloadText, shaButton });
   makeTableSortable($("#history-table"));
   UI.collection($("#history-table"), { toolbar: $("#history-toolbar"), search: $("#history-filter"), label: "commits" });
-  bindSearch($("#history-filter"), () => {});
+  bindSearch($("#history-filter"));
   bindRowActivation($("#history-table"), button => {
     inspectCommit(commits.find(commit => commit.sha === button.dataset.commit), button);
   });
@@ -1071,7 +1074,7 @@ async function renderChurn() {
             ${hotspots.map(file => {
               const tracked = trackedPaths.has(file.path);
               return `<tr class="${tracked ? "" : "is-muted"}" data-path="${esc(file.path)}" data-current="${tracked}"
-                  data-directory="${esc(file.path.includes("/") ? file.path.split("/")[0] : "(root)")}">
+                  data-directory="${esc(topDirectory(file.path))}">
                 <td class="wrap" data-sort-value="${esc(file.path)}"><button type="button" class="table-row-trigger" data-path="${esc(file.path)}"
                   aria-label="Inspect ${esc(file.path)}">${esc(file.path)}</button>
                   ${tracked ? "" : '<span class="badge badge-nominal">historical</span>'}</td>
@@ -1101,7 +1104,7 @@ async function renderChurn() {
       button.setAttribute("aria-pressed", String(button.dataset.rank === chosen.get("Directory")));
     }),
   });
-  bindSearch(input, () => {});
+  bindSearch(input);
   bindRowActivation($("#churn-table"), btn => {
     if (trackedPaths.has(btn.dataset.path)) openFile(btn.dataset.path, btn).catch(console.error);
     else {
@@ -1173,7 +1176,7 @@ async function renderFiles() {
             ${byLines.map(f => {
               const m = f.metrics || {};
               return `<tr data-path="${esc(f.path)}" data-lang="${esc(f.lang)}"
-                data-directory="${esc(f.path.includes("/") ? f.path.split("/")[0] : "(root)")}"
+                data-directory="${esc(topDirectory(f.path))}"
                 data-markers="${m.todo_count || 0}" data-complexity="${m.cyclomatic_complexity || 0}">
                 <td class="wrap" data-sort-value="${esc(f.path)}">
                   <button type="button" class="table-row-trigger" data-path="${esc(f.path)}"
@@ -1202,8 +1205,7 @@ async function renderFiles() {
     toolbar: $("#file-toolbar"), search: input, label: "files", filters: [
       { label: "Language", all: "All languages", options: [...new Set(files.map(file => file.lang))].sort(),
         match: (row, value) => row.dataset.lang === value },
-      { label: "Directory", all: "All directories", options: [...new Set(files.map(file =>
-        file.path.includes("/") ? file.path.split("/")[0] : "(root)"))].sort(),
+      { label: "Directory", all: "All directories", options: [...new Set(files.map(file => topDirectory(file.path)))].sort(),
         match: (row, value) => row.dataset.directory === value },
       { label: "Attention", all: "All files", options: ["Has markers", "Complexity ≥ 20"],
         match: (row, value) => value === "Has markers" ? Number(row.dataset.markers) > 0 : Number(row.dataset.complexity) >= 20 },
@@ -1214,7 +1216,7 @@ async function renderFiles() {
       { value: "all", label: "All metrics", columns: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] },
     ],
   });
-  bindSearch(input, () => {});
+  bindSearch(input);
   if (nextFileFilter) {
     controls.setFilter(nextFileFilter.label, nextFileFilter.value);
     nextFileFilter = null;
@@ -1245,6 +1247,8 @@ async function openFile(path, trigger = document.activeElement) {
     let cursor = -1;
     const search = body.querySelector("#source-filter");
     const status = body.querySelector("#source-matches");
+    const prevBtn = body.querySelector('[data-source-action="previous"]');
+    const nextBtn = body.querySelector('[data-source-action="next"]');
     function findNext(direction) {
       if (!matches.length) return;
       cursor = (cursor + direction + matches.length) % matches.length;
@@ -1253,22 +1257,26 @@ async function openFile(path, trigger = document.activeElement) {
     }
     bindSearch(search, query => {
       matches = [];
+      const needle = query.toLowerCase();
       body.querySelectorAll(".source-line").forEach(line => {
-        const hit = Boolean(query) && line.querySelector(".source-text").textContent.toLowerCase().includes(query.toLowerCase());
+        const hit = Boolean(needle) && line.querySelector(".source-text").textContent.toLowerCase().includes(needle);
         line.classList.toggle("is-match", hit);
         if (hit) matches.push(line);
       });
       cursor = -1;
       status.textContent = query ? `${matches.length} matching lines` : "";
-      body.querySelector('[data-source-action="next"]').disabled = matches.length === 0;
-      body.querySelector('[data-source-action="previous"]').disabled = matches.length === 0;
+      prevBtn.disabled = matches.length === 0;
+      nextBtn.disabled = matches.length === 0;
       if (matches.length) findNext(1);
     });
     search.onkeydown = event => {
-      if (event.key === "Enter") { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        findNext(event.shiftKey ? -1 : 1);
+      }
     };
-    body.querySelector('[data-source-action="next"]').onclick = () => findNext(1);
-    body.querySelector('[data-source-action="previous"]').onclick = () => findNext(-1);
+    nextBtn.onclick = () => findNext(1);
+    prevBtn.onclick = () => findNext(-1);
     body.querySelector(".file-code").focus({ preventScroll: true });
   } catch (error) {
     if (request === fileLoad && fileDialog.open) {
@@ -1435,6 +1443,18 @@ function fileView(d) {
 }
 
 const logState = { follow: true, lines: [], event: "", limit: 500, visible: [] };
+const LOG_PATTERNS = {
+  Requests: /\b(GET|POST|PUT|DELETE|PATCH)\b/,
+  Scans: /scan|cache|reload/i,
+  Watcher: /watch|restart|generation/i,
+  "Errors / failures": /error|fail|exception|traceback/i,
+};
+
+function logLevel(line) {
+  if (LOG_PATTERNS["Errors / failures"].test(line)) return "error";
+  if (/warn/i.test(line)) return "warning";
+  return "info";
+}
 
 async function renderLogs(force = false) {
   const panel = $('.panel[data-panel="logs"]');
@@ -1483,8 +1503,10 @@ async function renderLogs(force = false) {
       event.preventDefault();
       const items = [...panel.querySelectorAll("[data-log-index]")];
       let index = items.indexOf(item);
-      index = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-        : Math.max(0, Math.min(items.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+      if (event.key === "Home") index = 0;
+      else if (event.key === "End") index = items.length - 1;
+      else if (event.key === "ArrowDown") index = Math.min(items.length - 1, index + 1);
+      else index = Math.max(0, index - 1);
       items.forEach((button, offset) => { button.tabIndex = offset === index ? 0 : -1; });
       items[index].focus();
     };
@@ -1495,17 +1517,25 @@ async function renderLogs(force = false) {
 function paintLogs() {
   const panel = $('.panel[data-panel="logs"]');
   const query = $("#log-filter").value.trim().toLowerCase();
-  const patterns = { Requests: /\b(GET|POST|PUT|DELETE|PATCH)\b/, Scans: /scan|cache|reload/i,
-    Watcher: /watch|restart|generation/i, "Errors / failures": /error|fail|exception|traceback/i };
+  const pattern = LOG_PATTERNS[logState.event];
   const matched = logState.lines.filter(line => (!query || line.toLowerCase().includes(query))
-    && (!patterns[logState.event] || patterns[logState.event].test(line)));
+    && (!pattern || pattern.test(line)));
   logState.visible = matched.slice(-logState.limit);
   $("#log-count").textContent = `${fmt(logState.visible.length)} of ${fmt(matched.length)} matching lines · newest last`;
   const view = panel.querySelector(".log-lines");
   view.innerHTML = logState.visible.map((line, index) => `<button type="button" class="log-line" data-log-index="${index}" tabindex="${index === 0 ? 0 : -1}"
-    data-level="${/error|fail|exception|traceback/i.test(line) ? "error" : /warn/i.test(line) ? "warning" : "info"}"
+    data-level="${logLevel(line)}"
     aria-label="Inspect log entry ${index + 1}">${esc(line)}</button>`).join("") || '<p class="stats-note">No log messages match these filters.</p>';
   if (logState.follow) view.scrollTop = view.scrollHeight;
+}
+
+function lockedVersionCell(item) {
+  if (item.versions.length) {
+    return `<span class="meta-tag">${esc(item.versions.join(", "))}</span>`;
+  }
+  const tone = item.eco.lockfile ? "caution" : "nominal";
+  const label = item.eco.lockfile ? "not in scanned lock" : "no lockfile";
+  return `<span class="badge badge-${tone}">${label}</span>`;
 }
 
 async function renderDeps() {
@@ -1540,8 +1570,7 @@ async function renderDeps() {
         data-scope="${item.scope}" data-missing="${Boolean(item.eco.lockfile && !item.versions.length)}">
         <td><button type="button" class="table-row-trigger" data-package="${index}" aria-label="Inspect ${esc(item.name)}">${esc(item.name)}</button></td>
         <td>${esc(item.eco.name)}</td><td>${esc(item.kind)}</td><td class="wrap">${esc(item.req)}</td>
-        <td>${item.versions.length ? `<span class="meta-tag">${esc(item.versions.join(", "))}</span>`
-          : `<span class="badge badge-${item.eco.lockfile ? "caution" : "nominal"}">${item.eco.lockfile ? "not in scanned lock" : "no lockfile"}</span>`}</td>
+        <td>${lockedVersionCell(item)}</td>
       </tr>`).join("")}</tbody></table>
     </div>
     <p class="stats-note">Lock inventories include up to 500 entries per ecosystem. Lock-only entries are not a dependency graph.</p>
@@ -1554,7 +1583,7 @@ async function renderDeps() {
     { label: "Scope", all: "Declared + locked", options: ["Declared", "Lock only", "Missing lock entry"],
       match: (row, value) => value === "Missing lock entry" ? row.dataset.missing === "true" : row.dataset.scope === value },
   ] });
-  bindSearch($("#deps-filter"), () => {});
+  bindSearch($("#deps-filter"));
   bindRowActivation(table, button => {
     const item = packages[Number(button.dataset.package)];
     const dialog = UI.inspect(item.name, statRows([
@@ -1792,14 +1821,7 @@ spotlightResults.addEventListener("click", e => {
 });
 
 function downloadText(filename, contents, mimeType) {
-  const url = URL.createObjectURL(new Blob([contents], { type: mimeType }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  UI.download(filename, contents, mimeType);
 }
 
 function exportMarkdown() {
@@ -1867,37 +1889,39 @@ document.addEventListener("keydown", e => {
     openSpotlight("commands");
     return;
   }
-  if (isEditingTarget(e.target) && e.target !== spotlightInput) return;
-  if (e.altKey && !e.ctrlKey && !e.metaKey) {
-    if (!e.shiftKey && ["ArrowLeft", "ArrowRight"].includes(e.code)) {
-      const tabs = [...document.querySelectorAll("#tabs button")];
-      if (!tabs.length) return;
+  if (isEditingTarget(e.target)) return;
+  if (!e.altKey || e.ctrlKey || e.metaKey) return;
+  if (!e.shiftKey && ["ArrowLeft", "ArrowRight"].includes(e.code)) {
+    const tabs = [...document.querySelectorAll("#tabs button")];
+    if (!tabs.length) return;
+    e.preventDefault();
+    const index = tabs.findIndex(tab => tab.dataset.tab === state.active);
+    const step = e.code === "ArrowRight" ? 1 : -1;
+    const next = tabs[(index + step + tabs.length) % tabs.length];
+    switchTabFromShortcut(next.dataset.tab);
+  } else if (e.code === "KeyJ" && !e.shiftKey) {
+    e.preventDefault();
+    openSpotlight("jump");
+  } else if (e.code === "KeyT" && e.shiftKey) {
+    e.preventDefault();
+    toggleTheme();
+  } else if (e.code === "KeyM" && e.shiftKey) {
+    e.preventDefault();
+    exportMarkdown();
+  } else if (e.code === "KeyP" && e.shiftKey) {
+    e.preventDefault();
+    window.print();
+  } else if (e.code === "Slash") {
+    e.preventDefault();
+    openShortcuts();
+  } else if (/^Digit[0-9]$/.test(e.code)) {
+    const digit = Number(e.code.slice(-1));
+    if (e.shiftKey && (digit < 1 || digit > 6)) return;
+    const index = e.shiftKey ? digit + 9 : (digit + 9) % 10;
+    const tab = state.tabs[index];
+    if (tab) {
       e.preventDefault();
-      const index = tabs.findIndex(tab => tab.dataset.tab === state.active);
-      const step = e.code === "ArrowRight" ? 1 : -1;
-      const next = tabs[(index + step + tabs.length) % tabs.length];
-      switchTabFromShortcut(next.dataset.tab);
-    } else if (e.code === "KeyJ" && !e.shiftKey) {
-      e.preventDefault();
-      openSpotlight("jump");
-    } else if (e.code === "KeyT" && e.shiftKey) {
-      e.preventDefault();
-      toggleTheme();
-    } else if (e.code === "KeyM" && e.shiftKey) {
-      e.preventDefault();
-      exportMarkdown();
-    } else if (e.code === "KeyP" && e.shiftKey) {
-      e.preventDefault();
-      window.print();
-    } else if (e.code === "Slash") {
-      e.preventDefault();
-      openShortcuts();
-    } else if (/^Digit[0-9]$/.test(e.code)) {
-      const digit = Number(e.code.slice(-1));
-      if (e.shiftKey && (digit < 1 || digit > 6)) return;
-      const index = e.shiftKey ? digit + 9 : (digit + 9) % 10;
-      const tab = state.tabs[index];
-      if (tab) { e.preventDefault(); switchTabFromShortcut(tabKey(tab)); }
+      switchTabFromShortcut(tabKey(tab));
     }
   }
 });

@@ -70,11 +70,9 @@ def scan_files(statusline_dir: Path) -> list[dict]:
 
 
 def get_line_specs(_repo: Path) -> list[dict]:
-    # Active account check
     claude_acct = detect_claude_acct()
     cursor_acct = detect_cursor_acct()
 
-    # Active caches for preview
     claude_cache = read_json(Path.home() / ".claude" / ".usage-cache.json") or {}
     h5 = int(claude_cache.get("five_hour", {}).get("used_percentage") or 15)
     wk = int(claude_cache.get("seven_day", {}).get("used_percentage") or 18)
@@ -83,7 +81,6 @@ def get_line_specs(_repo: Path) -> list[dict]:
     auto_p = int(cursor_cache.get("auto", {}).get("used_percentage") or 0)
     api_p = int(cursor_cache.get("api", {}).get("used_percentage") or 0)
 
-    # Codex config detection
     codex_info = detect_codex_info()
 
     return [
@@ -191,7 +188,7 @@ def detect_claude_acct() -> str:
             if sib.name.endswith((".bak", ".tmp")):
                 continue
             if sib.read_text(encoding="utf-8", errors="replace") == cur:
-                return sib.name.replace(".credentials.json.", "")
+                return sib.name.removeprefix(".credentials.json.")
     except OSError:
         pass
     return ""
@@ -203,9 +200,7 @@ def detect_cursor_acct() -> str:
         if auth.is_symlink():
             target = os.readlink(auth)
             stem = Path(target).name
-            if stem.startswith("auth.json."):
-                return stem.replace("auth.json.", "")
-            return stem
+            return stem.removeprefix("auth.json.")
     except OSError:
         pass
     return ""
@@ -260,9 +255,9 @@ def first_doc(path: Path) -> str:
         return ""
     if path.suffix == ".py":
         try:
-            tree = ast.parse(text)
-            if tree and ast.get_docstring(tree):
-                return collapse(ast.get_docstring(tree).splitlines()[0])
+            doc = ast.get_docstring(ast.parse(text))
+            if doc:
+                return collapse(doc.splitlines()[0])
         except SyntaxError:
             pass
     for line in text.splitlines():
@@ -280,52 +275,61 @@ def collapse(s: str) -> str:
 
 
 def pct_span(pct: int, label: str) -> str:
-    cls = "term-green" if pct < 50 else ("term-yellow" if pct < 80 else "term-red")
+    if pct < 50:
+        cls = "term-green"
+    elif pct < 80:
+        cls = "term-yellow"
+    else:
+        cls = "term-red"
     return f'<span class="term-dim">{label} </span><span class="{cls}">{pct}%</span>'
 
 
+def _preview_line(*segments: str) -> str:
+    return '<span class="term-sep"> · </span>'.join(segments)
+
+
 def render_preview_claude(model: str, effort: str, acct: str, ctx: int, h5: int, wk: int) -> str:
-    return (
-        f'<span class="term-model">{esc(model)}</span>'
-        f'<span class="term-sep"> · </span><span class="term-dim">{esc(effort)}</span>'
-        f'<span class="term-sep"> · </span><span class="term-tag">{esc(acct)}</span>'
-        f'<span class="term-sep"> · </span>{pct_span(ctx, "ctx")}'
-        f'<span class="term-sep"> · </span>{pct_span(h5, "5h")}'
-        f'<span class="term-sep"> · </span>{pct_span(wk, "wk")}'
+    return _preview_line(
+        f'<span class="term-model">{esc(model)}</span>',
+        f'<span class="term-dim">{esc(effort)}</span>',
+        f'<span class="term-tag">{esc(acct)}</span>',
+        pct_span(ctx, "ctx"),
+        pct_span(h5, "5h"),
+        pct_span(wk, "wk"),
     )
 
 
 def render_preview_occ(model: str, tag: str, acct: str, ctx: int, h5: int, wk: int, mo: int) -> str:
-    return (
-        f'<span class="term-model">{esc(model)}</span>'
-        f'<span class="term-sep"> · </span><span class="term-dim">{esc(tag)}</span>'
-        f'<span class="term-sep"> · </span><span class="term-tag">{esc(acct)}</span>'
-        f'<span class="term-sep"> · </span>{pct_span(ctx, "ctx")}'
-        f'<span class="term-sep"> · </span>{pct_span(h5, "5h")}'
-        f'<span class="term-sep"> · </span>{pct_span(wk, "wk")}'
-        f'<span class="term-sep"> · </span>{pct_span(mo, "mo")}'
+    return _preview_line(
+        f'<span class="term-model">{esc(model)}</span>',
+        f'<span class="term-dim">{esc(tag)}</span>',
+        f'<span class="term-tag">{esc(acct)}</span>',
+        pct_span(ctx, "ctx"),
+        pct_span(h5, "5h"),
+        pct_span(wk, "wk"),
+        pct_span(mo, "mo"),
     )
 
 
 def render_preview_cursor(model: str, effort: str, acct: str, ctx: int, auto: int, api: int) -> str:
-    return (
-        f'<span class="term-model">{esc(model)}</span>'
-        f'<span class="term-sep"> · </span><span class="term-dim">{esc(effort)}</span>'
-        f'<span class="term-sep"> · </span><span class="term-tag">{esc(acct)}</span>'
-        f'<span class="term-sep"> · </span>{pct_span(ctx, "ctx")}'
-        f'<span class="term-sep"> · </span>{pct_span(auto, "auto")}'
-        f'<span class="term-sep"> · </span>{pct_span(api, "api")}'
+    return _preview_line(
+        f'<span class="term-model">{esc(model)}</span>',
+        f'<span class="term-dim">{esc(effort)}</span>',
+        f'<span class="term-tag">{esc(acct)}</span>',
+        pct_span(ctx, "ctx"),
+        pct_span(auto, "auto"),
+        pct_span(api, "api"),
     )
 
 
 def render_preview_codex(model: str, effort: str, ctx: int, h5: int, wk: int = 18) -> str:
     effort_part = f" ({esc(effort)})" if effort else ""
-    return (
-        f'<span class="term-model">{esc(model)}{effort_part}</span>'
-        f'<span class="term-sep"> · </span>{pct_span(ctx, "context")}'
-        f'<span class="term-sep"> · </span><span class="term-dim">[1/3]</span>'
-        f'<span class="term-sep"> · </span>{pct_span(h5, "5h")}'
-        f'<span class="term-sep"> · </span>{pct_span(wk, "wk")}'
+    return _preview_line(
+        f'<span class="term-model">{esc(model)}{effort_part}</span>',
+        pct_span(ctx, "context"),
+        '<span class="term-dim">[1/3]</span>',
+        pct_span(h5, "5h"),
+        pct_span(wk, "wk"),
     )
 
 
@@ -340,23 +344,23 @@ def render(data: dict) -> str:
         f"""
         <div class="terminal-box" data-statusline-item>
           <div class="terminal-box-header">
-            <span class="terminal-title">{esc(l["name"])} <span class="meta-tag">{esc(l["mode"])}</span></span>
-            <span class="meta-tag">{esc(l["dest"])}</span>
+            <span class="terminal-title">{esc(line["name"])} <span class="meta-tag">{esc(line["mode"])}</span></span>
+            <span class="meta-tag">{esc(line["dest"])}</span>
           </div>
-          <div class="terminal-line">{l["preview_html"]}</div>
+          <div class="terminal-line">{line["preview_html"]}</div>
         </div>
         """
-        for l in data["lines"])
+        for line in data["lines"])
 
     lines_rows = "".join(
         f"""<tr>
-          <td class="wrap"><strong>{esc(l["name"])}</strong></td>
-          <td class="wrap"><span class="meta-tag">{esc(l["mode"])}</span></td>
-          <td class="wrap"><code>{esc(l["format"])}</code></td>
-          <td class="wrap"><span class="meta-tag">{esc(l["wiring"])}</span></td>
-          <td class="wrap">{esc(l["summary"])}</td>
+          <td class="wrap"><strong>{esc(line["name"])}</strong></td>
+          <td class="wrap"><span class="meta-tag">{esc(line["mode"])}</span></td>
+          <td class="wrap"><code>{esc(line["format"])}</code></td>
+          <td class="wrap"><span class="meta-tag">{esc(line["wiring"])}</span></td>
+          <td class="wrap">{esc(line["summary"])}</td>
         </tr>"""
-        for l in data["lines"])
+        for line in data["lines"])
 
     files_rows = "".join(
         f"""<tr>

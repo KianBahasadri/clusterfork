@@ -4,6 +4,12 @@
 window.CodeviewHistoryChart = (() => {
   let dispose = () => {};
   let saved = null;
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  function axisAnchor(tick, ticks) {
+    if (tick === 0) return "start";
+    if (tick === ticks) return "end";
+    return "middle";
+  }
 
   return function (wrap, commits, helpers) {
     dispose();
@@ -134,37 +140,60 @@ window.CodeviewHistoryChart = (() => {
       }
 
       function inspect(index, announce = false) {
-        view.cursor = Math.max(view.start, Math.min(view.end, index));
+        view.cursor = clamp(index, view.start, view.end);
         const commit = commits[view.cursor];
         if (!isPreview) sampleStatus();
-        if (!scale || !Number.isFinite(commit.total)) { hide(); return; }
+        if (!scale || !Number.isFinite(commit.total)) {
+          hide();
+          return;
+        }
         inspecting = true;
-        const x = scale.x(view.cursor), y = scale.y(commit.total);
-        const line = surface.querySelector(".chart-crosshair"), point = surface.querySelector(".chart-cursor-point");
-        line.removeAttribute("hidden"); line.setAttribute("x1", x); line.setAttribute("x2", x);
-        point.removeAttribute("hidden"); point.setAttribute("cx", x); point.setAttribute("cy", y);
+        const x = scale.x(view.cursor);
+        const y = scale.y(commit.total);
+        const line = surface.querySelector(".chart-crosshair");
+        const point = surface.querySelector(".chart-cursor-point");
+        line.removeAttribute("hidden");
+        line.setAttribute("x1", x);
+        line.setAttribute("x2", x);
+        point.removeAttribute("hidden");
+        point.setAttribute("cx", x);
+        point.setAttribute("cy", y);
         tip.innerHTML = `<time datetime="${esc(iso(commit))}">${esc(timeLabel(commit))}</time>
           <dl><dt>Commit</dt><dd>${esc(commit.sha.slice(0, 7))}</dd><dt>Cumulative lines</dt><dd>${fmt(commit.total)} lines</dd><dt>Change</dt><dd>${fmt(commit.delta)} lines</dd></dl>`;
         tip.hidden = false;
-        tip.style.left = `${Math.max(0, Math.min(scale.width - tip.offsetWidth, x + 12))}px`;
-        tip.style.top = `${Math.max(0, Math.min(scale.height - tip.offsetHeight, y - tip.offsetHeight - 8))}px`;
+        tip.style.left = `${clamp(x + 12, 0, scale.width - tip.offsetWidth)}px`;
+        tip.style.top = `${clamp(y - tip.offsetHeight - 8, 0, scale.height - tip.offsetHeight)}px`;
         if (announce) live.textContent = `${timeLabel(commit)}, ${commit.sha.slice(0, 7)}, ${fmt(commit.total)} cumulative lines`;
       }
 
       function draw() {
-        const width = surface.clientWidth, height = surface.clientHeight;
+        const width = surface.clientWidth;
+        const height = surface.clientHeight;
         if (!width || !height) return;
         const values = commits.slice(view.start, view.end + 1).map(c => c.total).filter(Number.isFinite);
-        if (!values.length) { surface.innerHTML = '<span class="history-context">No line measurements in this range</span>'; scale = null; hide(); return; }
+        if (!values.length) {
+          surface.innerHTML = '<span class="history-context">No line measurements in this range</span>';
+          scale = null;
+          hide();
+          return;
+        }
         let low = view.scale === "zero" ? Math.min(0, ...values) : Math.min(...values);
         let high = Math.max(...values, view.target ?? -Infinity);
         if (view.target !== null) low = Math.min(low, view.target);
         if (high === low) high = low + 1;
         const labelWidth = Math.max(...[low, high].map(value => `${fmt(Math.round(value))} lines`.length * 6.7));
-        const left = Math.max(64, labelWidth + 8), right = 12, top = 12, bottom = 32;
-        const iw = Math.max(1, width - left - right), ih = Math.max(1, height - top - bottom);
-        scale = { width, height, x: i => left + (view.end === view.start ? iw / 2 : (i - view.start) / (view.end - view.start) * iw),
-          y: value => top + (high - value) / (high - low) * ih };
+        const left = Math.max(64, labelWidth + 8);
+        const right = 12;
+        const top = 12;
+        const bottom = 32;
+        const iw = Math.max(1, width - left - right);
+        const ih = Math.max(1, height - top - bottom);
+        scale = {
+          width,
+          height,
+          x: i => left + (view.end === view.start ? iw / 2 : (i - view.start) / (view.end - view.start) * iw),
+          y: value => top + (high - value) / (high - low) * ih,
+        };
         let svg = `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-hidden="true" focusable="false">`;
         for (let tick = 0; tick <= 4; tick++) {
           const y = top + ih * tick / 4;
@@ -175,54 +204,92 @@ window.CodeviewHistoryChart = (() => {
         function flush() {
           if (!segment.length) return;
           const points = segment.map(i => `${scale.x(i)},${scale.y(commits[i].total)}`).join(" ");
-          if (view.style === "area") svg += `<polygon class="chart-area" points="${scale.x(segment[0])},${scale.y(low)} ${points} ${scale.x(segment.at(-1))},${scale.y(low)}"></polygon>`;
+          if (view.style === "area") {
+            svg += `<polygon class="chart-area" points="${scale.x(segment[0])},${scale.y(low)} ${points} ${scale.x(segment.at(-1))},${scale.y(low)}"></polygon>`;
+          }
           svg += `<polyline class="chart-series" points="${points}"></polyline>`;
-          if (view.points || segment.length === 1) segment.forEach(i => { svg += `<circle class="chart-point" r="3" cx="${scale.x(i)}" cy="${scale.y(commits[i].total)}"></circle>`; });
+          if (view.points || segment.length === 1) {
+            segment.forEach(i => {
+              svg += `<circle class="chart-point" r="3" cx="${scale.x(i)}" cy="${scale.y(commits[i].total)}"></circle>`;
+            });
+          }
           segment = [];
         }
         for (let i = view.start; i <= view.end; i++) {
-          if (Number.isFinite(commits[i].total)) segment.push(i); else flush();
+          if (Number.isFinite(commits[i].total)) segment.push(i);
+          else flush();
         }
         flush();
-        const ticks = Math.max(1, Math.min(5, Math.floor(iw / 100)));
+        const ticks = clamp(Math.floor(iw / 100), 1, 5);
         for (let tick = 0; tick <= ticks; tick++) {
           const i = Math.round(view.start + (view.end - view.start) * tick / ticks);
           if (view.start === view.end && tick > 0) break;
-          svg += `<text class="chart-axis-text" x="${scale.x(i)}" y="${height - 8}" text-anchor="${tick === 0 ? "start" : tick === ticks ? "end" : "middle"}">${esc(fmtDate(iso(commits[i])).split(" ").slice(0, 2).join(" "))}</text>`;
+          const label = fmtDate(iso(commits[i])).split(" ").slice(0, 2).join(" ");
+          svg += `<text class="chart-axis-text" x="${scale.x(i)}" y="${height - 8}" text-anchor="${axisAnchor(tick, ticks)}">${esc(label)}</text>`;
         }
-        if (view.target !== null) svg += `<line class="history-target-line" x1="${left}" x2="${width - right}" y1="${scale.y(view.target)}" y2="${scale.y(view.target)}"></line>`;
+        if (view.target !== null) {
+          svg += `<line class="history-target-line" x1="${left}" x2="${width - right}" y1="${scale.y(view.target)}" y2="${scale.y(view.target)}"></line>`;
+        }
         surface.innerHTML = svg + `<line class="chart-crosshair" hidden x1="0" x2="0" y1="${top}" y2="${height - bottom}"></line><circle class="chart-point chart-cursor-point" hidden r="4"></circle></svg>`;
         if (inspecting || view.pinned || document.activeElement === surface) inspect(view.cursor);
       }
 
       function indexAt(event) {
-        if (!scale || !event.detail && event.type === "click") return view.cursor;
+        if (!scale || (!event.detail && event.type === "click")) return view.cursor;
         const rect = surface.getBoundingClientRect();
         const span = scale.x(view.end) - scale.x(view.start);
         return span ? Math.round(view.start + (event.clientX - rect.left - scale.x(view.start)) / span * (view.end - view.start)) : view.start;
       }
-      listen(surface, "mousemove", event => { hovering = true; if (!view.pinned) inspect(indexAt(event)); });
-      listen(surface, "mouseleave", () => { hovering = false; hide(); });
+      listen(surface, "mousemove", event => {
+        hovering = true;
+        if (!view.pinned) inspect(indexAt(event));
+      });
+      listen(surface, "mouseleave", () => {
+        hovering = false;
+        hide();
+      });
       listen(surface, "focus", () => inspect(view.cursor, true));
       listen(surface, "blur", hide);
       listen(surface, "click", event => {
         inspect(indexAt(event));
-        if (isPreview) open(view.cursor);
-        else { view.pinned = !view.pinned; sampleStatus(); }
+        if (isPreview) {
+          open(view.cursor);
+        } else {
+          view.pinned = !view.pinned;
+          sampleStatus();
+        }
       });
       listen(surface, "keydown", event => {
         if (event.altKey || event.ctrlKey || event.metaKey) return;
-        let index = view.cursor;
-        if (!isPreview && event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) { event.preventDefault(); pan(event.key === "ArrowLeft" ? -1 : 1); return; }
-        if (!isPreview && ["+", "=", "-"].includes(event.key)) { event.preventDefault(); zoom(event.key === "-" ? 2 : 0.5); return; }
-        if (!isPreview && ["Enter", " "].includes(event.key)) { event.preventDefault(); view.pinned = !view.pinned; inspect(index, true); return; }
+        if (!isPreview) {
+          if (event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+            event.preventDefault();
+            pan(event.key === "ArrowLeft" ? -1 : 1);
+            return;
+          }
+          if (["+", "=", "-"].includes(event.key)) {
+            event.preventDefault();
+            zoom(event.key === "-" ? 2 : 0.5);
+            return;
+          }
+          if (["Enter", " "].includes(event.key)) {
+            event.preventDefault();
+            view.pinned = !view.pinned;
+            inspect(view.cursor, true);
+            return;
+          }
+        }
         if (event.shiftKey) return;
-        if (event.key === "ArrowLeft") index--;
-        else if (event.key === "ArrowRight") index++;
-        else if (event.key === "Home") index = view.start;
-        else if (event.key === "End") index = view.end;
-        else return;
-        event.preventDefault(); inspect(index, true);
+        let index = view.cursor;
+        switch (event.key) {
+          case "ArrowLeft": index--; break;
+          case "ArrowRight": index++; break;
+          case "Home": index = view.start; break;
+          case "End": index = view.end; break;
+          default: return;
+        }
+        event.preventDefault();
+        inspect(index, true);
       });
       const observer = new ResizeObserver(draw);
       observer.observe(surface);
@@ -260,36 +327,50 @@ window.CodeviewHistoryChart = (() => {
         <td class="num" data-sort-value="${c.delta ?? ""}">${fmt(c.delta)}</td><td class="num" data-sort-value="${c.total ?? ""}">${fmt(c.total)}</td></tr>`).join("");
       sorting.refresh();
       const values = rows.map(c => c.total).filter(Number.isFinite);
-      const stats = [["Mean cumulative lines", values.length ? `${fmt(Math.round(values.reduce((a, b) => a + b, 0) / values.length))} lines` : "—"],
-        ["Peak cumulative lines", values.length ? `${fmt(Math.max(...values))} lines` : "—"],
-        ["Net line change", Number.isFinite(rows[0].total) && Number.isFinite(rows.at(-1).total) ? `${fmt(rows.at(-1).total - rows[0].total)} lines` : "—"], ["Commits", fmt(count)]];
+      const mean = values.length
+        ? `${fmt(Math.round(values.reduce((a, b) => a + b, 0) / values.length))} lines`
+        : "—";
+      const peak = values.length ? `${fmt(Math.max(...values))} lines` : "—";
+      const net = Number.isFinite(rows[0].total) && Number.isFinite(rows.at(-1).total)
+        ? `${fmt(rows.at(-1).total - rows[0].total)} lines`
+        : "—";
+      const stats = [
+        ["Mean cumulative lines", mean],
+        ["Peak cumulative lines", peak],
+        ["Net line change", net],
+        ["Commits", fmt(count)],
+      ];
       $(".history-stats").innerHTML = stats.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("");
       $(".history-status").textContent = `${fmt(count)} commits · ${fmtDate(iso(rows[0]))} – ${fmtDate(iso(rows.at(-1)))} UTC`;
-      sampleStatus(); detail.draw();
+      sampleStatus();
+      detail.draw();
     }
 
     function setRange(start, end) {
-      state.start = Math.max(0, Math.min(last, start));
-      state.end = Math.max(state.start, Math.min(last, end));
+      state.start = clamp(start, 0, last);
+      state.end = clamp(end, state.start, last);
       if (state.cursor < state.start || state.cursor > state.end) {
-        state.cursor = Math.max(state.start, Math.min(state.end, state.cursor)); state.pinned = false;
+        state.cursor = clamp(state.cursor, state.start, state.end);
+        state.pinned = false;
       }
       render();
     }
     function zoom(factor) {
-      const span = Math.min(last, Math.max(1, Math.round((state.end - state.start) * factor)));
-      const start = Math.max(0, Math.min(last - span, state.cursor - Math.floor(span / 2)));
+      const span = clamp(Math.round((state.end - state.start) * factor), 1, last);
+      const start = clamp(state.cursor - Math.floor(span / 2), 0, last - span);
       setRange(start, start + span);
     }
     function pan(direction) {
       const span = state.end - state.start;
-      const start = Math.max(0, Math.min(last - span, state.start + direction * Math.max(1, Math.round(span / 2))));
+      const step = Math.max(1, Math.round(span / 2));
+      const start = clamp(state.start + direction * step, 0, last - span);
       setRange(start, start + span);
     }
     function selectView(tab) {
       dialog.querySelectorAll('[role="tab"]').forEach(candidate => {
         const active = candidate === tab;
-        candidate.setAttribute("aria-selected", String(active)); candidate.tabIndex = active ? 0 : -1;
+        candidate.setAttribute("aria-selected", String(active));
+        candidate.tabIndex = active ? 0 : -1;
         $(`#${candidate.getAttribute("aria-controls")}`).hidden = !active;
       });
       $(".history-options").hidden = tab.id === "historyDataTab";
@@ -297,14 +378,17 @@ window.CodeviewHistoryChart = (() => {
       detail.draw();
     }
     function open(index) {
-      state.cursor = index; state.pinned = false;
+      state.cursor = index;
+      state.pinned = false;
       if (index < state.start || index > state.end) {
         const span = state.end - state.start;
-        state.start = Math.max(0, Math.min(last - span, index - Math.floor(span / 2)));
+        state.start = clamp(index - Math.floor(span / 2), 0, last - span);
         state.end = state.start + span;
       }
       preview.hide();
-      dialog.showModal(); selectView($("#historyPlotTab")); render();
+      dialog.showModal();
+      selectView($("#historyPlotTab"));
+      render();
       $(".history-detail .chart-surface").focus({ preventScroll: true });
     }
 
@@ -317,61 +401,115 @@ window.CodeviewHistoryChart = (() => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
         const tabs = [...dialog.querySelectorAll('[role="tab"]')];
-        const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[1] : tabs[1 - tabs.indexOf(tab)];
-        selectView(next); next.focus();
+        let next;
+        if (event.key === "Home") next = tabs[0];
+        else if (event.key === "End") next = tabs[1];
+        else next = tabs[1 - tabs.indexOf(tab)];
+        selectView(next);
+        next.focus();
       });
     }
     const actions = {
-      close: () => dialog.close(), full: () => setRange(0, last),
-      recent50: () => setRange(Math.max(0, last - 49), last), recent10: () => setRange(Math.max(0, last - 9), last),
-      earlier: () => pan(-1), later: () => pan(1), zoomIn: () => zoom(0.5), zoomOut: () => zoom(2),
-      unpin: () => { detail.unpin(); sampleStatus(); $(".history-detail .chart-surface").focus({ preventScroll: true }); },
+      close: () => dialog.close(),
+      full: () => setRange(0, last),
+      recent50: () => setRange(Math.max(0, last - 49), last),
+      recent10: () => setRange(Math.max(0, last - 9), last),
+      earlier: () => pan(-1),
+      later: () => pan(1),
+      zoomIn: () => zoom(0.5),
+      zoomOut: () => zoom(2),
+      unpin: () => {
+        detail.unpin();
+        sampleStatus();
+        $(".history-detail .chart-surface").focus({ preventScroll: true });
+      },
       reset: () => {
         Object.assign(state, defaults());
-        for (const name of ["style", "scale"]) dialog.querySelectorAll(`[name="history-${name}"]`).forEach(control => { control.checked = control.value === state[name]; });
+        for (const name of ["style", "scale"]) {
+          dialog.querySelectorAll(`[name="history-${name}"]`).forEach(control => {
+            control.checked = control.value === state[name];
+          });
+        }
         for (const name of ["grid", "points"]) input(name).checked = state[name];
-        input("target").checked = false; $("#history-target-value").disabled = true;
-        $("#history-target-value").removeAttribute("aria-invalid"); $("#historyTargetError").hidden = true;
-        sorting.reset(); render();
+        const targetField = $("#history-target-value");
+        input("target").checked = false;
+        targetField.disabled = true;
+        targetField.removeAttribute("aria-invalid");
+        $("#historyTargetError").hidden = true;
+        sorting.reset();
+        render();
       },
       export: () => {
         const all = input("exportAll").checked;
-        const indices = all ? commits.map((_, i) => i) : [...table.querySelectorAll("tbody tr")].map(row => Number(row.dataset.sampleIndex));
-        const rows = indices.map(i => commits[i]);
+        const rows = all
+          ? commits
+          : [...table.querySelectorAll("tbody tr")].map(row => commits[Number(row.dataset.sampleIndex)]);
         const csvCell = value => `"${String(value ?? "").replace(/"/g, '""')}"`;
-        const csv = [["time_utc", "commit", "subject", "change_lines", "cumulative_lines"], ...rows.map(c => [iso(c), c.sha, c.subject, c.delta, c.total])].map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
-        const first = commits[all ? 0 : state.start], end = commits[all ? last : state.end];
+        const csv = [
+          ["time_utc", "commit", "subject", "change_lines", "cumulative_lines"],
+          ...rows.map(c => [iso(c), c.sha, c.subject, c.delta, c.total]),
+        ].map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+        const first = commits[all ? 0 : state.start];
+        const end = commits[all ? last : state.end];
         downloadText(`history-${iso(first).replace(/[:.]/g, "-")}-${iso(end).replace(/[:.]/g, "-")}.csv`, csv, "text/csv;charset=utf-8");
         $(".history-status").textContent = `Exported ${fmt(rows.length)} commits as CSV`;
       },
     };
     for (const [name, handler] of Object.entries(actions)) listen(action(name), "click", handler);
     for (const edge of ["start", "end"]) {
-      listen($(`#history-${edge}`), "input", event => setRange(edge === "start" ? Number(event.target.value) : state.start, edge === "end" ? Number(event.target.value) : state.end));
+      listen($(`#history-${edge}`), "input", event => {
+        const value = Number(event.target.value);
+        setRange(edge === "start" ? value : state.start, edge === "end" ? value : state.end);
+      });
       listen($(`#history-${edge}-number`), "change", event => {
-        const field = event.target, value = field.valueAsNumber;
+        const field = event.target;
+        const value = field.valueAsNumber;
         if (!Number.isInteger(value) || value < Number(field.min) || value > Number(field.max)) {
           field.setAttribute("aria-invalid", "true");
           $("#historyRangeError").textContent = `Enter a commit number from ${field.min} to ${field.max}`;
-          $("#historyRangeError").hidden = false; return;
+          $("#historyRangeError").hidden = false;
+          return;
         }
         setRange(edge === "start" ? value - 1 : state.start, edge === "end" ? value - 1 : state.end);
       });
     }
-    for (const name of ["style", "scale"]) dialog.querySelectorAll(`[name="history-${name}"]`).forEach(control => listen(control, "change", () => { state[name] = control.value; detail.draw(); }));
-    for (const name of ["grid", "points"]) listen(input(name), "change", () => { state[name] = input(name).checked; detail.draw(); });
+    for (const name of ["style", "scale"]) {
+      dialog.querySelectorAll(`[name="history-${name}"]`).forEach(control => {
+        listen(control, "change", () => {
+          state[name] = control.value;
+          detail.draw();
+        });
+      });
+    }
+    for (const name of ["grid", "points"]) {
+      listen(input(name), "change", () => {
+        state[name] = input(name).checked;
+        detail.draw();
+      });
+    }
     function targetChanged() {
-      const field = $("#history-target-value"), enabled = input("target").checked;
+      const field = $("#history-target-value");
+      const enabled = input("target").checked;
       field.disabled = !enabled;
       const valid = Number.isSafeInteger(field.valueAsNumber) && field.valueAsNumber >= 0;
-      field.setAttribute("aria-invalid", String(enabled && !valid)); $("#historyTargetError").hidden = !enabled || valid;
-      state.target = enabled && valid ? field.valueAsNumber : null; detail.draw();
+      field.setAttribute("aria-invalid", String(enabled && !valid));
+      $("#historyTargetError").hidden = !enabled || valid;
+      state.target = enabled && valid ? field.valueAsNumber : null;
+      detail.draw();
     }
     listen(input("target"), "change", targetChanged);
     listen($("#history-target-value"), "input", targetChanged);
-    listen(input("exportAll"), "change", () => { action("export").textContent = input("exportAll").checked ? "Export full CSV" : "Export range CSV"; });
+    listen(input("exportAll"), "change", () => {
+      action("export").textContent = input("exportAll").checked ? "Export full CSV" : "Export range CSV";
+    });
     listen(dialog, "click", event => { if (event.target === dialog) dialog.close(); });
-    listen(dialog, "close", () => { detail.unpin(); previewSurface.focus({ preventScroll: true }); });
-    dispose = () => { abort.abort(); dialog.remove(); };
+    listen(dialog, "close", () => {
+      detail.unpin();
+      previewSurface.focus({ preventScroll: true });
+    });
+    dispose = () => {
+      abort.abort();
+      dialog.remove();
+    };
   };
 })();

@@ -57,6 +57,18 @@ def field(label: str, value: str) -> None:
 
 # --------------------------------------------------------------- argparse --
 
+def _add_start_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--port", type=int, help=START_FLAGS_HELP["port"])
+    parser.add_argument("--max-commits", type=int, dest="max_commits",
+                        default=1000, help=START_FLAGS_HELP["max_commits"])
+    parser.add_argument("--reindex", action="store_true",
+                        help=START_FLAGS_HELP["reindex"])
+    parser.add_argument("--no-watch", action="store_true", dest="no_watch",
+                        help=START_FLAGS_HELP["no_watch"])
+    parser.add_argument("--no-open", action="store_true", dest="no_open",
+                        help=START_FLAGS_HELP["no_open"])
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codeview",
@@ -69,28 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser("start",
                              help="start the dashboard daemon (default command)")
-    p_start.add_argument("--port", type=int, help=START_FLAGS_HELP["port"])
-    p_start.add_argument("--max-commits", type=int, dest="max_commits",
-                         default=1000, help=START_FLAGS_HELP["max_commits"])
-    p_start.add_argument("--reindex", action="store_true",
-                         help=START_FLAGS_HELP["reindex"])
-    p_start.add_argument("--no-watch", action="store_true", dest="no_watch",
-                         help=START_FLAGS_HELP["no_watch"])
-    p_start.add_argument("--no-open", action="store_true", dest="no_open",
-                         help=START_FLAGS_HELP["no_open"])
+    _add_start_flags(p_start)
 
     sub.add_parser("stop", help="stop the running daemon")
 
     p_restart = sub.add_parser("restart", help="stop, then start again")
-    p_restart.add_argument("--port", type=int, help=START_FLAGS_HELP["port"])
-    p_restart.add_argument("--max-commits", type=int, dest="max_commits",
-                           default=1000, help=START_FLAGS_HELP["max_commits"])
-    p_restart.add_argument("--reindex", action="store_true",
-                           help=START_FLAGS_HELP["reindex"])
-    p_restart.add_argument("--no-watch", action="store_true", dest="no_watch",
-                           help=START_FLAGS_HELP["no_watch"])
-    p_restart.add_argument("--no-open", action="store_true", dest="no_open",
-                           help=START_FLAGS_HELP["no_open"])
+    _add_start_flags(p_restart)
 
     sub.add_parser("reload", help="force a full rescan (does not restart)")
 
@@ -235,23 +231,20 @@ def cmd_status(repo: Path, scan, default_port) -> int:
     info = read_daemon(repo)
     port = (info or {}).get("port") or default_port(repo)
 
-    if info and not pid_alive(info["pid"]):
-        # Stale bookkeeping: server died without cleanup (kill -9, reboot).
-        print(f"  ✗  codeview is not running (stale daemon file, "
-              f"pid {info['pid']} is gone)")
-        daemon_path(repo).unlink(missing_ok=True)
-        return 1
-
-    if info and pid_alive(info["pid"]) and not port_alive(port):
-        field_line = (f"pid {info['pid']} alive but port {port} is not "
-                      f"answering (still booting, or hung)")
-        print("  ✗  codeview is not serving")
-        field("repo", str(repo))
-        field("pid", str(info["pid"]))
-        field("note", field_line)
-        return 1
-
-    if info and pid_alive(info["pid"]):
+    if info:
+        if not pid_alive(info["pid"]):
+            # Stale bookkeeping: server died without cleanup (kill -9, reboot).
+            print(f"  ✗  codeview is not running (stale daemon file, "
+                  f"pid {info['pid']} is gone)")
+            daemon_path(repo).unlink(missing_ok=True)
+            return 1
+        if not port_alive(port):
+            print("  ✗  codeview is not serving")
+            field("repo", str(repo))
+            field("pid", str(info["pid"]))
+            field("note", f"pid {info['pid']} alive but port {port} is not "
+                          f"answering (still booting, or hung)")
+            return 1
         _print_running(repo, info)
         return 0
 
@@ -294,9 +287,8 @@ def _print_running(repo: Path, info: dict) -> None:
         watch = info.get("watch")
         field("watch", "on (auto-rescan on HEAD/dirty/module changes)"
               if watch else "off (--no-watch)")
-        mods = summary.get("modules") or []
-        names = ", ".join(m["name"] for m in mods if m.get("ok")) or "none"
-        field("modules", f"{sum(1 for m in mods if m.get('ok'))}  ({names})")
+        ok_mods = [m["name"] for m in (summary.get("modules") or []) if m.get("ok")]
+        field("modules", f"{len(ok_mods)}  ({', '.join(ok_mods) or 'none'})")
         gen = http_get_json(port, "/api/gen")
         rescanned = (gen or {}).get("rescanned_at")
         if rescanned:
@@ -344,13 +336,13 @@ def cmd_start(repo: Path, scan, default_port, args, server_py: Path) -> int:
     if args.no_watch:
         server_args.append("--no-watch")
 
-    log = open(daemon_path(repo).with_name("daemon.log"), "ab")
     env = os.environ.copy()
     env["CODEVIEW_STRICT_PORT"] = "1"
-    subprocess.Popen(
-        [sys.executable, str(server_py), *server_args],
-        stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
-        start_new_session=True)
+    with open(daemon_path(repo).with_name("daemon.log"), "ab") as log:
+        subprocess.Popen(
+            [sys.executable, str(server_py), *server_args],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+            start_new_session=True)
 
     if not _wait_until(lambda: port_alive(port), BOOT_TIMEOUT):
         fail(f"server did not answer within {BOOT_TIMEOUT:.0f}s",
@@ -370,11 +362,9 @@ def cmd_start(repo: Path, scan, default_port, args, server_py: Path) -> int:
     return 0
 
 
-def _wait_until(pred, timeout: float, abort=None) -> bool:
+def _wait_until(pred, timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if abort and abort():
-            return False
         if pred():
             return True
         time.sleep(0.25)
@@ -444,12 +434,8 @@ def cmd_open(repo: Path, default_port) -> int:
     port = (info or {}).get("port") or default_port(repo)
     if not (info or port_alive(port)):
         fail("not running", "start it with: codeview start")
-    url = f"http://127.0.0.1:{port}/"
-    try:
-        webbrowser.open(url)
-    except Exception:  # noqa: BLE001
-        pass
-    ok(f"opened {url} in your browser")
+    _maybe_open(port, no_open=False)
+    ok(f"opened http://127.0.0.1:{port}/ in your browser")
     return 0
 
 
@@ -476,19 +462,18 @@ def main(argv=None) -> int:
     if root is None:
         fail("not inside a git repository", "cd into a repo and retry.")
 
+    server_py = cf_dir / "scripts" / "codeview" / "server.py"
     if args.command == "status":
         return cmd_status(root, scan, default_port)
     if args.command == "start":
-        return cmd_start(root, scan, default_port, args, cf_dir
-                         / "scripts" / "codeview" / "server.py")
+        return cmd_start(root, scan, default_port, args, server_py)
     if args.command == "stop":
         return cmd_stop(root, default_port)
     if args.command == "restart":
         stop_rc = cmd_stop(root, default_port)
         if stop_rc != 0:
             return stop_rc
-        return cmd_start(root, scan, default_port, args, cf_dir
-                         / "scripts" / "codeview" / "server.py")
+        return cmd_start(root, scan, default_port, args, server_py)
     if args.command == "reload":
         return cmd_reload(root)
     if args.command == "open":

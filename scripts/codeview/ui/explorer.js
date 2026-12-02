@@ -13,20 +13,29 @@ window.CodeviewUI = (() => {
     search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.34-4.34"/>',
   };
   const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${paths[name]}</svg>`;
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const headerText = cell => cell.querySelector(".sort-th-btn > span")?.textContent || cell.textContent.trim();
   let serial = 0;
   let activePopup = null;
 
+  function viewportBounds() {
+    const viewport = window.visualViewport;
+    return {
+      left: viewport?.offsetLeft || 0,
+      top: viewport?.offsetTop || 0,
+      width: viewport?.width || innerWidth,
+      height: viewport?.height || innerHeight,
+    };
+  }
+
   function position(popup, trigger) {
     const bounds = trigger.getBoundingClientRect();
-    const viewport = window.visualViewport;
-    const left = viewport?.offsetLeft || 0;
-    const top = viewport?.offsetTop || 0;
-    const width = viewport?.width || innerWidth;
-    const height = viewport?.height || innerHeight;
+    const { left, top, width, height } = viewportBounds();
     popup.style.width = `${Math.min(bounds.width, width - 24)}px`;
-    popup.style.left = `${Math.max(left + 12, Math.min(bounds.left, left + width - popup.offsetWidth - 12))}px`;
-    popup.style.top = `${bounds.bottom + 6 + popup.offsetHeight <= top + height - 12
-      ? bounds.bottom + 6 : Math.max(top + 12, bounds.top - popup.offsetHeight - 6)}px`;
+    popup.style.left = `${clamp(bounds.left, left + 12, left + width - popup.offsetWidth - 12)}px`;
+    const below = bounds.bottom + 6;
+    const fitsBelow = below + popup.offsetHeight <= top + height - 12;
+    popup.style.top = `${fitsBelow ? below : Math.max(top + 12, bounds.top - popup.offsetHeight - 6)}px`;
   }
 
   function picker(label, choices, value, onChange) {
@@ -51,15 +60,17 @@ window.CodeviewUI = (() => {
     input.value = selected?.label || "";
     const measure = document.createElement("canvas").getContext("2d");
     measure.font = `14px ${getComputedStyle(document.body).fontFamily}`;
-    root.style.width = `${Math.max(176, Math.min(232, Math.max(
+    root.style.width = `${clamp(Math.max(
       measure.measureText(input.value).width + 52,
-      ...options.map(option => measure.measureText(option.label).width + 28))))}px`;
+      ...options.map(option => measure.measureText(option.label).width + 28)), 176, 232)}px`;
 
     function render() {
-      popup.innerHTML = visible.map(option => `<div role="option" id="${id}-option-${options.indexOf(option)}"
-        aria-selected="${option.value === selected?.value}" data-index="${options.indexOf(option)}"
-        class="picker-option${visible.indexOf(option) === cursor ? " is-active" : ""}">${escape(option.label)}</div>`).join("")
-        || '<div class="picker-empty">No matching options</div>';
+      popup.innerHTML = visible.map((option, visibleIndex) => {
+        const optionIndex = options.indexOf(option);
+        return `<div role="option" id="${id}-option-${optionIndex}"
+          aria-selected="${option.value === selected?.value}" data-index="${optionIndex}"
+          class="picker-option${visibleIndex === cursor ? " is-active" : ""}">${escape(option.label)}</div>`;
+      }).join("") || '<div class="picker-empty">No matching options</div>';
       const current = visible[cursor];
       if (current) input.setAttribute("aria-activedescendant", `${id}-option-${options.indexOf(current)}`);
       else input.removeAttribute("aria-activedescendant");
@@ -82,8 +93,10 @@ window.CodeviewUI = (() => {
         popup.showPopover();
         input.setAttribute("aria-expanded", "true");
       }
-      visible = filter ? options.filter(option => option.label.toLocaleLowerCase()
-        .includes(input.value.trim().toLocaleLowerCase())) : options;
+      visible = filter
+        ? options.filter(option => option.label.toLocaleLowerCase()
+            .includes(input.value.trim().toLocaleLowerCase()))
+        : options;
       cursor = Math.max(0, visible.indexOf(selected));
       render();
       position(popup, root.querySelector(".picker-field"));
@@ -96,14 +109,17 @@ window.CodeviewUI = (() => {
       input.value = option.label;
       if (changed) onChange(option.value);
     }
-    input.addEventListener("click", () => { open(); input.select(); });
+    input.addEventListener("click", () => {
+      open();
+      input.select();
+    });
     input.addEventListener("input", () => open(true));
     input.addEventListener("keydown", event => {
       if (event.isComposing) return;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (!opened) open();
-        else cursor = Math.max(0, Math.min(visible.length - 1, cursor + (event.key === "ArrowDown" ? 1 : -1)));
+        else cursor = clamp(cursor + (event.key === "ArrowDown" ? 1 : -1), 0, visible.length - 1);
         render();
         popup.querySelector(".is-active")?.scrollIntoView({ block: "nearest" });
       } else if (event.key === "Enter") {
@@ -111,15 +127,23 @@ window.CodeviewUI = (() => {
         if (opened) commit(visible[cursor]);
         else open();
       } else if (event.key === "Escape" && opened) {
-        event.preventDefault(); event.stopPropagation(); close();
-      } else if (event.key === "Tab") close();
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      } else if (event.key === "Tab") {
+        close();
+      }
     });
     popup.addEventListener("pointerdown", event => event.preventDefault());
     popup.addEventListener("click", event => {
       const option = event.target.closest("[data-index]");
       if (option) commit(options[Number(option.dataset.index)]);
     });
-    root.querySelector(".picker-field > svg").addEventListener("click", () => { input.focus(); opened ? close() : open(); });
+    root.querySelector(".picker-field > svg").addEventListener("click", () => {
+      input.focus();
+      if (opened) close();
+      else open();
+    });
     input.addEventListener("blur", close);
     root.setValue = next => {
       selected = options.find(option => option.value === next) || options[0];
@@ -141,7 +165,11 @@ window.CodeviewUI = (() => {
   function download(name, contents, type = "text/plain") {
     const url = URL.createObjectURL(new Blob([contents], { type }));
     const link = document.createElement("a");
-    link.href = url; link.download = name; link.click();
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
@@ -200,7 +228,7 @@ window.CodeviewUI = (() => {
       matched = rows.filter(row => (!query || row.textContent.toLocaleLowerCase().includes(query))
         && filters.every(filter => !chosen.get(filter.label) || filter.match(row, chosen.get(filter.label)))
         && predicate(row));
-      page = Math.max(0, Math.min(page, Math.ceil(matched.length / pageSize) - 1));
+      page = clamp(page, 0, Math.ceil(matched.length / pageSize) - 1);
       const shown = new Set(matched.slice(page * pageSize, (page + 1) * pageSize));
       rows.forEach(row => { row.hidden = !shown.has(row); });
       count.textContent = `${matched.length.toLocaleString()} of ${rows.length.toLocaleString()} ${label}`;
@@ -213,21 +241,24 @@ window.CodeviewUI = (() => {
       onUpdate(matched, chosen);
       table.dispatchEvent(new Event("codeview:rows"));
     }
-    const reset = document.createElement("button");
-    reset.type = "button"; reset.className = "btn btn-quiet"; reset.textContent = "Reset";
     function clear() {
-      chosen.clear(); predicate = () => true;
-      if (search) { search.value = ""; search.dispatchEvent(new Event("input")); }
+      chosen.clear();
+      predicate = () => true;
+      if (search) {
+        search.value = "";
+        search.dispatchEvent(new Event("input"));
+      }
       pickers.forEach(control => control.setValue(""));
       update(true);
     }
-    reset.onclick = clear;
     empty.querySelector("button").onclick = clear;
     filters.forEach(filter => {
       const control = picker(filter.label, [{ value: "", label: filter.all || "All" }, ...filter.options], "", value => {
-        chosen.set(filter.label, value); update(true);
+        chosen.set(filter.label, value);
+        update(true);
       });
-      pickers.push(control); toolbar.insertBefore(control, count);
+      pickers.push(control);
+      toolbar.insertBefore(control, count);
     });
     if (presets.length) {
       function showColumns(value) {
@@ -240,15 +271,23 @@ window.CodeviewUI = (() => {
       toolbar.insertBefore(picker("Columns", presets, presets[0].value, showColumns), count);
       showColumns(presets[0].value);
     }
-    if (!compact) toolbar.appendChild(reset);
+    if (!compact) {
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.className = "btn btn-quiet";
+      reset.textContent = "Reset";
+      reset.onclick = clear;
+      toolbar.appendChild(reset);
+    }
     const exportButton = document.createElement("button");
-    exportButton.className = "btn btn-quiet"; exportButton.type = "button"; exportButton.textContent = "Export CSV";
+    exportButton.className = "btn btn-quiet";
+    exportButton.type = "button";
+    exportButton.textContent = "Export CSV";
     exportButton.onclick = () => {
       const indices = [...table.tHead.rows[0].cells].flatMap((cell, index) => cell.hidden ? [] : [index]);
       const csvCell = value => `"${String(value).replace(/"/g, '""')}"`;
-      const values = row => indices.map(index => csvCell(row.cells[index].dataset.exportValue
-        ?? row.cells[index].dataset.sortValue ?? row.cells[index].querySelector(".sort-th-btn > span")?.textContent
-        ?? row.cells[index].textContent.trim())).join(",");
+      const cellValue = cell => cell.dataset.exportValue ?? cell.dataset.sortValue ?? headerText(cell);
+      const values = row => indices.map(index => csvCell(cellValue(row.cells[index]))).join(",");
       download(`${exportName}.csv`, [values(table.tHead.rows[0]), ...matched.map(values)].join("\r\n"), "text/csv;charset=utf-8");
     };
     toolbar.appendChild(exportButton);
@@ -257,13 +296,19 @@ window.CodeviewUI = (() => {
     search?.addEventListener("input", () => update(true));
     table.addEventListener("codeview:sorted", () => update(true));
     update();
-    return { update, reset: clear,
+    return {
+      update,
+      reset: clear,
       setFilter(label, value) {
         chosen.set(label, value);
         pickers[filters.findIndex(filter => filter.label === label)]?.setValue(value);
         update(true);
       },
-      filter(fn) { predicate = fn; update(true); } };
+      filter(fn) {
+        predicate = fn;
+        update(true);
+      },
+    };
   }
 
   function sortable(table) {
@@ -317,6 +362,12 @@ window.CodeviewUI = (() => {
     });
   }
 
+  function summaryColumns(headers) {
+    if (headers.length === 3) return [0, 2];
+    if (headers.includes("Latest Quotas / Segments") || headers.includes("Status")) return [0, 3, 4];
+    return [0, 1, headers.length - 1];
+  }
+
   function enhanceModule() {
     if (!location.pathname.startsWith("/m/") || !document.body.hasAttribute("data-codeview-collections")) return;
     document.body.classList.add("module-page");
@@ -330,17 +381,16 @@ window.CodeviewUI = (() => {
     toolbar?.after(empty);
     const sectionPicker = picker("Section", [{ value: "", label: "All sections" }, ...sections.map((section, index) =>
       ({ value: String(index), label: section.querySelector("h2").textContent }))], "", value => {
-      sectionFilter = value; updateSections();
+      sectionFilter = value;
+      updateSections();
     });
     toolbar?.appendChild(sectionPicker);
     const tables = [...document.querySelectorAll(".data-table")];
     function columns(mode) {
       document.body.classList.toggle("module-full-fields", mode === "All fields");
       tables.forEach(table => {
-        const headers = [...table.tHead.rows[0].cells].map(cell =>
-          cell.querySelector(".sort-th-btn > span")?.textContent || cell.textContent.trim());
-        const summary = headers.length === 3 ? [0, 2]
-          : headers.includes("Latest Quotas / Segments") || headers.includes("Status") ? [0, 3, 4] : [0, 1, headers.length - 1];
+        const headers = [...table.tHead.rows[0].cells].map(headerText);
+        const summary = summaryColumns(headers);
         [...table.rows].forEach(row => [...row.cells].forEach((cell, index) => {
           cell.hidden = mode !== "All fields" && !summary.includes(index);
         }));
@@ -359,41 +409,54 @@ window.CodeviewUI = (() => {
       empty.hidden = shown !== 0;
     }
     empty.querySelector("button").onclick = () => {
-      sectionFilter = ""; sectionPicker.setValue("");
-      if (filter) { filter.value = ""; filter.dispatchEvent(new Event("input")); filter.focus(); }
+      sectionFilter = "";
+      sectionPicker.setValue("");
+      if (filter) {
+        filter.value = "";
+        filter.dispatchEvent(new Event("input"));
+        filter.focus();
+      }
       updateSections();
     };
     if (filter && !filter.parentElement.querySelector(".input-clear-btn")) {
       const clear = document.createElement("button");
-      clear.type = "button"; clear.className = "input-clear-btn"; clear.hidden = true;
-      clear.setAttribute("aria-label", "Clear filter"); clear.innerHTML = icon("close");
+      clear.type = "button";
+      clear.className = "input-clear-btn";
+      clear.hidden = true;
+      clear.setAttribute("aria-label", "Clear filter");
+      clear.innerHTML = icon("close");
       filter.parentElement.appendChild(clear);
       filter.addEventListener("input", () => { clear.hidden = !filter.value; });
-      clear.onclick = () => { filter.value = ""; filter.dispatchEvent(new Event("input")); filter.focus(); };
+      clear.onclick = () => {
+        filter.value = "";
+        filter.dispatchEvent(new Event("input"));
+        filter.focus();
+      };
     }
-    document.querySelectorAll(".data-table").forEach(table => {
+    tables.forEach(table => {
       if (!table.tHead || !table.tBodies[0]) return;
       sortable(table);
+      const headings = [...table.tHead.rows[0].cells];
       [...table.tBodies[0].rows].forEach(row => {
         [...row.cells].forEach((cell, index) => {
-          const heading = table.tHead.rows[0].cells[index].querySelector(".sort-th-btn > span")?.textContent;
-          if (!["What it does", "Description"].includes(heading)) return;
+          if (!["What it does", "Description"].includes(headerText(headings[index]))) return;
           const preview = document.createElement("span");
           preview.className = "collection-cell-preview";
           while (cell.firstChild) preview.appendChild(cell.firstChild);
           cell.appendChild(preview);
         });
         const copy = row.cells[0].querySelector("[data-copy]")?.dataset.copy;
+        const title = row.cells[0].textContent.trim();
         const trigger = document.createElement("button");
-        trigger.type = "button"; trigger.className = "table-row-trigger";
-        trigger.textContent = row.cells[0].textContent.trim();
-        trigger.setAttribute("aria-label", `Inspect ${row.cells[0].textContent.trim()}`);
+        trigger.type = "button";
+        trigger.className = "table-row-trigger";
+        trigger.textContent = title;
+        trigger.setAttribute("aria-label", `Inspect ${title}`);
         row.cells[0].replaceChildren(trigger);
         const open = () => {
-          const headings = [...table.tHead.rows[0].cells];
-          inspect(row.cells[0].textContent.trim(), `<dl class="inspection-list">${headings.map((heading, index) =>
-            `<div><dt>${escape(heading.querySelector(".sort-th-btn > span")?.textContent || heading.textContent)}</dt>
-              <dd>${escape(row.cells[index].textContent.trim())}</dd></div>`).join("")}</dl>
+          const items = headings.map((heading, index) =>
+            `<div><dt>${escape(headerText(heading))}</dt><dd>${escape(row.cells[index].textContent.trim())}</dd></div>`).join("");
+          inspect(title, `<dl class="inspection-list">${items}</dl>
             ${row.dataset.tip ? `<p class="inspection-description">${escape(row.dataset.tip)}</p>` : ""}
             ${row.dataset.flags ? `<pre class="inspection-code">${escape(row.dataset.flags)}</pre>` : ""}
             ${copy ? `<button type="button" class="btn btn-secondary" data-copy="${escape(copy)}">Copy ${escape(copy)}</button>` : ""}`, trigger);
@@ -404,8 +467,7 @@ window.CodeviewUI = (() => {
         });
         row.classList.add("is-inspectable");
       });
-      const controls = collection(table, { search: filter, pageSize: 15, compact: true });
-      filter?.addEventListener("input", () => controls.update(true));
+      collection(table, { search: filter, pageSize: 15, compact: true });
       const buttons = () => [...table.querySelectorAll("tbody tr:not([hidden]) .table-row-trigger")];
       function tabStops(active = buttons()[0]) {
         table.querySelectorAll(".table-row-trigger").forEach(button => { button.tabIndex = button === active ? 0 : -1; });
@@ -419,8 +481,9 @@ window.CodeviewUI = (() => {
         if (!event.target.matches(".table-row-trigger") || event.altKey || event.ctrlKey || event.metaKey
             || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
         const items = buttons();
-        const index = Math.max(0, Math.min(items.length - 1, items.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1)));
-        event.preventDefault(); items[index]?.focus();
+        const index = clamp(items.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1), 0, items.length - 1);
+        event.preventDefault();
+        items[index]?.focus();
       });
       tabStops();
     });
@@ -429,76 +492,111 @@ window.CodeviewUI = (() => {
     updateSections();
     const history = [];
     const tray = document.createElement("div");
-    tray.className = "toast-container"; tray.setAttribute("aria-live", "polite");
+    tray.className = "toast-container";
+    tray.setAttribute("aria-live", "polite");
     document.body.appendChild(tray);
     function notify(message, danger) {
       const record = { message, danger, created: new Date() };
       history.unshift(record);
       const toast = document.createElement("div");
-      toast.className = "toast"; toast.dataset.tone = danger ? "danger" : "good";
+      toast.className = "toast";
+      toast.dataset.tone = danger ? "danger" : "good";
       toast.innerHTML = `<button type="button" class="toast-main"><span class="toast-msg">${escape(message)}</span></button>`;
-      tray.appendChild(toast); tray.classList.add("has-history"); tray.classList.remove("is-resting");
+      tray.appendChild(toast);
+      tray.classList.add("has-history");
+      tray.classList.remove("is-resting");
       toast.querySelector("button").onclick = () => inspect("Notification history", `<ul class="toast-history-list">${history.map(item =>
         `<li class="toast-history-item" data-tone="${item.danger ? "danger" : "good"}"><div class="toast-history-copy">
           <span class="toast-history-message">${escape(item.message)}</span><time class="toast-history-time"
           datetime="${item.created.toISOString()}">${escape(item.created.toLocaleString())}</time></div></li>`).join("")}</ul>`);
-      let remaining = 5000, started, timer;
+      let remaining = 5000;
+      let started = 0;
+      let timer = null;
       function resume() {
         if (timer || toast.classList.contains("is-archived")) return;
         started = performance.now();
         timer = setTimeout(() => {
-          timer = null; toast.classList.add("is-archived");
+          timer = null;
+          toast.classList.add("is-archived");
           if (!tray.querySelector(".toast:not(.is-archived)")) tray.classList.add("is-resting");
         }, remaining);
       }
-      function pause() { if (timer) { clearTimeout(timer); timer = null; remaining -= performance.now() - started; } }
-      toast.onmouseenter = pause; toast.onmouseleave = resume;
-      toast.onfocusin = pause; toast.onfocusout = resume; resume();
+      function pause() {
+        if (!timer) return;
+        clearTimeout(timer);
+        timer = null;
+        remaining = Math.max(0, remaining - (performance.now() - started));
+      }
+      toast.onmouseenter = pause;
+      toast.onmouseleave = resume;
+      toast.onfocusin = pause;
+      toast.onfocusout = resume;
+      resume();
     }
     document.addEventListener("click", async event => {
       const button = event.target.closest("[data-copy]");
       if (!button) return;
       event.stopImmediatePropagation();
       let copied = false;
-      try { await navigator.clipboard.writeText(button.dataset.copy); copied = true; } catch { /* opaque frame fallback */ }
+      try {
+        await navigator.clipboard.writeText(button.dataset.copy);
+        copied = true;
+      } catch { /* opaque frame fallback */ }
       if (!copied) {
         const area = document.createElement("textarea");
-        area.value = button.dataset.copy; area.style.cssText = "position:fixed;opacity:0";
+        area.value = button.dataset.copy;
+        area.style.cssText = "position:fixed;opacity:0";
         (button.closest("dialog") || document.body).appendChild(area);
         area.select();
         try { copied = document.execCommand("copy"); } catch { copied = false; }
-        finally { area.remove(); button.focus({ preventScroll: true }); }
+        finally {
+          area.remove();
+          button.focus({ preventScroll: true });
+        }
       }
-      if (copied) { button.classList.add("is-copied"); setTimeout(() => button.classList.remove("is-copied"), 1600); }
-      notify(copied ? "Copied to clipboard" : "Could not copy to clipboard", !copied);
+      if (copied) {
+        button.classList.add("is-copied");
+        setTimeout(() => button.classList.remove("is-copied"), 1600);
+      }
+      const message = copied ? "Copied to clipboard" : "Could not copy to clipboard";
+      notify(message, !copied);
       const dialog = button.closest("dialog");
       if (dialog) {
         let status = dialog.querySelector(".copy-status");
-        if (!status) { status = document.createElement("p"); status.className = "stats-note copy-status"; status.setAttribute("role", "status"); dialog.appendChild(status); }
-        status.textContent = copied ? "Copied to clipboard" : "Could not copy to clipboard";
+        if (!status) {
+          status = document.createElement("p");
+          status.className = "stats-note copy-status";
+          status.setAttribute("role", "status");
+          dialog.appendChild(status);
+        }
+        status.textContent = message;
       }
     }, true);
   }
 
-  document.addEventListener("DOMContentLoaded", enhanceModule);
-  document.addEventListener("DOMContentLoaded", () => {
+  function initTooltips() {
     const tip = document.createElement("div");
-    tip.id = `cv-tooltip-${++serial}`; tip.className = "tooltip-bubble"; tip.hidden = true; tip.setAttribute("role", "tooltip");
+    tip.id = `cv-tooltip-${++serial}`;
+    tip.className = "tooltip-bubble";
+    tip.hidden = true;
+    tip.setAttribute("role", "tooltip");
     document.body.appendChild(tip);
-    let owner = null, timer;
+    let owner = null;
+    let timer = null;
     function hide() {
-      clearTimeout(timer); tip.hidden = true;
-      owner?.removeAttribute("aria-describedby"); owner = null;
+      clearTimeout(timer);
+      tip.hidden = true;
+      owner?.removeAttribute("aria-describedby");
+      owner = null;
     }
     function place() {
       if (!owner) return;
       const bounds = owner.getBoundingClientRect();
-      const viewport = window.visualViewport;
-      const left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
-      const width = viewport?.width || innerWidth;
+      const { left, top, width } = viewportBounds();
       tip.style.maxWidth = `${Math.min(360, width - 24)}px`;
-      tip.style.left = `${Math.max(left + 12, Math.min(bounds.left, left + width - tip.offsetWidth - 12))}px`;
-      tip.style.top = `${bounds.top - tip.offsetHeight - 8 >= top + 12 ? bounds.top - tip.offsetHeight - 8 : bounds.bottom + 8}px`;
+      tip.style.left = `${clamp(bounds.left, left + 12, left + width - tip.offsetWidth - 12)}px`;
+      const above = bounds.top - tip.offsetHeight - 8;
+      tip.style.top = `${above >= top + 12 ? above : bounds.bottom + 8}px`;
     }
     function show(target) {
       const value = target.closest(".record-copy, .rank-label, .tree-name, .collection-cell-preview")
@@ -508,9 +606,15 @@ window.CodeviewUI = (() => {
       if (value.closest("tr[data-tip], tr[data-flags]")) return;
       const trigger = value.closest("button, [role='treeitem']") || value.closest("tr")?.querySelector(".table-row-trigger") || value;
       if (owner === trigger || trigger.hasAttribute("aria-describedby")) return;
-      hide(); owner = trigger; tip.textContent = value.textContent;
+      hide();
+      owner = trigger;
+      tip.textContent = value.textContent;
       value.removeAttribute("title");
-      timer = setTimeout(() => { tip.hidden = false; owner.setAttribute("aria-describedby", tip.id); place(); }, 150);
+      timer = setTimeout(() => {
+        tip.hidden = false;
+        owner.setAttribute("aria-describedby", tip.id);
+        place();
+      }, 150);
     }
     document.addEventListener("pointerover", event => show(event.target));
     document.addEventListener("focusin", event => show(event.target));
@@ -521,6 +625,11 @@ window.CodeviewUI = (() => {
     window.addEventListener("resize", place);
     window.visualViewport?.addEventListener("resize", place);
     window.visualViewport?.addEventListener("scroll", place);
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    enhanceModule();
+    initTooltips();
   });
   return { escape, icon, picker, collection, sortable, inspect, download };
 })();

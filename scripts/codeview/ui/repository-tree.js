@@ -35,6 +35,9 @@ window.CodeviewTree = function (panel, helpers) {
   const tree = panel.querySelector('[role="tree"]');
   const input = panel.querySelector("#tree-filter");
   const empty = panel.querySelector("#tree-empty");
+  const summary = panel.querySelector("#tree-summary");
+  const expandBtn = panel.querySelector('[data-tree-action="expand"]');
+  const collapseBtn = panel.querySelector('[data-tree-action="collapse"]');
   panel.querySelector(".tree-actions").before(window.CodeviewUI.picker("Order", ["Name", "Lines"], order, value => {
     order = value;
     sortNodes();
@@ -42,6 +45,20 @@ window.CodeviewTree = function (panel, helpers) {
   }));
   const activeExpansion = () => query ? filteredExpanded : expanded;
   const items = () => [...tree.querySelectorAll('[role="treeitem"]')];
+
+  function formatMeta(node) {
+    if (node.children) {
+      return `${fmt(node.count)} ${node.count === 1 ? "file" : "files"}`;
+    }
+    if (node.file.lines != null) {
+      return `${fmt(node.file.lines)} ${node.file.lines === 1 ? "line" : "lines"}`;
+    }
+    return node.file.binary ? "Binary" : "Not counted";
+  }
+
+  function setTabStop(activeItem) {
+    items().forEach(row => { row.tabIndex = row === activeItem ? 0 : -1; });
+  }
 
   function sortNodes() {
     const compare = (a, b) => Boolean(b.children) - Boolean(a.children)
@@ -78,9 +95,7 @@ window.CodeviewTree = function (panel, helpers) {
         visiblePaths.push(node.path);
         const folder = Boolean(node.children);
         const isOpen = folder && open.has(node.path);
-        const meta = folder ? `${fmt(node.count)} ${node.count === 1 ? "file" : "files"}`
-          : node.file.lines != null ? `${fmt(node.file.lines)} ${node.file.lines === 1 ? "line" : "lines"}`
-          : node.file.binary ? "Binary" : "Not counted";
+        const meta = formatMeta(node);
         return `<li role="treeitem" tabindex="-1" data-path="${esc(node.path)}"
             aria-label="${esc(node.path)}" aria-level="${depth + 1}"
             aria-posinset="${i + 1}" aria-setsize="${visible.length}"
@@ -114,20 +129,30 @@ window.CodeviewTree = function (panel, helpers) {
         ? '<strong>No matches:</strong> no indexed files match this path. <button type="button" class="btn btn-secondary" data-tree-action="clear">Clear filter</button>'
         : "<strong>No indexed files:</strong> this repository has no files to browse.";
     }
-    panel.querySelector("#tree-summary").textContent = query
+    summary.textContent = query
       ? `${fmt(matchingFiles)} of ${fmt(fileCount)} files`
       : `${fmt(fileCount)} files · ${fmt(nodes.size - fileCount)} folders`;
     const folders = [...nodes.values()].filter(node => node.children && (!included || included.has(node.path)));
-    panel.querySelector('[data-tree-action="expand"]').disabled = !folders.some(node => !open.has(node.path));
-    panel.querySelector('[data-tree-action="collapse"]').disabled = !folders.some(node => open.has(node.path));
+    expandBtn.disabled = !folders.some(node => !open.has(node.path));
+    collapseBtn.disabled = !folders.some(node => open.has(node.path));
   }
 
   function focusItem(item) {
     if (!item) return;
-    items().forEach(row => { row.tabIndex = row === item ? 0 : -1; });
+    setTabStop(item);
     currentPath = item.dataset.path;
     item.focus({ preventScroll: true });
     item.querySelector(".tree-row").scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  function findTypeahead(visible, index, key) {
+    const now = performance.now();
+    const char = key.toLowerCase();
+    typeahead = now - lastTyped > 700 ? char : typeahead + char;
+    lastTyped = now;
+    const prefix = [...typeahead].every(c => c === typeahead[0]) ? typeahead[0] : typeahead;
+    const ordered = [...visible.slice(index + 1), ...visible.slice(0, index + 1)];
+    return ordered.find(row => nodes.get(row.dataset.path).name.toLowerCase().startsWith(prefix));
   }
 
   function activate(item) {
@@ -152,7 +177,7 @@ window.CodeviewTree = function (panel, helpers) {
     const item = event.target.closest('[role="treeitem"]');
     if (!item) return;
     currentPath = item.dataset.path;
-    items().forEach(row => { row.tabIndex = row === item ? 0 : -1; });
+    setTabStop(item);
   });
   tree.addEventListener("keydown", event => {
     if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -162,25 +187,35 @@ window.CodeviewTree = function (panel, helpers) {
     const visible = items();
     const index = visible.indexOf(item);
     let next;
-    if (event.key === "ArrowDown") next = visible[Math.min(index + 1, visible.length - 1)];
-    else if (event.key === "ArrowUp") next = visible[Math.max(index - 1, 0)];
-    else if (event.key === "Home") next = visible[0];
-    else if (event.key === "End") next = visible.at(-1);
-    else if (event.key === "ArrowRight") {
-      if (node.children && !activeExpansion().has(node.path)) activate(item);
-      else if (node.children) next = visible[index + 1];
-    } else if (event.key === "ArrowLeft") {
-      if (node.children && activeExpansion().has(node.path)) activate(item);
-      else next = visible.find(row => row.dataset.path === node.parent?.path);
-    } else if (event.key === "Enter" || event.key === " ") activate(item);
-    else if (event.key.length === 1) {
-      const now = performance.now();
-      typeahead = now - lastTyped > 700 ? event.key.toLowerCase() : typeahead + event.key.toLowerCase();
-      lastTyped = now;
-      const prefix = [...typeahead].every(char => char === typeahead[0]) ? typeahead[0] : typeahead;
-      next = [...visible.slice(index + 1), ...visible.slice(0, index + 1)]
-        .find(row => nodes.get(row.dataset.path).name.toLowerCase().startsWith(prefix));
-    } else return;
+    switch (event.key) {
+      case "ArrowDown":
+        next = visible[Math.min(index + 1, visible.length - 1)];
+        break;
+      case "ArrowUp":
+        next = visible[Math.max(index - 1, 0)];
+        break;
+      case "Home":
+        next = visible[0];
+        break;
+      case "End":
+        next = visible.at(-1);
+        break;
+      case "ArrowRight":
+        if (node.children && !activeExpansion().has(node.path)) activate(item);
+        else if (node.children) next = visible[index + 1];
+        break;
+      case "ArrowLeft":
+        if (node.children && activeExpansion().has(node.path)) activate(item);
+        else next = visible.find(row => row.dataset.path === node.parent?.path);
+        break;
+      case "Enter":
+      case " ":
+        activate(item);
+        break;
+      default:
+        if (event.key.length !== 1) return;
+        next = findTypeahead(visible, index, event.key);
+    }
     event.preventDefault();
     focusItem(next);
   });
