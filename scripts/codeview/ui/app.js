@@ -1931,7 +1931,10 @@ renderSpotlightOptions();
 // ------------------------------------------------------------------ init --
 
 (async function init() {
-  const hash = decodeURIComponent(location.hash.slice(1) || "");
+  let hash = "";
+  try {
+    hash = decodeURIComponent(location.hash.slice(1) || "");
+  } catch {}
   try {
     await refresh();
   } catch (err) {
@@ -1940,12 +1943,11 @@ renderSpotlightOptions();
         <pre class="log-view">${esc(String(err))}</pre></div>`;
   }
   const initial = hash && (
-    CORE_TABS.includes(hash) || hash.startsWith("m:") ||
-    state.tabs.some(t => tabKey(t) === hash)
+    CORE_TABS.includes(hash) || state.tabs.some(t => tabKey(t) === hash)
   ) ? hash : "overview";
   if (initial === "overview") showPanel("overview");
   else activateTab(initial);
-  setInterval(refresh, 15000);
+  setInterval(() => refresh().catch(() => {}), 15000);
   setInterval(pollGeneration, 4000);
   setInterval(updateScanTime, 1000);
   await pollGeneration();

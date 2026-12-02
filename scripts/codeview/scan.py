@@ -45,17 +45,20 @@ MAX_LINE_COUNT_BYTES = 8 * 1024 * 1024
 MAX_LOCK_ENTRIES = 500
 
 
-def git(args: list[str], repo: Path) -> str:
+GIT_TIMEOUT = 30.0
+
+
+def git(args: list[str], repo: Path, timeout: float = GIT_TIMEOUT) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=timeout,
     ).stdout
 
 
-def try_git(args: list[str], repo: Path) -> str | None:
+def try_git(args: list[str], repo: Path, timeout: float = GIT_TIMEOUT) -> str | None:
     try:
-        return git(args, repo)
-    except (subprocess.CalledProcessError, FileNotFoundError):
+        return git(args, repo, timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
         return None
 
 

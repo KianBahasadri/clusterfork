@@ -330,6 +330,48 @@ class ServerBootTestCase(unittest.TestCase):
             {section: wanted for section in srv.SCAN_SECTIONS})
         self.assertEqual(srv.sections_needing_scan(state2, wanted), [])
 
+    def test_purge_stale_cache_files_keeps_file_metrics_and_cleans_atomic_temps(self):
+        cache_dir = self.codeview_dir / "cache"
+        metrics_cache = cache_dir / "file_metrics.json"
+        metrics_cache.write_text('{"entries": {}}', encoding="utf-8")
+        stale_json = cache_dir / "obsolete.json"
+        stale_json.write_text("{}", encoding="utf-8")
+        atomic_tmp = cache_dir / ".meta.json.tmp.abcd1234"
+        atomic_tmp.write_text("partial", encoding="utf-8")
+        legacy_tmp = cache_dir / ".old.tmp"
+        legacy_tmp.write_text("partial", encoding="utf-8")
+
+        srv.purge_stale_cache_files(self.codeview_dir)
+
+        self.assertTrue(metrics_cache.exists())
+        self.assertFalse(stale_json.exists())
+        self.assertFalse(atomic_tmp.exists())
+        self.assertFalse(legacy_tmp.exists())
+
+    def test_module_error_pages_escape_html_in_errors_and_tracebacks(self):
+        broken_route = (False, "bad<mod>", None, "SyntaxError: <script>alert(1)</script>")
+
+        def boom(_req):
+            raise RuntimeError("<boom> & <module>")
+
+        crash_route = (True, "crasher", boom, None)
+        with patch.dict(
+            self.httpd.app["module_routes"],
+            {("GET", "/m/badmod"): broken_route, ("GET", "/m/crasher"): crash_route},
+        ):
+            status, body = get(self.url("/m/badmod"))
+            self.assertEqual(status, 200)
+            self.assertIn(b"bad&lt;mod&gt;", body)
+            self.assertIn(b"&lt;script&gt;alert(1)&lt;/script&gt;", body)
+            self.assertNotIn(b"<script>", body)
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                get(self.url("/m/crasher"))
+            err_body = ctx.exception.read()
+            self.assertEqual(ctx.exception.code, 500)
+            self.assertIn(b"&lt;boom&gt; &amp; &lt;module&gt;", err_body)
+            self.assertNotIn(b"<boom>", err_body)
+
 
 if __name__ == "__main__":
     unittest.main()

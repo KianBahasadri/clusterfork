@@ -374,6 +374,31 @@ class MetaScanTests(TempRepoTestCase):
         h = scan.scan_history(self.repo, scan.RepoShape())
         self.assertEqual(h["commits"], [])
 
+    def test_fileview_stats_handles_empty_commit_subject(self):
+        from codeview import fileview
+
+        f = self.repo / "empty_msg.py"
+        f.write_text("x = 1\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True, timeout=15)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "commit", "--allow-empty-message", "-m", ""],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        stats = fileview._stats(self.repo, "empty_msg.py", 1)
+        self.assertIsNotNone(stats["last_commit"])
+        self.assertEqual(stats["last_commit"]["subject"], "")
+
+    def test_try_git_passes_timeout_and_returns_none_on_expiry(self):
+        with mock.patch.object(
+            scan.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["git"], 1.0),
+        ) as mocked:
+            self.assertIsNone(scan.try_git(["status"], self.repo, timeout=1.0))
+        self.assertEqual(mocked.call_args.kwargs["timeout"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

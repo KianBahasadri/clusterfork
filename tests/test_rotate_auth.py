@@ -5,6 +5,7 @@ secret-tool service so tests never touch the real keyring.
 """
 
 import base64
+import contextlib
 import importlib.util
 import io
 import json
@@ -344,6 +345,44 @@ class DeleteProfileTests(unittest.TestCase):
                     self.assertFalse(backend.auth.is_symlink())
                     self.assertFalse(backend.current.is_symlink())
 
+    def test_antigravity_kickoff_subset_restores_active_profile_and_handles_errors(self):
+        backend = self.backends["antigravity"]
+        pinged = []
+
+        def fake_ping(cmd):
+            pinged.append(self.keyring.get((backend.active_service, backend.active_user)))
+            return True, "ok"
+
+        with patch.object(rotate_auth, "ping_agent", side_effect=fake_ping):
+            self.assertEqual(backend.kickoff(["beta"]), 0)
+        self.assertEqual(pinged, [b"beta"])
+        self.assertEqual(backend.current_suffix(), "alpha")
+        self.assertEqual(
+            self.keyring.get((backend.active_service, backend.active_user)),
+            b"alpha",
+        )
+
+        # Mid-loop error must still restore the active profile via finally.
+        with patch.object(rotate_auth, "ping_agent", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                backend.kickoff(["beta"])
+        self.assertEqual(backend.current_suffix(), "alpha")
+        self.assertEqual(
+            self.keyring.get((backend.active_service, backend.active_user)),
+            b"alpha",
+        )
+
+    def test_antigravity_secret_tool_timeouts_fail_fast(self):
+        backend = self.backends["antigravity"]
+        timeout_err = subprocess.TimeoutExpired(["secret-tool"], 15)
+        with patch.object(rotate_auth.subprocess, "run", side_effect=timeout_err) as mocked:
+            self.assertIsNone(backend._lookup("svc", "user"))
+            self.assertEqual(mocked.call_args.kwargs["timeout"], backend.secret_tool_timeout)
+            with self.assertRaisesRegex(rotate_auth.RotateError, "store timed out"):
+                backend._store("lbl", "svc", "user", b"tok")
+            with self.assertRaisesRegex(rotate_auth.RotateError, "clear timed out"):
+                backend._clear("svc", "user")
+
     def test_unknown_or_invalid_name_never_changes_state(self):
         before = self._snapshot()
         for agent in self.AGENTS:
@@ -553,6 +592,16 @@ class CursorBackendTests(unittest.TestCase):
             self.run_rotation("--kickoff", "beta")
         self.assertEqual(self.auth.read_bytes(), refreshed)
         self.assertEqual(self.backend.current_suffix(), "beta")
+
+    def test_kickoff_success_prints_plain_ok_without_redundant_detail(self):
+        output = io.StringIO()
+        with (
+            patch.object(rotate_auth, "ping_agent", return_value=(True, "ok")),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(self.run_rotation("--kickoff", "beta"), 0)
+        self.assertIn("  beta: ok\n", output.getvalue())
+        self.assertNotIn("ok (ok)", output.getvalue())
 
     def test_second_rotation_refuses_while_store_is_locked(self):
         original = self.auth.read_bytes()

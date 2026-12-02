@@ -25,6 +25,7 @@ import time
 import traceback
 from collections import deque
 from datetime import datetime, timezone
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -263,9 +264,12 @@ def purge_stale_cache_files(codeview_dir: Path) -> None:
     cache_dir = codeview_dir / "cache"
     if not cache_dir.is_dir():
         return
-    keep = {f"{s}.json" for s in SCAN_SECTIONS} | {"fingerprints.json"}
+    keep = {f"{s}.json" for s in SCAN_SECTIONS} | {
+        "fingerprints.json",
+        "file_metrics.json",
+    }
     for p in cache_dir.iterdir():
-        if p.name.startswith(".") and p.name.endswith(".tmp"):
+        if p.name.startswith(".") and (p.name.endswith(".tmp") or ".tmp." in p.name):
             p.unlink(missing_ok=True)
         elif p.suffix == ".json" and p.name not in keep:
             p.unlink(missing_ok=True)
@@ -682,15 +686,16 @@ class DashHandler(BaseHTTPRequestHandler):
         ok, name, fn, error = entry
         if not ok:
             page = ("<pre style='font-family:monospace;padding:16px'>"
-                    f"broken module: {name}\n\n{error}</pre>")
+                    f"broken module: {html_escape(str(name))}\n\n"
+                    f"{html_escape(str(error or ''))}</pre>")
             self.send_body(200, page.encode(), CONTENT_TYPES["html"])
             return True
         try:
             status, body, ctype = fn(_make_request(self))
         except Exception as exc:  # noqa: BLE001
             tb = "".join(traceback.format_exception(exc)).strip()
-            page = (f"<pre style='font-family:monospace;padding:16px'>"
-                    f"module error:\n{tb}</pre>")
+            page = ("<pre style='font-family:monospace;padding:16px'>"
+                    f"module error:\n{html_escape(tb)}</pre>")
             self.send_body(500, page.encode(), CONTENT_TYPES["html"])
             return True
         if isinstance(body, dict):

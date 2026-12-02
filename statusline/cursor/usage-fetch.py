@@ -20,8 +20,19 @@ API_BASE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService"
 USER_AGENT = "cursor/3.7.21"
 CACHE = HOME / ".cursor" / ".usage-cache.json"
 LOCK = HOME / ".cursor" / ".usage-cache.lock"
-CONKY_CACHE = HOME / "live-wallpaper" / "conky-linear-HUP" / "cache" / "cursor-usage.json"
 TTL = int(os.environ.get("CURSOR_USAGE_TTL", "120"))
+
+
+def conky_cache_paths():
+    dirs = []
+    env = os.environ.get("CONKY_CACHE_DIR") or os.environ.get("CLUSTERFORK_USAGE_CACHE_DIR")
+    if env:
+        dirs.append(Path(env).expanduser())
+    dirs.extend([
+        HOME / "conky-linear-HUP" / "cache",
+        HOME / "live-wallpaper" / "conky-linear-HUP" / "cache",
+    ])
+    return [d / "cursor-usage.json" for d in dirs]
 
 
 def read_cache():
@@ -34,10 +45,17 @@ def read_cache():
 
 def write_cache(data):
     CACHE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CACHE.with_suffix(".json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, CACHE)
+    tmp = CACHE.with_name(f"{CACHE.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, CACHE)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def fresh(cache):
@@ -85,8 +103,11 @@ def fetch_usage(token):
 
 
 def harvest_from_conky_cache():
+    cache_path = next((p for p in conky_cache_paths() if p.is_file()), None)
+    if cache_path is None:
+        return {}
     try:
-        raw = json.loads(CONKY_CACHE.read_text(encoding="utf-8"))
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     updated = raw.get("updatedAt")
@@ -118,6 +139,7 @@ def main():
         return
 
     try:
+        LOCK.parent.mkdir(parents=True, exist_ok=True)
         lock = open(LOCK, "w")
     except OSError:
         return

@@ -4260,6 +4260,24 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
         retried = self.runner.task("KIAN-3")
         self.assertEqual((retried["phase"], retried["escalated"], retried["trigger"]), ("queued", 0, ""))
 
+    async def test_direct_tier2_hydrogen_reported_accurately_in_finish_and_stats(self):
+        with self.runner.db:
+            self.runner.db.execute(
+                """INSERT INTO tasks(issue,project,repo,title,plan,phase,tier,escalated,trigger,updated)
+                   VALUES ('KIAN-701','p',?,'Flash task','P','done','flash',0,'',1),
+                          ('KIAN-702','p',?,'Direct H2','P','finishing','agy',0,'',2)""",
+                (REPO, REPO),
+            )
+        await self.runner.finish("KIAN-702")
+        finished = self.runner.task("KIAN-702")
+        self.assertEqual(finished["phase"], "done")
+        self.assertEqual(finished["detail"], "Done (Hydrogen).")
+
+        stats = self.runner.stats()
+        self.assertIn("1 passed on Flash", stats)
+        self.assertIn("0 auto-escalated & passed on Hydrogen", stats)
+        self.assertIn("1 passed directly on Hydrogen", stats)
+
     async def test_push_without_matching_workflows_finishes_immediately(self):
         (self.repo / ".github/workflows/test.yml").write_text("on:\n  push:\n    paths: ['docs/**']\n")
         self.git(self.repo, "commit", "-am", "Filter tests to docs")

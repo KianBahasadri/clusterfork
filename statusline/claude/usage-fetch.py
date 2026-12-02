@@ -43,10 +43,18 @@ def read_cache():
 
 
 def write_cache(d):
-    tmp = CACHE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(d, f)
-    os.replace(tmp, CACHE)
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    tmp = f"{CACHE}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, CACHE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_stdin_json():
@@ -124,18 +132,10 @@ def fresh(cache):
 
 def main():
     harvested = harvest_from_statusline(read_stdin_json())
-    if harvested:
-        cache = read_cache()
-        cache.update(harvested)
-        cache["fetched_at"] = int(time.time())
-        cache["source"] = "statusline"
-        write_cache(cache)
-        return
-
-    # Fast mode (or no rate_limits in payload): refresh via API if stale.
-    if fresh(read_cache()):
+    if not harvested and fresh(read_cache()):
         return
     try:
+        os.makedirs(os.path.dirname(LOCK), exist_ok=True)
         lock = open(LOCK, "w")
     except OSError:
         return
@@ -143,8 +143,15 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return  # another fetch is already running
+            return  # another update is already running
         try:
+            if harvested:
+                cache = read_cache()
+                cache.update(harvested)
+                cache["fetched_at"] = int(time.time())
+                cache["source"] = "statusline"
+                write_cache(cache)
+                return
             if fresh(read_cache()):
                 return
             data = fetch_from_api()

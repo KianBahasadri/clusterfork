@@ -31,9 +31,11 @@ def _stats(repo: Path, rel: str, line_count: int | None) -> dict:
         ["log", "-1", f"--format=%H{_SEP}%an{_SEP}%aI{_SEP}%s", "--", rel],
         repo)
     if last:
-        sha, author, date, subject = last.strip().split(_SEP, 3)
-        stats["last_commit"] = {"sha": sha, "author": author,
-                                "date": date, "subject": subject}
+        parts = last.rstrip("\r\n").split(_SEP, 3)
+        if len(parts) == 4:
+            sha, author, date, subject = parts
+            stats["last_commit"] = {"sha": sha, "author": author,
+                                    "date": date, "subject": subject}
 
     dates = scan.try_git(["log", "--format=%aI", "--", rel], repo)
     if dates:

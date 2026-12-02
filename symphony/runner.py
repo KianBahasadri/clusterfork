@@ -1355,8 +1355,9 @@ class Runner:
         )
         if not rows:
             return "No completed or parked tasks recorded yet."
-        flash_pass = sum(1 for r in rows if r["phase"] == "done" and not r["escalated"])
-        agy_pass = sum(1 for r in rows if r["phase"] == "done" and r["escalated"])
+        flash_pass = sum(1 for r in rows if r["phase"] == "done" and r["tier"] != "agy" and not r["escalated"])
+        agy_escalated = sum(1 for r in rows if r["phase"] == "done" and r["escalated"])
+        agy_direct = sum(1 for r in rows if r["phase"] == "done" and r["tier"] == "agy" and not r["escalated"])
         parked = sum(1 for r in rows if r["phase"] == "parked")
         triggers = {}
         for r in rows:
@@ -1364,11 +1365,14 @@ class Runner:
                 triggers[r["trigger"]] = triggers.get(r["trigger"], 0) + 1
         trigger_text = ", ".join(f"{k}: {v}" for k, v in sorted(triggers.items()))
         total = len(rows)
-        lines = [
-            f"Last {total} finished tasks: {flash_pass} passed on Flash ({int(100 * flash_pass / total)}%), "
-            f"{agy_pass} auto-escalated & passed on Hydrogen ({int(100 * agy_pass / total)}%), "
-            f"{parked} parked ({int(100 * parked / total)}%)."
+        parts = [
+            f"{flash_pass} passed on Flash ({int(100 * flash_pass / total)}%)",
+            f"{agy_escalated} auto-escalated & passed on Hydrogen ({int(100 * agy_escalated / total)}%)",
         ]
+        if agy_direct:
+            parts.append(f"{agy_direct} passed directly on Hydrogen ({int(100 * agy_direct / total)}%)")
+        parts.append(f"{parked} parked ({int(100 * parked / total)}%)")
+        lines = [f"Last {total} finished tasks: {', '.join(parts)}."]
         if trigger_text:
             lines.append(f"Escalation triggers: {trigger_text}.")
         return "\n".join(lines)
@@ -2577,7 +2581,7 @@ class Runner:
             self.record_execution(issue, "failure", started=time.time(), ended=time.time(), detail=detail)
             self.change(issue, phase="finish_failed", detail=detail, event=detail, supersede=True)
             return
-        tier_label = "Hydrogen" if row.get("escalated") else "Flash"
+        tier_label = "Hydrogen" if row.get("tier") == "agy" or row.get("escalated") else "Flash"
         detail = f"Done ({tier_label})."
         try:
             await self.cleanup(issue)

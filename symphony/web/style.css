@@ -153,8 +153,9 @@ h2 { font-size: .94rem; font-weight: 650; }
 }
 .status-icon { color: color-mix(in srgb, var(--status-color) 55%, var(--ink)); }
 @media (prefers-color-scheme: dark) {
-  .status-icon { color: var(--status-color); }
+  :root:not([data-theme="light"]) .status-icon { color: var(--status-color); }
 }
+:root[data-theme="dark"] .status-icon { color: var(--status-color); }
 .page-header {
   display: flex;
   flex-direction: column;
@@ -1732,6 +1733,8 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   :root #turn-timing[data-animation="spinner"],
   :root #turn-timing[data-animation="pulse"],
   :root #turn-timing[data-animation="shimmer"],
+  :root:not([data-theme="light"]) #turn-timing[data-animation="rainbow"],
+  :root:not([data-theme="light"]) #turn-timing[data-animation="shimmer"],
   :root[data-theme="dark"] #turn-timing[data-animation="rainbow"],
   :root[data-theme="dark"] #turn-timing[data-animation="shimmer"] {
     animation: none;
@@ -1794,7 +1797,7 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
   .execution-metrics { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
 }
 @media (pointer: coarse) {
-  button, .config-button, .config-controls input, #repos .project-chip, .project-group-toggle, #interrupt { min-height: 44px; }
+  button, .config-button, .spotlight-trigger, .config-controls input, #repos .project-chip, .project-group-toggle, #interrupt { min-height: 44px; }
   .message-image { min-height: 0; }
   .pane-toggle, .issue-plan-action { width: 44px; height: 44px; min-height: 44px; }
   .attachment-remove { width: 36px; height: 36px; min-height: 36px; top: -10px; right: -10px; }

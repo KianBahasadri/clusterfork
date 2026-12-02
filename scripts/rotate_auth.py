@@ -872,7 +872,8 @@ class CursorBackend(SharedStoreBackend):
                             fail(f"{self.command}: kickoff login changed; active credentials were kept")
                         atomic_write_bytes(self._profile(name), active)
                     restore_previous = True
-                print(f"  {name}: " + ("ok" if ok else "FAIL") + (f" ({detail})" if detail else ""))
+                status = "ok" if ok else (f"FAIL ({detail})" if detail else "FAIL")
+                print(f"  {name}: {status}")
                 if not ok:
                     failures += 1
         finally:
@@ -907,6 +908,7 @@ class AntigravityBackend:
     active_service = "gemini"
     active_user = "antigravity"
     profile_service = "rotate-antigravity"
+    secret_tool_timeout = 15
 
     def __init__(self) -> None:
         default = Path.home() / ".gemini" / "antigravity-cli" / "rotate-auth"
@@ -985,19 +987,25 @@ class AntigravityBackend:
     def kickoff(self, selected: list[str] | None = None) -> int:
         self._require_secret_tool()
         self._prepare_state()
-        names = self.suffixes()
+        all_names = self.suffixes()
+        if not all_names:
+            fail(
+                f"{self.command}: no saved profiles",
+                f"  Save the active account first: {self.command} --save NAME",
+            )
+        names = all_names
         if selected is not None:
             for name in selected:
-                self._require_profile(names, name)
+                self._require_profile(all_names, name)
             selected_set = set(selected)
-            names = [n for n in names if n in selected_set]
+            names = [n for n in all_names if n in selected_set]
         if not names:
             fail(
                 f"{self.command}: no saved profiles",
                 f"  Save the active account first: {self.command} --save NAME",
             )
         current = self.current_suffix()
-        if current and current not in set(names):
+        if current and current not in set(all_names):
             print(
                 f"{self.command}: warning: current profile marker is unknown; "
                 "active keyring item will not be restored afterwards",
@@ -1016,19 +1024,20 @@ class AntigravityBackend:
 
         print(f"{self.command}: kickoff — pinging each saved profile with {KICKOFF_MESSAGE!r}")
         failures = 0
-        for name in names:
-            self._install_profile(name)
-            ok, detail = ping_agent(self.command)
-            status = "ok" if ok else f"FAIL ({detail})"
-            print(f"  {name}: {status}")
-            if not ok:
-                failures += 1
-
-        if current is not None:
-            self._install_profile(current)
-            self._write_current(current)
-        elif was_unhooked:
-            self._clear(self.active_service, self.active_user)
+        try:
+            for name in names:
+                self._install_profile(name)
+                ok, detail = ping_agent(self.command)
+                status = "ok" if ok else f"FAIL ({detail})"
+                print(f"  {name}: {status}")
+                if not ok:
+                    failures += 1
+        finally:
+            if current is not None:
+                self._install_profile(current)
+                self._write_current(current)
+            elif was_unhooked:
+                self._clear(self.active_service, self.active_user)
         return 1 if failures else 0
 
     def save(self, name: str) -> int:
@@ -1113,40 +1122,52 @@ class AntigravityBackend:
         atomic_write_text(self.current_file, f"{name}\n")
 
     def _lookup(self, service: str, username: str) -> bytes | None:
-        result = subprocess.run(
-            ["secret-tool", "lookup", "service", service, "username", username],
-            capture_output=True,
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                ["secret-tool", "lookup", "service", service, "username", username],
+                capture_output=True,
+                check=False,
+                timeout=self.secret_tool_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return None
         if result.returncode != 0:
             return None
         return result.stdout
 
     def _store(self, label: str, service: str, username: str, secret: bytes) -> None:
-        result = subprocess.run(
-            [
-                "secret-tool",
-                "store",
-                f"--label={label}",
-                "service",
-                service,
-                "username",
-                username,
-            ],
-            input=secret,
-            capture_output=True,
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                [
+                    "secret-tool",
+                    "store",
+                    f"--label={label}",
+                    "service",
+                    service,
+                    "username",
+                    username,
+                ],
+                input=secret,
+                capture_output=True,
+                check=False,
+                timeout=self.secret_tool_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            fail(f"{self.command}: secret-tool store timed out")
         if result.returncode != 0:
             err = result.stderr.decode("utf-8", errors="replace").strip()
             fail(f"{self.command}: secret-tool store failed" + (f": {err}" if err else ""))
 
     def _clear(self, service: str, username: str) -> None:
-        result = subprocess.run(
-            ["secret-tool", "clear", "service", service, "username", username],
-            capture_output=True,
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                ["secret-tool", "clear", "service", service, "username", username],
+                capture_output=True,
+                check=False,
+                timeout=self.secret_tool_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            fail(f"{self.command}: secret-tool clear timed out")
         if result.returncode != 0:
             err = result.stderr.decode("utf-8", errors="replace").strip()
             fail(f"{self.command}: secret-tool clear failed" + (f": {err}" if err else ""))
