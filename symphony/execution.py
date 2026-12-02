@@ -1,12 +1,12 @@
 """Linear stage history and recorded execution diagnostics for the issue modal."""
 
-from datetime import datetime, timezone
 from base64 import b64encode
+from contextlib import suppress
+from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import os
 import re
-from contextlib import suppress
-from functools import lru_cache
 from uuid import uuid4
 
 from .services import ISSUE_ID
@@ -92,9 +92,11 @@ def history_summary(issue, history, now=None):
     if malformed:
         coverage = "inconsistent"
         reason = "History contains a status transition with an invalid timestamp."
+    elif complete:
+        coverage = "complete"
     else:
-        coverage = "complete" if complete else ("partial" if entries else "unavailable")
-        if not complete and not reason:
+        coverage = "partial" if entries else "unavailable"
+        if not reason:
             reason = "Recorded history is incomplete."
     current = state(issue.get("state"))
     created = moment(issue.get("createdAt"))
@@ -153,7 +155,7 @@ def history_summary(issue, history, now=None):
 
     for item in transitions:
         if active and item["from"] and (
-                item["from"]["name"] != active["name"] or item["from"]["type"] != active["type"]):
+                (item["from"]["name"], item["from"]["type"]) != (active["name"], active["type"])):
             inconsistent = (
                 f"History goes from {item['from']['name']} but the previous status was {active['name']}."
             )
@@ -164,38 +166,25 @@ def history_summary(issue, history, now=None):
 
     if complete and not inconsistent:
         if current["name"] and active and (
-                current["name"] != active["name"] or current["type"] != active["type"]):
+                (current["name"], current["type"]) != (active["name"], active["type"])):
             inconsistent = f"History ends at {active['name']} but Linear reports {current['name']}."
         elif not active:
             inconsistent = "History does not establish the current status."
-    elif not complete and active:
-        # Partial history can confirm a recent transition, but not the missing period before it.
-        active = None
-        active_at = None
 
     if inconsistent:
         coverage = "inconsistent"
         reason = inconsistent
-    elif complete and initial is not None and coverage == "complete":
-        if active and active_at is not None and now >= active_at:
+    elif complete and active and active_at is not None and now >= active_at:
+        full = initial is not None and coverage == "complete"
+        if full:
             close(now)
             open_name = active["name"] if active["name"] in totals else ""
-            current_entry = {
-                "name": active["name"], "type": active["type"],
-                "startedAt": iso(active_at),
-                "source": "created" if active_at == created else "history",
-                "open": True,
-            }
-        else:
-            current_entry = None
-    elif complete and active and active_at is not None and now >= active_at:
-        # The exact initial state is unavailable, but the latest transition is still confirmed.
         current_entry = {
             "name": active["name"], "type": active["type"],
-            "startedAt": iso(active_at), "source": "history", "open": True,
+            "startedAt": iso(active_at),
+            "source": "created" if full and active_at == created else "history",
+            "open": True,
         }
-    else:
-        current_entry = None
 
     numeric = coverage == "complete"
     stages = [{
@@ -219,11 +208,11 @@ def history_summary(issue, history, now=None):
 
 
 def card_stage(issue, summary):
-    current = summary.get("current")
+    current = summary.get("current") or {}
     return {
-        "name": (current or {}).get("name") or state(issue.get("state"))["name"],
-        "startedAt": (current or {}).get("startedAt"),
-        "source": (current or {}).get("source", ""),
+        "name": current.get("name") or state(issue.get("state"))["name"],
+        "startedAt": current.get("startedAt"),
+        "source": current.get("source", ""),
         "coverage": summary.get("coverage", "unavailable"),
         "reason": summary.get("reason", ""),
     }
@@ -310,7 +299,7 @@ def union_duration(intervals, now):
         end = moment(end) or now
         if end < start:
             continue
-        spans.append((start, min(end, now) if end > now else end))
+        spans.append((start, min(end, now)))
     spans.sort()
     total = 0.0
     current_start = current_end = None
@@ -381,9 +370,14 @@ def run_interval(run):
     completed = moment(run.get("completed_at"))
     updated = moment(run.get("updated_at"))
     if run.get("status") == "completed":
-        end = completed or updated or observed
-        boundary = "completed" if completed else "updated" if updated else "observed" if observed else ""
-        known = bool(completed or updated)
+        if completed:
+            end, boundary, known = completed, "completed", True
+        elif updated:
+            end, boundary, known = updated, "updated", True
+        elif observed:
+            end, boundary, known = observed, "observed", False
+        else:
+            end, boundary, known = None, "", False
     else:
         end = observed
         boundary = "observed" if observed else ""
@@ -393,6 +387,165 @@ def run_interval(run):
         known = False
         boundary = "inconsistent"
     return iso(start), iso(end), known, boundary
+
+
+def _build_run_rows(runs, jobs):
+    jobs_by_run = {}
+    for job in jobs:
+        jobs_by_run.setdefault((job["run_id"], job["attempt"]), []).append(job)
+    run_rows = []
+    for run in runs:
+        started, ended, boundary_known, boundary_source = run_interval(run)
+        jobs_for_run = [{
+            "jobId": job["job_id"], "name": job["name"], "status": job["status"],
+            "conclusion": job["conclusion"], "startedAt": job["started_at"],
+            "completedAt": job["completed_at"], "url": job["url"],
+            "diagnostic": redact(job["diagnostic"]),
+        } for job in jobs_by_run.get((run["run_id"], run["attempt"]), [])]
+        url = run["url"] or ""
+        attempt_url = (f"{run['url']}/attempts/{run['attempt']}"
+                       if "/actions/runs/" in url and "/attempts/" not in url else run["url"])
+        run_rows.append({
+            "runId": run["run_id"], "attempt": run["attempt"],
+            "workflow": run["workflow"], "path": run["path"],
+            "revision": run["revision"],
+            "status": run["status"], "conclusion": run["conclusion"],
+            "url": run["url"], "attemptUrl": attempt_url,
+            "createdAt": run["created_at"],
+            "startedAt": started, "updatedAt": run["updated_at"],
+            "completedAt": run["completed_at"], "observedAt": iso(moment(run["observed"])),
+            "endedAt": ended, "boundaryKnown": boundary_known,
+            "boundarySource": boundary_source, "ongoing": run["status"] != "completed",
+            "diagnostic": redact(run["diagnostic"]),
+            "jobsFetched": bool(run["jobs_fetched"]), "jobs": jobs_for_run,
+        })
+    return run_rows
+
+
+def _build_worker_summary(execution_rows, task, phase, task_attempts):
+    attempt_rows = [row for row in execution_rows if row["kind"] == "attempt"]
+    attempt_rows.sort(key=lambda row: (row["started"], row["id"]))
+    attempts = []
+    for index, row in enumerate(attempt_rows, 1):
+        data = execution_data(row)
+        attempts.append({
+            "id": str(row["id"]),
+            "number": index,
+            "counter": data.get("attempt", index),
+            "startedAt": iso(moment(row.get("started"))),
+            "endedAt": iso(moment(row.get("ended"))),
+            "open": row.get("ended") is None,
+            "notes": attempt_snapshot(row, data.get("notes")),
+        })
+    if attempts:
+        coverage = "recorded"
+    elif task and phase == "queued" and task_attempts == 0:
+        coverage = "not_started"
+    else:
+        coverage = "unavailable"
+    return {"attemptCount": len(attempts), "coverage": coverage, "attempts": attempts}
+
+
+def _build_ci_summary(run_rows, jobs, task, breakdown, ci_intervals, now):
+    job_intervals = [(job["started_at"], job["completed_at"]) for job in jobs
+                     if job["started_at"] and job["completed_at"]]
+    job_seconds = intervals_duration(job_intervals, now)
+    job_wall = union_duration(job_intervals, now)
+    completed_runs = [run for run in run_rows if run["status"] == "completed"]
+    jobs_complete = bool(completed_runs) and all(run["jobsFetched"] for run in completed_runs)
+    failures = sum(1 for run in run_rows if run["conclusion"] in FAILURE_CONCLUSIONS)
+    incomplete_jobs = sum(
+        1 for run in run_rows if run["status"] == "completed" and not run["jobsFetched"])
+    boundary_gaps = sum(
+        1 for run in run_rows
+        if not run["boundaryKnown"] or not run["startedAt"] or not run["endedAt"])
+    expected = []
+    if task and task.get("workflows"):
+        try:
+            expected = json.loads(task["workflows"])
+        except (TypeError, ValueError):
+            expected = []
+    current_revision = (task or {}).get("revision")
+    current_runs = ([run for run in run_rows if run["revision"] == current_revision]
+                    if current_revision else run_rows)
+    missing_paths = sorted(set(expected) - {run["path"] for run in current_runs})
+    ci_coverage = "recorded"
+    ci_reason = ""
+    if not run_rows:
+        ci_coverage = "unavailable"
+        ci_reason = ("Push CI was expected but no GitHub run details were recorded."
+                     if expected else "No push CI run details were recorded for this issue.")
+    elif expected and not current_runs:
+        ci_coverage = "unavailable"
+        ci_reason = "No GitHub run details were recorded for the current revision."
+    else:
+        issues = []
+        if missing_paths:
+            issues.append("No run details for " + ", ".join(missing_paths) + ".")
+        if boundary_gaps:
+            issues.append("Some run durations use the last recorded observation or have unknown boundaries.")
+        if incomplete_jobs:
+            issues.append("Some GitHub job details were unavailable.")
+        if issues:
+            ci_coverage = "partial"
+            ci_reason = " ".join(issues)
+    if jobs_complete and len(job_intervals) == len(jobs):
+        job_coverage = "recorded"
+    elif jobs:
+        job_coverage = "partial"
+    else:
+        job_coverage = "unavailable"
+    ci_wall = union_duration(ci_intervals, now)
+    ci_overlap = (max(0.0, breakdown["ci_workflow"] - ci_wall)
+                  if breakdown["ci_workflow"] is not None else None)
+    return {
+        "coverage": ci_coverage,
+        "reason": ci_reason,
+        "runs": run_rows,
+        "runCount": len({run["runId"] for run in run_rows}),
+        "attemptCount": len(run_rows),
+        "jobCount": len(jobs),
+        "failureCount": failures,
+        "expectedWorkflows": expected,
+        "missingWorkflows": missing_paths,
+        "currentRevision": current_revision,
+        "boundaryGaps": boundary_gaps,
+        "workflowSeconds": breakdown["ci_workflow"],
+        "wallSeconds": ci_wall,
+        "jobSeconds": job_seconds if job_intervals else None,
+        "jobWallSeconds": job_wall if job_intervals else None,
+        "jobLowerBound": bool(jobs) and (not jobs_complete or len(job_intervals) < len(jobs)),
+        "jobCoverage": job_coverage,
+        "waitingSeconds": breakdown.get("ci_wait"),
+        "discoverySeconds": breakdown.get("ci_discovery"),
+        "overlapSeconds": ci_overlap,
+        "lowerBound": bool(boundary_gaps or incomplete_jobs),
+    }, boundary_gaps
+
+
+def _build_diagnostics(runner, identifier, task):
+    artifacts = runner.artifacts(identifier)
+    log_text, log_truncated = bounded_file(artifacts / "worker.log", LOG_BYTES)
+    checks, checks_truncated = bounded_file(artifacts / "checks.sh", CHECKS_BYTES)
+    return {
+        "workerLog": {
+            "available": log_text is not None,
+            "text": redact(log_text) if log_text is not None else "",
+            "truncated": log_truncated,
+            "detail": "" if log_text is not None else "No worker log is available.",
+        },
+        "checks": {
+            "available": checks is not None,
+            "command": redact(checks).strip() if checks is not None else "",
+            "truncated": checks_truncated,
+            "detail": "" if checks is not None else "No verification command is available.",
+        },
+        "verification": {
+            "exit": task.get("check_exit") if task else None,
+            "detail": redact(task.get("detail"))[:8000] if task else "",
+            "available": bool(task) and task.get("check_exit") is not None,
+        },
+    }
 
 
 def execution_payload(identifier, issue, history, runner, now=None):
@@ -414,61 +567,10 @@ def execution_payload(identifier, issue, history, runner, now=None):
         "SELECT * FROM ci_runs WHERE issue=? ORDER BY run_started_at, run_id, attempt", (identifier,))]
     jobs = [dict(row) for row in runner.rows(
         "SELECT * FROM ci_jobs WHERE issue=? ORDER BY started_at, job_id", (identifier,))]
-    jobs_by_run = {}
-    for job in jobs:
-        jobs_by_run.setdefault((job["run_id"], job["attempt"]), []).append(job)
+    run_rows = _build_run_rows(runs, jobs)
+    worker = _build_worker_summary(execution_rows, task, phase, task_attempts)
 
-    run_rows = []
-    for run in runs:
-        started, ended, boundary_known, boundary_source = run_interval(run)
-        jobs_for_run = [{
-            "jobId": job["job_id"], "name": job["name"], "status": job["status"],
-            "conclusion": job["conclusion"], "startedAt": job["started_at"],
-            "completedAt": job["completed_at"], "url": job["url"],
-            "diagnostic": redact(job["diagnostic"]),
-        } for job in jobs_by_run.get((run["run_id"], run["attempt"]), [])]
-        run_rows.append({
-            "runId": run["run_id"], "attempt": run["attempt"],
-            "workflow": run["workflow"], "path": run["path"],
-            "revision": run["revision"],
-            "status": run["status"], "conclusion": run["conclusion"],
-            "url": run["url"],
-            "attemptUrl": (f"{run['url']}/attempts/{run['attempt']}"
-                           if "/actions/runs/" in (run["url"] or "")
-                           and "/attempts/" not in (run["url"] or "") else run["url"]),
-            "createdAt": run["created_at"],
-            "startedAt": started, "updatedAt": run["updated_at"],
-            "completedAt": run["completed_at"], "observedAt": iso(moment(run["observed"])),
-            "endedAt": ended, "boundaryKnown": boundary_known,
-            "boundarySource": boundary_source, "ongoing": run["status"] != "completed",
-            "diagnostic": redact(run["diagnostic"]),
-            "jobsFetched": bool(run["jobs_fetched"]), "jobs": jobs_for_run,
-        })
-
-    attempt_rows = [row for row in execution_rows if row["kind"] == "attempt"]
-    attempt_rows.sort(key=lambda row: (row["started"], row["id"]))
-    attempts = []
-    for index, row in enumerate(attempt_rows, 1):
-        data = execution_data(row)
-        notes = attempt_snapshot(row, data.get("notes"))
-        attempts.append({
-            "id": str(row["id"]),
-            "number": index,
-            "counter": data.get("attempt", index),
-            "startedAt": iso(moment(row.get("started"))),
-            "endedAt": iso(moment(row.get("ended"))),
-            "open": row.get("ended") is None,
-            "notes": notes,
-        })
-    worker = {
-        "attemptCount": len(attempts),
-        "coverage": ("recorded" if attempts else
-                     "not_started" if task and phase == "queued" and task_attempts == 0
-                     else "unavailable"),
-        "attempts": attempts,
-    }
-
-    timeline = [{**event} for event in events]
+    timeline = list(events)
     for run in run_rows:
         timeline.append({
             "id": f"github-{run['runId']}-{run['attempt']}", "kind": "ci_run",
@@ -503,96 +605,41 @@ def execution_payload(identifier, issue, history, runner, now=None):
     }) or any(event["kind"] == "attempt" for event in events)
     has_ci = bool(task and (task.get("revision") or task.get("workflows")
                             or phase in {"ci", "finishing"}))
-    categories = ("startup", "worker", "verification", "coordinator", "publication",
-                  "ci_wait", "ci_discovery")
+    queued = bool(task and phase == "queued")
+    working = bool(task and tracking and phase == "working")
+    proven_zero = {
+        "startup": queued and task_attempts == 0,
+        "worker": (queued and task_attempts == 0) or working,
+        "verification": queued or working,
+        "coordinator": tracking,
+        "publication": bool(
+            task and not task.get("revision")
+            and phase not in {"publishing", "ci", "finishing", "done", "finish_failed"}
+            and (tracking or phase == "queued")
+        ),
+        "ci_wait": bool(task and not has_ci and tracking),
+        "ci_discovery": bool(task and not has_ci and tracking),
+    }
     missing_categories = []
-    for category in categories:
+    for category, is_zero in proven_zero.items():
         if category in breakdown:
             continue
-        value = None
-        if category == "coordinator":
-            value = 0.0 if tracking else None
-        elif category == "startup":
-            if task and task_attempts == 0 and phase == "queued":
-                value = 0.0
-        elif category == "worker":
-            if task and ((task_attempts == 0 and phase == "queued")
-                         or (tracking and phase == "working")):
-                value = 0.0
-        elif category == "verification":
-            if task and (phase == "queued"
-                         or (tracking and phase == "working")):
-                value = 0.0
-        elif category == "publication":
-            if (task and not task.get("revision")
-                    and phase not in {"publishing", "ci", "finishing", "done", "finish_failed"}
-                    and (tracking or phase == "queued")):
-                value = 0.0
-        elif category in {"ci_wait", "ci_discovery"}:
-            if task and not has_ci and tracking:
-                value = 0.0
-        breakdown[category] = value
-        if value is None:
+        breakdown[category] = 0.0 if is_zero else None
+        if not is_zero:
             missing_categories.append(category)
     ci_intervals = [(run["startedAt"], run["endedAt"]) for run in run_rows
                     if run["startedAt"] and run["endedAt"]]
     ci_seconds = intervals_duration(ci_intervals, now)
     if run_rows:
         breakdown["ci_workflow"] = ci_seconds if ci_intervals else None
-        if breakdown["ci_workflow"] is None:
-            missing_categories.append("ci_workflow")
     else:
         breakdown["ci_workflow"] = None if has_ci or not tracking else 0.0
-        if breakdown["ci_workflow"] is None:
-            missing_categories.append("ci_workflow")
-    job_intervals = [(job["started_at"], job["completed_at"]) for job in jobs
-                     if job["started_at"] and job["completed_at"]]
-    job_seconds = intervals_duration(job_intervals, now)
-    job_wall = union_duration(job_intervals, now)
-    completed_runs = [run for run in run_rows if run["status"] == "completed"]
-    jobs_complete = bool(completed_runs) and all(run["jobsFetched"] for run in completed_runs)
-    job_value = job_seconds if job_intervals else None
+    if breakdown["ci_workflow"] is None:
+        missing_categories.append("ci_workflow")
+
     measured = sum(value for value in breakdown.values() if value is not None)
     wall = union_duration(intervals + ci_intervals, now)
-    waiting = breakdown.get("ci_wait")
-    discovery = breakdown.get("ci_discovery")
-    failures = sum(1 for run in run_rows if run["conclusion"] in FAILURE_CONCLUSIONS)
-    incomplete_jobs = sum(
-        1 for run in run_rows if run["status"] == "completed" and not run["jobsFetched"])
-    boundary_gaps = sum(
-        1 for run in run_rows
-        if not run["boundaryKnown"] or not run["startedAt"] or not run["endedAt"])
-    expected = []
-    if task and task.get("workflows"):
-        try:
-            expected = json.loads(task["workflows"])
-        except (TypeError, ValueError):
-            expected = []
-    current_revision = (task or {}).get("revision")
-    current_runs = ([run for run in run_rows if run["revision"] == current_revision]
-                    if current_revision else run_rows)
-    observed_paths = {run["path"] for run in current_runs}
-    missing_paths = sorted(set(expected) - observed_paths)
-    ci_coverage = "recorded"
-    ci_reason = ""
-    if not run_rows:
-        ci_coverage = "unavailable"
-        ci_reason = ("Push CI was expected but no GitHub run details were recorded."
-                     if expected else "No push CI run details were recorded for this issue.")
-    elif expected and not current_runs:
-        ci_coverage = "unavailable"
-        ci_reason = "No GitHub run details were recorded for the current revision."
-    else:
-        issues = []
-        if missing_paths:
-            issues.append("No run details for " + ", ".join(missing_paths) + ".")
-        if boundary_gaps:
-            issues.append("Some run durations use the last recorded observation or have unknown boundaries.")
-        if incomplete_jobs:
-            issues.append("Some GitHub job details were unavailable.")
-        if issues:
-            ci_coverage = "partial"
-            ci_reason = " ".join(issues)
+    ci_summary, boundary_gaps = _build_ci_summary(run_rows, jobs, task, breakdown, ci_intervals, now)
     execution_coverage = "recorded"
     execution_reason = ""
     if not events and not run_rows:
@@ -609,32 +656,7 @@ def execution_payload(identifier, issue, history, runner, now=None):
         execution_coverage = "partial"
         execution_reason = "Records predate this timeline for: " + ", ".join(missing_categories) + "."
 
-    artifacts = runner.artifacts(identifier)
-    log_text, log_truncated = bounded_file(artifacts / "worker.log", LOG_BYTES)
-    checks, checks_truncated = bounded_file(artifacts / "checks.sh", CHECKS_BYTES)
-    diagnostics = {
-        "workerLog": {
-            "available": log_text is not None,
-            "text": redact(log_text) if log_text is not None else "",
-            "truncated": log_truncated,
-            "detail": "" if log_text is not None else "No worker log is available.",
-        },
-        "checks": {
-            "available": checks is not None,
-            "command": redact(checks).strip() if checks is not None else "",
-            "truncated": checks_truncated,
-            "detail": "" if checks is not None else "No verification command is available.",
-        },
-        "verification": {
-            "exit": task.get("check_exit") if task else None,
-            "detail": redact(task.get("detail"))[:8000] if task else "",
-            "available": bool(task) and task.get("check_exit") is not None,
-        },
-    }
     project = issue.get("project")
-    ci_wall = union_duration(ci_intervals, now)
-    ci_overlap = (max(0.0, breakdown["ci_workflow"] - ci_wall)
-                  if breakdown["ci_workflow"] is not None else None)
     return {
         "issue": {
             "identifier": identifier, "title": issue.get("title", ""),
@@ -654,30 +676,7 @@ def execution_payload(identifier, issue, history, runner, now=None):
             "measuredSeconds": measured,
             "wallSeconds": wall,
             "overlapSeconds": max(0.0, measured - wall),
-            "ci": {
-                "coverage": ci_coverage,
-                "reason": ci_reason,
-                "runs": run_rows,
-                "runCount": len({run["runId"] for run in run_rows}),
-                "attemptCount": len(run_rows),
-                "jobCount": len(jobs),
-                "failureCount": failures,
-                "expectedWorkflows": expected,
-                "missingWorkflows": missing_paths,
-                "currentRevision": current_revision,
-                "boundaryGaps": boundary_gaps,
-                "workflowSeconds": breakdown["ci_workflow"],
-                "wallSeconds": ci_wall,
-                "jobSeconds": job_value,
-                "jobWallSeconds": job_wall if job_intervals else None,
-                "jobLowerBound": bool(jobs) and (not jobs_complete or len(job_intervals) < len(jobs)),
-                "jobCoverage": ("recorded" if jobs_complete and len(job_intervals) == len(jobs)
-                                else "partial" if jobs else "unavailable"),
-                "waitingSeconds": waiting,
-                "discoverySeconds": discovery,
-                "overlapSeconds": ci_overlap,
-                "lowerBound": bool(boundary_gaps or incomplete_jobs),
-            },
-            "diagnostics": diagnostics,
+            "ci": ci_summary,
+            "diagnostics": _build_diagnostics(runner, identifier, task),
         },
     }

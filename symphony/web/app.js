@@ -93,6 +93,7 @@ const proposalErrors = new Map();
 const priorityIcons = ["ellipsis", "zap", "signal", "signal-medium", "signal-low"];
 let issueCache = new Map();
 const activeWorkerPhases = new Set(["working", "publishing", "ci", "finishing"]);
+const blockedWorkerPhases = new Set(["parked", "blocked", "finish_failed"]);
 const issueMoves = new Map();
 const issueMoveErrors = new Map();
 let issueDrag = null;
@@ -108,6 +109,8 @@ const SHORTCUTS_KEY = "symphony.shortcuts";
 const COMPOSER_DRAFTS_KEY = "symphony.composerDrafts";
 const SELECTED_PROJECT_KEY = "symphony.selectedProject";
 const APPEARANCE_KEY = "symphony.appearance";
+const APPEARANCE_THEMES = ["system", "light", "dark"];
+const SYNTAX_THEMES = ["neutral", "github", "nord"];
 const spotlightTrigger = byId("spotlight-open");
 const spotlightTriggerKeys = byId("spotlight-trigger-keys");
 const spotlightDialog = byId("spotlight-dialog");
@@ -225,6 +228,10 @@ function prefersReducedMotion() {
   return Boolean(globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
 }
 
+function canAnimate(el) {
+  return Boolean(el) && !prefersReducedMotion() && typeof el.animate === "function";
+}
+
 function clearMotionStyles(el, props = ["overflow", "transform", "height"]) {
   if (!el?.style) return;
   for (const prop of props) el.style[prop] = "";
@@ -246,7 +253,7 @@ function springAnimate(el, keyframes, options = {}, onDone = null, cleanupProps 
     return null;
   }
   cancelElementMotion(el, cleanupProps);
-  if (prefersReducedMotion() || typeof el.animate !== "function") {
+  if (!canAnimate(el)) {
     onDone?.("skipped");
     return null;
   }
@@ -294,11 +301,11 @@ function bindBouncyDetails(details, onStateChange = null) {
     if (event.target?.closest?.("button, a, input, select, textarea")) return;
     event.preventDefault();
     const start = details.getBoundingClientRect().height;
-    const opening = details.dataset.closing === "true" ? true : !details.open;
+    const opening = details.dataset.closing === "true" || !details.open;
     if (opening) delete details.dataset.closing;
     else details.dataset.closing = "true";
     onStateChange?.(opening, details);
-    if (prefersReducedMotion() || typeof details.animate !== "function") {
+    if (!canAnimate(details)) {
       delete details.dataset.closing;
       cancelElementMotion(details, ["overflow", "height", "transform"]);
       details.open = opening;
@@ -345,7 +352,7 @@ function openModal(dialog) {
 
 function closeModal(dialog, {immediate = false} = {}) {
   if (!dialog?.open) return;
-  if (immediate || prefersReducedMotion() || typeof dialog.animate !== "function") {
+  if (immediate || !canAnimate(dialog)) {
     if (dialog.dataset) delete dialog.dataset.closing;
     cancelElementMotion(dialog, ["transform", "opacity"]);
     dialog.close?.();
@@ -375,7 +382,7 @@ function bindAnimatedDialog(dialog, {backdropClose = false, canCancel = null} = 
       event.preventDefault();
       return;
     }
-    if (prefersReducedMotion() || typeof dialog.animate !== "function") return;
+    if (!canAnimate(dialog)) return;
     event.preventDefault();
     closeModal(dialog);
   });
@@ -410,6 +417,20 @@ function element(tag, text, className) {
   if (text) node.textContent = text;
   if (className) node.className = className;
   return node;
+}
+
+function externalLink(text, href, className = "") {
+  const link = element("a", text, className);
+  link.href = href;
+  link.target = "_blank";
+  link.rel = "noreferrer";
+  return link;
+}
+
+function setFeedback(node, text = "", isError = false) {
+  if (!node) return;
+  node.textContent = text;
+  node.dataset.error = isError ? "true" : "";
 }
 
 function icon(name, namespace = "lucide") {
@@ -448,50 +469,48 @@ function projectLabel(project) {
   return label;
 }
 
-function loadProjectOrder() {
+function readStorageJson(key, fallback) {
   try {
-    const raw = globalThis.localStorage?.getItem(PROJECT_ORDER_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    const raw = globalThis.localStorage?.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
   } catch {
-    return [];
+    return fallback;
   }
+}
+
+function writeStorageItem(key, value) {
+  try {
+    globalThis.localStorage?.setItem(key, value);
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
+
+function loadProjectOrder() {
+  const parsed = readStorageJson(PROJECT_ORDER_KEY, []);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 function saveProjectOrder(ids) {
-  try {
-    globalThis.localStorage?.setItem(PROJECT_ORDER_KEY, JSON.stringify(ids));
-  } catch {
-    // Ignore storage unavailability.
-  }
+  writeStorageItem(PROJECT_ORDER_KEY, JSON.stringify(ids));
 }
 
 function loadComposerDrafts() {
-  try {
-    const raw = globalThis.localStorage?.getItem(COMPOSER_DRAFTS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const clean = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string" && v) clean[k] = v;
-    }
-    return clean;
-  } catch {
-    return {};
+  const parsed = readStorageJson(COMPOSER_DRAFTS_KEY, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === "string" && v) clean[k] = v;
   }
+  return clean;
 }
 
 function saveComposerDrafts() {
-  try {
-    const obj = {};
-    for (const [k, v] of composerDrafts.entries()) {
-      if (typeof v === "string" && v) obj[k] = v;
-    }
-    globalThis.localStorage?.setItem(COMPOSER_DRAFTS_KEY, JSON.stringify(obj));
-  } catch {
-    // Ignore storage unavailability.
+  const obj = {};
+  for (const [k, v] of composerDrafts.entries()) {
+    if (typeof v === "string" && v) obj[k] = v;
   }
+  writeStorageItem(COMPOSER_DRAFTS_KEY, JSON.stringify(obj));
 }
 
 function loadSelectedProject() {
@@ -505,60 +524,38 @@ function loadSelectedProject() {
 
 function saveSelectedProject(project) {
   hasSavedSelectedProject = true;
-  try {
-    globalThis.localStorage?.setItem(SELECTED_PROJECT_KEY, project || "");
-  } catch {
-    // Ignore storage unavailability.
-  }
+  writeStorageItem(SELECTED_PROJECT_KEY, project || "");
 }
 
 function loadCachedAppearance() {
-  const defaults = {showTimestamps: false, theme: "system", syntaxTheme: "neutral"};
-  try {
-    const raw = globalThis.localStorage?.getItem(APPEARANCE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw);
-    const theme = ["system", "light", "dark"].includes(parsed?.theme) ? parsed.theme : "system";
-    const syntaxTheme = ["neutral", "github", "nord"].includes(parsed?.syntaxTheme) ? parsed.syntaxTheme : "neutral";
-    return {showTimestamps: Boolean(parsed?.showTimestamps), theme, syntaxTheme};
-  } catch {
-    return defaults;
-  }
+  const parsed = readStorageJson(APPEARANCE_KEY, null);
+  const theme = APPEARANCE_THEMES.includes(parsed?.theme) ? parsed.theme : "system";
+  const syntaxTheme = SYNTAX_THEMES.includes(parsed?.syntaxTheme) ? parsed.syntaxTheme : "neutral";
+  return {showTimestamps: Boolean(parsed?.showTimestamps), theme, syntaxTheme};
 }
 
 function loadIssueDisclosures() {
-  try {
-    const saved = JSON.parse(globalThis.localStorage?.getItem(ISSUE_DISCLOSURES_KEY) || "{}");
-    return {plans: Array.isArray(saved?.plans) ? saved.plans : [], groups: Array.isArray(saved?.groups) ? saved.groups : []};
-  } catch {
-    return {plans: [], groups: []};
-  }
+  const saved = readStorageJson(ISSUE_DISCLOSURES_KEY, null);
+  return {
+    plans: Array.isArray(saved?.plans) ? saved.plans : [],
+    groups: Array.isArray(saved?.groups) ? saved.groups : [],
+  };
 }
 
 function saveIssueDisclosures() {
-  try {
-    globalThis.localStorage?.setItem(ISSUE_DISCLOSURES_KEY,
-      JSON.stringify({plans: [...expandedPlans], groups: [...collapsedGroups]}));
-  } catch {
-    // Keep in-page state when browser storage is unavailable.
-  }
+  writeStorageItem(ISSUE_DISCLOSURES_KEY,
+    JSON.stringify({plans: [...expandedPlans], groups: [...collapsedGroups]}));
 }
 
 function applyAppearance(next, persistLocal = true) {
   if (!next || typeof next !== "object") return;
-  const theme = ["system", "light", "dark"].includes(next.theme) ? next.theme : appearanceState.theme;
+  const theme = APPEARANCE_THEMES.includes(next.theme) ? next.theme : appearanceState.theme;
   const showTimestamps = typeof next.showTimestamps === "boolean"
     ? next.showTimestamps : appearanceState.showTimestamps;
-  const syntaxTheme = ["neutral", "github", "nord"].includes(next.syntaxTheme)
+  const syntaxTheme = SYNTAX_THEMES.includes(next.syntaxTheme)
     ? next.syntaxTheme : appearanceState.syntaxTheme;
   appearanceState = {showTimestamps, theme, syntaxTheme};
-  if (persistLocal) {
-    try {
-      globalThis.localStorage?.setItem(APPEARANCE_KEY, JSON.stringify(appearanceState));
-    } catch {
-      // Ignore storage unavailability.
-    }
-  }
+  if (persistLocal) writeStorageItem(APPEARANCE_KEY, JSON.stringify(appearanceState));
   const root = document.documentElement;
   if (root?.dataset) {
     if (theme === "light" || theme === "dark") root.dataset.theme = theme;
@@ -610,6 +607,16 @@ async function api(path, options) {
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || response.statusText);
   return body;
+}
+
+function postJson(path, payload, signal) {
+  const options = {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Symphony": "1"},
+    body: JSON.stringify(payload),
+  };
+  if (signal !== undefined) options.signal = signal;
+  return api(path, options);
 }
 
 function renderControlOutcome(outcome) {
@@ -707,11 +714,13 @@ function renderControlNotice(control) {
   }
   notice.hidden = false;
   notice.dataset.tone = control.state === "hard_stopped" ? "danger" : "draining";
-  text.textContent = control.state === "draining"
-    ? "Symphony is draining: new coordinator turns and worker dispatches are held while active work finishes."
-    : control.state === "hard_stopped"
-    ? "Symphony is paused after a hard stop. Open Config to review the outcome or resume."
-    : "Symphony is paused: new coordinator turns and worker dispatches are held until resumed.";
+  if (control.state === "draining") {
+    text.textContent = "Symphony is draining: new coordinator turns and worker dispatches are held while active work finishes.";
+  } else if (control.state === "hard_stopped") {
+    text.textContent = "Symphony is paused after a hard stop. Open Config to review the outcome or resume.";
+  } else {
+    text.textContent = "Symphony is paused: new coordinator turns and worker dispatches are held until resumed.";
+  }
 }
 
 function openHardStopConfirmation() {
@@ -747,80 +756,59 @@ function openHardStopConfirmation() {
   hardStopCancel?.focus?.({preventScroll: true});
 }
 
-function renderConfigProviders() {
-  const data = configData;
-  const secretNames = byId("config-secret-names");
-  if (secretNames) {
-    const names = data?.coordinatorSecrets || [];
-    secretNames.textContent = names.length ? names.join(", ") : data ? "No variables saved." : "";
-    byId("config-secret-options").replaceChildren(...names.map((name) => {
-      const option = element("option");
-      option.value = name;
-      return option;
-    }));
-    for (const formId of ["config-secret-form", "config-mcp-form"]) {
-      for (const control of byId(formId).querySelectorAll("input, textarea, button")) {
-        control.disabled = !data || configPending;
-      }
-    }
-    const template = byId("config-mcp-template");
-    if (data && !template.dataset.loaded) {
-      template.value = JSON.stringify(data.customMcpServers || {}, null, 2);
-      template.dataset.loaded = "1";
-    }
-  }
-  renderControlSection(data?.control || null);
-  if (data?.appearance) applyAppearance(data.appearance);
-  if (configAppearanceTimestamps) configAppearanceTimestamps.disabled = configPending;
-  if (configAppearanceTheme) configAppearanceTheme.disabled = configPending;
-  if (configAppearanceSyntaxTheme) configAppearanceSyntaxTheme.disabled = configPending;
-  if (configAutoUpdate) {
-    configAutoUpdate.checked = data?.autoUpdate !== false;
-    configAutoUpdate.disabled = !data || configPending;
-  }
+function renderConfigSkills(data) {
   const skillsStatus = byId("config-skills-status");
   const skillsList = byId("config-skills-list");
-  if (skillsStatus && skillsList) {
-    if (!data) {
-      skillsStatus.textContent = "Loading available skills…";
-      skillsList.hidden = true;
-      skillsList.replaceChildren();
-    } else {
-      const skills = Array.isArray(data.skills) ? data.skills : [];
-      skillsStatus.textContent = skills.length
-        ? `${skills.length} skill${skills.length === 1 ? "" : "s"} available to the coordinator.`
-        : "No skills are currently available.";
-      skillsList.hidden = !skills.length;
-      skillsList.replaceChildren(...skills.map((skill) => {
-        const item = element("li", "", "config-skill-item");
-        const head = element("div", "", "config-skill-head");
-        head.append(element("span", skill.name || "", "config-skill-name"));
-        if (skill.scope) head.append(element("span", skill.scope, "config-skill-scope"));
-        item.append(head);
-        if (skill.description) item.append(element("p", skill.description, "config-skill-desc"));
-        return item;
-      }));
-    }
+  if (!skillsStatus || !skillsList) return;
+  if (!data) {
+    skillsStatus.textContent = "Loading available skills…";
+    skillsList.hidden = true;
+    skillsList.replaceChildren();
+    return;
   }
-  const openCode = data?.opencodeGo;
+  const skills = Array.isArray(data.skills) ? data.skills : [];
+  if (skills.length) {
+    const noun = skills.length === 1 ? "skill" : "skills";
+    skillsStatus.textContent = `${skills.length} ${noun} available to the coordinator.`;
+  } else {
+    skillsStatus.textContent = "No skills are currently available.";
+  }
+  skillsList.hidden = !skills.length;
+  skillsList.replaceChildren(...skills.map((skill) => {
+    const item = element("li", "", "config-skill-item");
+    const head = element("div", "", "config-skill-head");
+    head.append(element("span", skill.name || "", "config-skill-name"));
+    if (skill.scope) head.append(element("span", skill.scope, "config-skill-scope"));
+    item.append(head);
+    if (skill.description) item.append(element("p", skill.description, "config-skill-desc"));
+    return item;
+  }));
+}
+
+function renderOpenCodeConfig(openCode) {
   if (!openCode) {
-    configOpenCodeStatus.textContent = "Loading OpenCode Go status…";
-    configOpenCodeStatus.dataset.error = "";
+    setFeedback(configOpenCodeStatus, "Loading OpenCode Go status…");
     configOpenCodeKey.disabled = true;
     configOpenCodeSave.disabled = true;
     configOpenCodeClear.disabled = true;
-  } else {
-    configOpenCodeStatus.dataset.error = openCode.malformed ? "true" : "";
-    configOpenCodeStatus.textContent = openCode.malformed
-      ? "Stored auth file is unreadable. Wait for idle before replacing or removing it."
-      : (openCode.configured ? "API key configured on PVC." : "Not configured.")
-        + (openCode.busy ? " Worker active; changes are paused until idle." : "");
-    const disabled = configPending || Boolean(openCode.busy);
-    configOpenCodeKey.disabled = disabled;
-    configOpenCodeSave.disabled = disabled;
-    configOpenCodeClear.disabled = disabled || (!openCode.configured && !openCode.malformed);
+    return;
   }
-  const agyCfg = data?.antigravity;
+  let statusText;
+  if (openCode.malformed) {
+    statusText = "Stored auth file is unreadable. Wait for idle before replacing or removing it.";
+  } else {
+    const base = openCode.configured ? "API key configured on PVC." : "Not configured.";
+    const busy = openCode.busy ? " Worker active; changes are paused until idle." : "";
+    statusText = base + busy;
+  }
+  setFeedback(configOpenCodeStatus, statusText, Boolean(openCode.malformed));
+  const disabled = configPending || Boolean(openCode.busy);
+  configOpenCodeKey.disabled = disabled;
+  configOpenCodeSave.disabled = disabled;
+  configOpenCodeClear.disabled = disabled || (!openCode.configured && !openCode.malformed);
+}
+
+function renderAntigravityConfig(agyCfg) {
   if (!agyCfg) {
     configAntigravityStatus.textContent = "Loading Antigravity account…";
     configAntigravityDetails.hidden = true;
@@ -847,12 +835,8 @@ function renderConfigProviders() {
   configAntigravityDetails.textContent = parts.join(" · ");
   configAntigravityDetails.hidden = !parts.length;
   if (agyCfg.login?.url) {
-    const link = element("a", "Open Google sign-in");
-    link.href = agyCfg.login.url;
-    link.target = "_blank";
-    link.rel = "noreferrer";
     configAntigravityLogin.replaceChildren(
-      link,
+      externalLink("Open Google sign-in", agyCfg.login.url),
       document.createTextNode(" and paste the authorization code below within 60 seconds."),
     );
     configAntigravityLogin.hidden = false;
@@ -914,6 +898,43 @@ function renderConfigProviders() {
   configAntigravitySubmit.disabled = configPending;
 }
 
+function renderConfigProviders() {
+  const data = configData;
+  const secretNames = byId("config-secret-names");
+  if (secretNames) {
+    const names = data?.coordinatorSecrets || [];
+    if (names.length) secretNames.textContent = names.join(", ");
+    else secretNames.textContent = data ? "No variables saved." : "";
+    byId("config-secret-options").replaceChildren(...names.map((name) => {
+      const option = element("option");
+      option.value = name;
+      return option;
+    }));
+    for (const formId of ["config-secret-form", "config-mcp-form"]) {
+      for (const control of byId(formId).querySelectorAll("input, textarea, button")) {
+        control.disabled = !data || configPending;
+      }
+    }
+    const template = byId("config-mcp-template");
+    if (data && !template.dataset.loaded) {
+      template.value = JSON.stringify(data.customMcpServers || {}, null, 2);
+      template.dataset.loaded = "1";
+    }
+  }
+  renderControlSection(data?.control || null);
+  if (data?.appearance) applyAppearance(data.appearance);
+  if (configAppearanceTimestamps) configAppearanceTimestamps.disabled = configPending;
+  if (configAppearanceTheme) configAppearanceTheme.disabled = configPending;
+  if (configAppearanceSyntaxTheme) configAppearanceSyntaxTheme.disabled = configPending;
+  if (configAutoUpdate) {
+    configAutoUpdate.checked = data?.autoUpdate !== false;
+    configAutoUpdate.disabled = !data || configPending;
+  }
+  renderConfigSkills(data);
+  renderOpenCodeConfig(data?.opencodeGo);
+  renderAntigravityConfig(data?.antigravity);
+}
+
 async function loadConfigState() {
   const request = ++configDataRequest;
   renderConfigProviders();
@@ -924,8 +945,7 @@ async function loadConfigState() {
     renderConfigProviders();
   } catch (error) {
     if (request !== configDataRequest || !configDialog.open) return;
-    configOpenCodeStatus.textContent = "Could not load configuration: " + error.message;
-    configOpenCodeStatus.dataset.error = "true";
+    setFeedback(configOpenCodeStatus, "Could not load configuration: " + error.message, true);
     configAntigravityStatus.textContent = "Could not load configuration: " + error.message;
   }
 }
@@ -933,28 +953,19 @@ async function loadConfigState() {
 async function mutateConfig(payload, feedbackNode, successText, clearInput = false) {
   if (configPending) return;
   configPending = true;
-  feedbackNode.textContent = "";
-  feedbackNode.dataset.error = "";
+  setFeedback(feedbackNode);
   renderConfigProviders();
   try {
-    const result = await api("/api/config", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(55000),
-    });
-    configData = result;
+    configData = await postJson("/api/config", payload, AbortSignal.timeout(55000));
     if (clearInput) {
       configOpenCodeKey.value = "";
       configAntigravityCode.value = "";
     }
-    feedbackNode.textContent = successText;
-    feedbackNode.dataset.error = "";
+    setFeedback(feedbackNode, successText);
     wakePoll();
     return true;
   } catch (error) {
-    feedbackNode.textContent = error.message;
-    feedbackNode.dataset.error = "true";
+    setFeedback(feedbackNode, error.message, true);
     loadConfigState();
   } finally {
     configPending = false;
@@ -965,8 +976,7 @@ async function mutateConfig(payload, feedbackNode, successText, clearInput = fal
 async function loadConfigAgents() {
   const request = ++configRequest;
   configContent.replaceChildren();
-  configStatus.textContent = "Loading global AGENTS.md…";
-  configStatus.dataset.error = "";
+  setFeedback(configStatus, "Loading global AGENTS.md…");
   try {
     const result = await api("/api/agents");
     if (request !== configRequest || !configDialog.open) return;
@@ -975,26 +985,20 @@ async function loadConfigAgents() {
     configStatus.textContent = content ? "" : "No global defaults are currently defined.";
   } catch (error) {
     if (request !== configRequest || !configDialog.open) return;
-    configStatus.textContent = "Could not load global AGENTS.md: " + error.message;
-    configStatus.dataset.error = "true";
+    setFeedback(configStatus, "Could not load global AGENTS.md: " + error.message, true);
   }
 }
 
 function openConfig() {
   configButton.setAttribute("aria-expanded", "true");
   configOpenCodeKey.value = "";
-  configOpenCodeFeedback.textContent = "";
-  configOpenCodeFeedback.dataset.error = "";
+  setFeedback(configOpenCodeFeedback);
   configAntigravityCode.value = "";
   if (configAntigravityName) configAntigravityName.value = "";
   renderedAccountsKey = "";
   renderedRenameAccountId = "";
-  configAntigravityFeedback.textContent = "";
-  configAntigravityFeedback.dataset.error = "";
-  if (configControlFeedback) {
-    configControlFeedback.textContent = "";
-    configControlFeedback.dataset.error = "";
-  }
+  setFeedback(configAntigravityFeedback);
+  setFeedback(configControlFeedback);
   configData = null;
   byId("config-secret-name").value = "";
   byId("config-secret-value").value = "";
@@ -1003,8 +1007,8 @@ function openConfig() {
   delete template.dataset.loaded;
   template.removeAttribute("aria-invalid");
   template.setAttribute("aria-describedby", "config-mcp-hint");
-  byId("config-secret-feedback").textContent = "";
-  byId("config-mcp-feedback").textContent = "";
+  setFeedback(byId("config-secret-feedback"));
+  setFeedback(byId("config-mcp-feedback"));
   openModal(configDialog);
   byId("config-close").focus();
   loadConfigState();
@@ -1020,9 +1024,7 @@ function renderRepoEnvButton() {
 }
 
 function setRepoEnvFeedback(text, error = false) {
-  const feedback = byId("repo-env-feedback");
-  feedback.textContent = text;
-  feedback.dataset.error = error ? "true" : "";
+  setFeedback(byId("repo-env-feedback"), text, error);
 }
 
 function addRepoEnvRow(name = "", initialValue = "") {
@@ -1165,12 +1167,11 @@ byId("repo-env-form")?.addEventListener("submit", async (event) => {
   setRepoEnvBusy(true);
   setRepoEnvFeedback("Saving .env…");
   try {
-    await api("/api/repo-env", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({repo: repoEnvDialog.dataset.repo, entries}),
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(55000)]),
-    });
+    await postJson(
+      "/api/repo-env",
+      {repo: repoEnvDialog.dataset.repo, entries},
+      AbortSignal.any([request.signal, AbortSignal.timeout(55000)]),
+    );
     if (request === repoEnvRequest && repoEnvDialog.open) closeModal(repoEnvDialog);
   } catch (error) {
     if (request !== repoEnvRequest || !repoEnvDialog.open) return;
@@ -1186,12 +1187,18 @@ function issueDeadline(value, today) {
   const days = Math.round((date - today) / 86400000);
   const formatted = date.toLocaleDateString([], {month: "short", day: "numeric",
     year: date.getFullYear() === today.getFullYear() ? undefined : "numeric"});
-  const label = days < 0 ? "Overdue · " + formatted : days === 0 ? "Today" : days === 1 ? "Tomorrow" : formatted;
+  let label = formatted;
+  if (days < 0) label = "Overdue · " + formatted;
+  else if (days === 0) label = "Today";
+  else if (days === 1) label = "Tomorrow";
+  let tone = "";
+  if (days < 0) tone = "danger";
+  else if (days <= 1) tone = "caution";
   const time = element("time", "", "issue-pill issue-deadline");
   time.append(icon("calendar-days"), element("span", label));
   time.dateTime = value;
   time.title = "Due " + formatted;
-  time.dataset.tone = days < 0 ? "danger" : days <= 1 ? "caution" : "";
+  time.dataset.tone = tone;
   return time;
 }
 
@@ -1248,8 +1255,7 @@ function renderIssue(issue, today, cardOnly = false) {
 
   const task = tasks.find((item) => item.issue === issue.identifier);
   const stateName = (task?.phase || issue.state.name).replaceAll("_", " ");
-  const blocked = ["parked", "blocked", "finish_failed"].includes(task?.phase || "")
-    || stateName.toLowerCase() === "blocked";
+  const blocked = blockedWorkerPhases.has(task?.phase) || stateName.toLowerCase() === "blocked";
   const state = element("span", "", "issue-state");
   state.title = stateName;
   state.setAttribute("role", "img");
@@ -1349,28 +1355,35 @@ function renderIssue(issue, today, cardOnly = false) {
       else expandedPlans.delete(issue.identifier);
       saveIssueDisclosures();
     });
-    if (!task && (!issue.state?.type || issue.state.type === "backlog")) {
-      if (issue.planHash) {
-        const actions = element("div", "", "plan-proposal-actions");
-        const accept = element("button", "", "plan-accept-button");
-        accept.type = "button";
-        const key = "card:" + issue.identifier + ":" + issue.planHash;
-        const alreadyApproved = approvedPlans.has(issue.identifier);
-        const busy = approvingPlans.has(issue.identifier);
-        accept.textContent = alreadyApproved ? "Approved" : busy ? "Approving…" : acceptPlanLabel(issue.identifier);
-        accept.disabled = alreadyApproved || busy;
-        accept.dataset.state = alreadyApproved ? "approved" : busy ? "pending" : "active";
-        const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
-        err.setAttribute("role", "status");
-        err.hidden = !proposalErrors.has(key);
-        actions.append(accept);
-        const preview = appendPlanOptions(actions, issue.identifier, issue.planHash, key,
-          issue.planPreview || hasLinearPreview(issue), alreadyApproved || busy,
-          issue.state?.name === "Backlog" && !queuedMessages.length ? issue.batchIssues : []);
-        accept.addEventListener("click", () => acceptPlan(issue.identifier, issue.planHash, key, false, preview.checked));
-        actions.append(err);
-        plan.append(actions);
+    if (!task && issue.planHash && (!issue.state?.type || issue.state.type === "backlog")) {
+      const actions = element("div", "", "plan-proposal-actions");
+      const accept = element("button", "", "plan-accept-button");
+      accept.type = "button";
+      const key = "card:" + issue.identifier + ":" + issue.planHash;
+      const alreadyApproved = approvedPlans.has(issue.identifier);
+      const busy = approvingPlans.has(issue.identifier);
+      let acceptText = acceptPlanLabel(issue.identifier);
+      let acceptState = "active";
+      if (alreadyApproved) {
+        acceptText = "Approved";
+        acceptState = "approved";
+      } else if (busy) {
+        acceptText = "Approving…";
+        acceptState = "pending";
       }
+      accept.textContent = acceptText;
+      accept.disabled = alreadyApproved || busy;
+      accept.dataset.state = acceptState;
+      const err = element("p", proposalErrors.get(key) || "", "plan-accept-error");
+      err.setAttribute("role", "status");
+      err.hidden = !proposalErrors.has(key);
+      actions.append(accept);
+      const previewInput = appendPlanOptions(actions, issue.identifier, issue.planHash, key,
+        issue.planPreview || hasLinearPreview(issue), alreadyApproved || busy,
+        issue.state?.name === "Backlog" && !queuedMessages.length ? issue.batchIssues : []);
+      accept.addEventListener("click", () => acceptPlan(issue.identifier, issue.planHash, key, false, previewInput.checked));
+      actions.append(err);
+      plan.append(actions);
     }
     row.append(plan);
   }
@@ -1384,12 +1397,11 @@ async function acceptPlan(issueId, planHash, errorKey, pause = false, preview = 
   syncApproveButtons();
   renderPanes();
   try {
-    await api("/api/approve", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      signal: AbortSignal.timeout(55000),
-      body: JSON.stringify({issue: issueId, planHash, preview, ...(pause ? {pause} : {})}),
-    });
+    await postJson(
+      "/api/approve",
+      {issue: issueId, planHash, preview, ...(pause ? {pause} : {})},
+      AbortSignal.timeout(55000),
+    );
     approvedPlans.add(issueId);
     planPreviewChoices.delete(issueId + ":" + planHash);
     wakePoll();
@@ -1405,11 +1417,7 @@ async function acceptPlan(issueId, planHash, errorKey, pause = false, preview = 
 async function resumePlan(issue, button) {
   button.disabled = true;
   try {
-    await api("/api/approve", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({issue, action: "resume"}),
-    });
+    await postJson("/api/approve", {issue, action: "resume"});
     heldIssues.delete(issue);
     renderPanes();
   } catch (error) {
@@ -1550,9 +1558,9 @@ function acceptPlanLabel(issueId) {
 function positionPopover(trigger, popup) {
   const anchor = trigger.getBoundingClientRect();
   const {width, height} = popup.getBoundingClientRect();
+  const preferredTop = anchor.top >= height + 16 ? anchor.top - height - 4 : anchor.bottom + 4;
   popup.style.left = Math.max(12, Math.min(anchor.left, window.innerWidth - width - 12)) + "px";
-  popup.style.top = Math.max(12, Math.min(anchor.top >= height + 16 ? anchor.top - height - 4 : anchor.bottom + 4,
-    window.innerHeight - height - 12)) + "px";
+  popup.style.top = Math.max(12, Math.min(preferredTop, window.innerHeight - height - 12)) + "px";
 }
 
 function liveIssueIndex() {
@@ -1584,6 +1592,15 @@ function planProposalState(issueId, msgId, latestByIssue, liveIssues) {
 
 function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
   if (!pendingPlanActionsEl) return;
+  const clearPending = () => {
+    pendingPlanActionsEl.hidden = true;
+    pendingPlanActionsEl.replaceChildren?.();
+    pendingPlanKey = "";
+  };
+  if (queuedMessages.length > 0) {
+    clearPending();
+    return;
+  }
   const children = [...(messages.children || [])];
   let latestBarrierId = 0;
   for (const node of children) {
@@ -1595,23 +1612,19 @@ function renderPendingPlanActions(containers, latestByIssue, liveIssues) {
   const lastChild = children[children.length - 1];
   const lastId = Number(lastChild?.dataset?.endId || lastChild?.dataset?.messageId) || 0;
   const hasAfterChat = Boolean(renderedStream || renderedActivityKey);
-  const pending = queuedMessages.length > 0
-    ? []
-    : containers
-      .filter((box) => {
-        if (box.dataset?.collapsedSession === "1") return false;
-        const issue = box.dataset.issue || "";
-        const msgId = Number(box.dataset.messageId) || 0;
-        if (!issue || !msgId || !box.dataset.planHash) return false;
-        if (msgId <= latestBarrierId) return false;
-        if (planProposalState(issue, msgId, latestByIssue, liveIssues) !== "active") return false;
-        return lastId > msgId || hasAfterChat;
-      })
-      .sort((a, b) => (Number(a.dataset.messageId) || 0) - (Number(b.dataset.messageId) || 0));
+  const pending = containers
+    .filter((box) => {
+      if (box.dataset?.collapsedSession === "1") return false;
+      const issue = box.dataset.issue || "";
+      const msgId = Number(box.dataset.messageId) || 0;
+      if (!issue || !msgId || !box.dataset.planHash) return false;
+      if (msgId <= latestBarrierId) return false;
+      if (planProposalState(issue, msgId, latestByIssue, liveIssues) !== "active") return false;
+      return lastId > msgId || hasAfterChat;
+    })
+    .sort((a, b) => (Number(a.dataset.messageId) || 0) - (Number(b.dataset.messageId) || 0));
   if (!pending.length) {
-    pendingPlanActionsEl.hidden = true;
-    pendingPlanActionsEl.replaceChildren?.();
-    pendingPlanKey = "";
+    clearPending();
     return;
   }
   const signature = pending.map((box) => {
@@ -1680,11 +1693,10 @@ function syncApproveButtons() {
     if (!button || !err) continue;
     const state = planProposalState(issue, msgId, latestByIssue, liveIssues);
     const busy = state === "active" && approvingPlans.has(issue);
-    button.textContent = state === "approved" ? "Approved"
-      : state === "closed" ? "Closed"
-      : state === "superseded" ? "Superseded"
-      : busy ? "Approving…"
-      : acceptPlanLabel(issue);
+    if (state === "approved") button.textContent = "Approved";
+    else if (state === "closed") button.textContent = "Closed";
+    else if (state === "superseded") button.textContent = "Superseded";
+    else button.textContent = busy ? "Approving…" : acceptPlanLabel(issue);
     button.disabled = state !== "active" || busy;
     if (button.disabled && planCardPopup?.anchor === button) planCardPopup.close();
     button.dataset.state = busy ? "pending" : state;
@@ -1722,11 +1734,7 @@ function syncApproveButtons() {
 }
 
 function postPreviewAction(issue, revision, action, feedback) {
-  return api("/api/preview", {
-    method: "POST",
-    headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-    body: JSON.stringify({issue, revision, action, feedback}),
-  });
+  return postJson("/api/preview", {issue, revision, action, feedback});
 }
 
 function confirmPreviewDiscard(issue) {
@@ -1872,7 +1880,8 @@ function previewIssueDrop(group, list, rows, state) {
   const dropped = {...issueDrag.issue, state, completedAt: now, canceledAt: now};
   const compare = issueGroupOrder(state.name);
   const index = rows.findIndex((issue) => compare(dropped, issue) < 0);
-  const anchor = rows.length ? list.children[index < 0 ? rows.length : index] : list.firstElementChild;
+  const anchorIndex = index < 0 ? rows.length : index;
+  const anchor = rows.length ? list.children[anchorIndex] : list.firstElementChild;
   shiftIssueCards(list, () => list.insertBefore(issueDrag.placeholder, anchor || null));
 }
 
@@ -1896,12 +1905,11 @@ async function moveIssue(issue, state, targetGroup) {
   renderPanes();
   settleIssueMove(identifier);
   try {
-    const result = await api("/api/issue-status", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      signal: AbortSignal.timeout(55000),
-      body: JSON.stringify({issue: identifier, state: state.name}),
-    });
+    const result = await postJson(
+      "/api/issue-status",
+      {issue: identifier, state: state.name},
+      AbortSignal.timeout(55000),
+    );
     move.pending = false;
     move.fields.state = result.state;
     move.fields.updatedAt = result.updatedAt || at;
@@ -1999,35 +2007,24 @@ function applyPaneState() {
 }
 
 function setPaneCollapsed(kind, collapsed) {
-  if (kind === "backlog") {
-    if (collapsed && !backlogCollapsed) backlogScroll.set(selected, backlog.scrollTop);
-    const changed = backlogCollapsed !== collapsed;
-    backlogCollapsed = collapsed;
-    applyPaneState();
-    if (!collapsed) backlog.scrollTop = backlogScroll.get(selected) || 0;
-    if (changed) {
-      springAnimate(backlogToggle, [
-        {transform: "scale(1)"},
-        {transform: "scale(1.08)", offset: 0.45},
-        {transform: "none"},
-      ], {duration: 240}, null, ["transform"]);
-      if (!collapsed) springEnter(backlog, {distance: 6, duration: 260});
-    }
-    return;
-  }
-  if (collapsed && !queueCollapsed) statusScroll.set(selected, statusIssues.scrollTop);
-  const changed = queueCollapsed !== collapsed;
-  queueCollapsed = collapsed;
+  const isBacklog = kind === "backlog";
+  const wasCollapsed = isBacklog ? backlogCollapsed : queueCollapsed;
+  const pane = isBacklog ? backlog : statusIssues;
+  const scroll = isBacklog ? backlogScroll : statusScroll;
+  const toggle = isBacklog ? backlogToggle : queueToggle;
+  if (collapsed && !wasCollapsed) scroll.set(selected, pane.scrollTop);
+  const changed = wasCollapsed !== collapsed;
+  if (isBacklog) backlogCollapsed = collapsed;
+  else queueCollapsed = collapsed;
   applyPaneState();
-  if (!collapsed) statusIssues.scrollTop = statusScroll.get(selected) || 0;
-  if (changed) {
-    springAnimate(queueToggle, [
-      {transform: "scale(1)"},
-      {transform: "scale(1.08)", offset: 0.45},
-      {transform: "none"},
-    ], {duration: 240}, null, ["transform"]);
-    if (!collapsed) springEnter(statusIssues, {distance: 6, duration: 260});
-  }
+  if (!collapsed) pane.scrollTop = scroll.get(selected) || 0;
+  if (!changed) return;
+  springAnimate(toggle, [
+    {transform: "scale(1)"},
+    {transform: "scale(1.08)", offset: 0.45},
+    {transform: "none"},
+  ], {duration: 240}, null, ["transform"]);
+  if (!collapsed) springEnter(pane, {distance: 6, duration: 260});
 }
 
 function renderPanes() {
@@ -2061,9 +2058,10 @@ function chipAttentionState(project, tab) {
   const paused = tab?.dataset?.paused === "true"
     || (typeof isPausedProject === "function" && isPausedProject(project));
   if (work === "working" || detail.worker || detail.coordinator) {
-    const kind = detail.worker && detail.coordinator ? "both"
-      : detail.coordinator && !detail.worker ? "coordinator" : "worker";
-    return {status: "working", workKind: kind, errored: false};
+    let workKind = "worker";
+    if (detail.worker && detail.coordinator) workKind = "both";
+    else if (detail.coordinator) workKind = "coordinator";
+    return {status: "working", workKind, errored: false};
   }
   if (work === "stopped" || detail.stopped) {
     return {status: "stopped", workKind: "", errored: true};
@@ -2106,16 +2104,23 @@ function renderProjectIndicators() {
         else delete indicator.dataset.workKind;
         indicator.textContent = status === "idle" ? "Zzz" : "";
         if (status === "stopped") indicator.append(icon("octagon-alert"));
-        const description = status === "working"
-          ? (workKind === "both" ? "Coordinator & worker working"
-            : workKind === "coordinator" ? "Coordinator working" : "Worker working")
-          : ({waiting: "Waiting for attention", idle: "Idle", stopped: "Work stopped"}[status]);
+        let description;
+        if (status === "working") {
+          if (workKind === "both") description = "Coordinator & worker working";
+          else if (workKind === "coordinator") description = "Coordinator working";
+          else description = "Worker working";
+        } else {
+          description = {waiting: "Waiting for attention", idle: "Idle", stopped: "Work stopped"}[status];
+        }
         tab.title = [...new Set([project.name, project.status?.name, description].filter(Boolean))].join(" · ");
       }
     }
     const unread = Boolean(repo && repo !== selectedRepo && unreadRepos.has(repo));
     tab.toggleAttribute("data-unread", unread);
-    tab.setAttribute("aria-label", tab.title + (needsAttention ? " (needs attention)" : unread ? " (unread activity)" : ""));
+    let ariaSuffix = "";
+    if (needsAttention) ariaSuffix = " (needs attention)";
+    else if (unread) ariaSuffix = " (unread activity)";
+    tab.setAttribute("aria-label", tab.title + ariaSuffix);
     if ((unread || needsAttention) && tab.dataset.paused === "true") pausedHasUnread = true;
   }
   const toggle = byId("paused-projects-toggle");
@@ -2205,11 +2210,14 @@ function loadMermaid() {
   return mermaidLoader;
 }
 
+function revokeDiagramBlobUrl() {
+  if (!diagramBlobUrl) return;
+  URL?.revokeObjectURL?.(diagramBlobUrl);
+  diagramBlobUrl = "";
+}
+
 function clearDiagramPanel(hide = true) {
-  if (diagramBlobUrl) {
-    URL?.revokeObjectURL?.(diagramBlobUrl);
-    diagramBlobUrl = "";
-  }
+  revokeDiagramBlobUrl();
   byId("diagram-canvas")?.replaceChildren();
   const err = byId("diagram-error");
   if (err) {
@@ -2259,7 +2267,7 @@ async function renderDiagramPanel(diagram, activeRepo = selectedRepo || "") {
       throw new Error("Mermaid returned empty SVG output.");
     }
     const blobUrl = URL.createObjectURL(new Blob([svg], {type: "image/svg+xml"}));
-    if (diagramBlobUrl) URL?.revokeObjectURL?.(diagramBlobUrl);
+    revokeDiagramBlobUrl();
     diagramBlobUrl = blobUrl;
     const image = element("img", "", "diagram-svg");
     image.src = blobUrl;
@@ -2267,10 +2275,7 @@ async function renderDiagramPanel(diagram, activeRepo = selectedRepo || "") {
     byId("diagram-canvas").replaceChildren(image);
   } catch (error) {
     if (req !== diagramRequest) return;
-    if (diagramBlobUrl) {
-      URL?.revokeObjectURL?.(diagramBlobUrl);
-      diagramBlobUrl = "";
-    }
+    revokeDiagramBlobUrl();
     byId("diagram-canvas").replaceChildren();
     err.textContent = "Mermaid render error: " + (error?.message || "Invalid diagram syntax.");
     err.hidden = false;
@@ -2321,10 +2326,7 @@ function resetChatView(repo) {
   renderedActivityKey = "";
   queuedMessages = [];
   renderedQueuedKey = "";
-  editingQueuedId = null;
-  editingQueuedText = "";
-  editingQueuedSaving = false;
-  editingQueuedError = "";
+  resetQueuedEditState();
   compacting = "";
   clearDiagramPanel(false);
   messages.replaceChildren();
@@ -2384,16 +2386,10 @@ function renderKubectlApprovals(cards) {
         reject.disabled = approve.disabled = true;
         feedback.hidden = true;
         try {
-          await api("/api/kubectl-approval", {
-            method: "POST",
-            headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-            body: JSON.stringify({id: item.id, decision}),
-            signal: AbortSignal.timeout(10000),
-          });
+          await postJson("/api/kubectl-approval", {id: item.id, decision}, AbortSignal.timeout(10000));
         } catch (error) {
           feedback.hidden = false;
-          feedback.dataset.error = "true";
-          feedback.textContent = error.message;
+          setFeedback(feedback, error.message, true);
           reject.disabled = approve.disabled = false;
         } finally {
           wakePoll();
@@ -2567,6 +2563,7 @@ function moveProjectPointerDrag(event) {
     const rawTop = drag.initialTop + (event.clientY - drag.downY);
     clampedTop = Math.max(drag.groupMinTop, Math.min(drag.groupMaxBottom - drag.sourceHeight, rawTop));
   }
+  const midY = clampedTop + drag.sourceHeight / 2;
   for (let step = 0; step < drag.tabs.length; step++) {
     const ordered = orderWithChipAt(drag.tabs, drag.source, drag.index);
     let nextIndex = drag.index;
@@ -2576,9 +2573,8 @@ function moveProjectPointerDrag(event) {
       const neighborMid = nr.left + nr.width / 2;
       const onLowerRow = !drag.singleRow && nr.top > clampedTop + drag.sourceHeight * 0.6;
       const sameRow = drag.singleRow || (nr.bottom >= clampedTop && nr.top <= clampedTop + drag.sourceHeight);
-      if (onLowerRow ? (clampedTop + drag.sourceHeight / 2 > nr.top) : (sameRow && clampedRight > neighborMid)) {
-        nextIndex = drag.index + 1;
-      }
+      const crossedRight = onLowerRow ? midY > nr.top : sameRow && clampedRight > neighborMid;
+      if (crossedRight) nextIndex = drag.index + 1;
     }
     if (nextIndex === drag.index && drag.index > 0) {
       const leftTab = ordered[drag.index - 1];
@@ -2586,9 +2582,8 @@ function moveProjectPointerDrag(event) {
       const neighborMid = lr.left + lr.width / 2;
       const onUpperRow = !drag.singleRow && lr.bottom < clampedTop + drag.sourceHeight * 0.4;
       const sameRow = drag.singleRow || (lr.bottom >= clampedTop && lr.top <= clampedTop + drag.sourceHeight);
-      if (onUpperRow ? (clampedTop + drag.sourceHeight / 2 < lr.bottom) : (sameRow && clampedLeft < neighborMid)) {
-        nextIndex = drag.index - 1;
-      }
+      const crossedLeft = onUpperRow ? midY < lr.bottom : sameRow && clampedLeft < neighborMid;
+      if (crossedLeft) nextIndex = drag.index - 1;
     }
     if (nextIndex === drag.index) break;
     previewChipOrder(drag, nextIndex);
@@ -2934,8 +2929,9 @@ async function previewRepoFile(link) {
   repoFilePopup = popup;
   try {
     const file = await fetchRepoFile(link, popup.request.signal);
-    if (repoFilePopup !== popup || !link.isConnected) {
-      if (repoFilePopup === popup) closeRepoFilePopup();
+    if (repoFilePopup !== popup) return;
+    if (!link.isConnected) {
+      closeRepoFilePopup();
       return;
     }
     const lines = file.text.split(/\r?\n/);
@@ -3108,6 +3104,18 @@ function applyActivityVisibility() {
   chatLog.dataset.showTools = showTools ? "true" : "false";
 }
 
+function bindActivityDetails(details, id) {
+  const syncExpanded = (open) => {
+    if (!id) return;
+    if (open) expandedActivity.add(id);
+    else expandedActivity.delete(id);
+  };
+  details.addEventListener("toggle", () => {
+    if (details.dataset.closing !== "true") syncExpanded(details.open);
+  });
+  bindBouncyDetails(details, syncExpanded);
+}
+
 function renderActivityItem(item) {
   if (!item || typeof item !== "object") return null;
   const kind = item.kind;
@@ -3135,20 +3143,11 @@ function renderActivityItem(item) {
     if (id) details.dataset.activityId = id;
     details.dataset.state = item.state || "done";
     details.open = item.state === "active" || (id && expandedActivity.has(id));
-    details.addEventListener("toggle", () => {
-      if (!id || details.dataset.closing === "true") return;
-      if (details.open) expandedActivity.add(id);
-      else expandedActivity.delete(id);
-    });
     const summary = element("summary", "", "activity-summary");
     summary.append(element("span", item.state === "active" ? "Thinking…" : "Thought", "activity-label"));
     const body = element("pre", item.text || "", "activity-body");
     details.append(summary, body);
-    bindBouncyDetails(details, (opening) => {
-      if (!id) return;
-      if (opening) expandedActivity.add(id);
-      else expandedActivity.delete(id);
-    });
+    bindActivityDetails(details, id);
     return details;
   }
   if (kind === "tool") {
@@ -3156,17 +3155,13 @@ function renderActivityItem(item) {
     if (id) details.dataset.activityId = id;
     details.dataset.state = item.state || "done";
     details.open = id ? expandedActivity.has(id) : false;
-    details.addEventListener("toggle", () => {
-      if (!id || details.dataset.closing === "true") return;
-      if (details.open) expandedActivity.add(id);
-      else expandedActivity.delete(id);
-    });
     const summary = element("summary", "", "activity-summary");
     summary.append(element("code", item.name || "tool", "activity-tool-name"));
     if (item.summary) summary.append(element("span", item.summary, "activity-tool-summary"));
-    const statusText = item.state === "active" ? "running"
-      : item.state === "error" ? "error"
-      : item.duration != null ? item.duration + "s" : "done";
+    let statusText = "done";
+    if (item.state === "active") statusText = "running";
+    else if (item.state === "error") statusText = "error";
+    else if (item.duration != null) statusText = item.duration + "s";
     const stateBadge = element("span", statusText, "activity-state");
     stateBadge.dataset.state = item.state || "done";
     summary.append(stateBadge);
@@ -3182,11 +3177,7 @@ function renderActivityItem(item) {
       body.append(element("p", item.state === "active" ? "Running…" : "No output.", "muted"));
     }
     details.append(body);
-    bindBouncyDetails(details, (opening) => {
-      if (!id) return;
-      if (opening) expandedActivity.add(id);
-      else expandedActivity.delete(id);
-    });
+    bindActivityDetails(details, id);
     return details;
   }
   return null;
@@ -3346,12 +3337,11 @@ async function summarizeAndCopyContext(button, range = null) {
     if (!summary) {
       const payload = {project};
       if (range) Object.assign(payload, range);
-      const request = api("/api/chat/summarize", {
-        method: "POST",
-        headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-        signal: globalThis.AbortSignal?.timeout(110000),
-        body: JSON.stringify(payload),
-      }).then((result) => {
+      const request = postJson(
+        "/api/chat/summarize",
+        payload,
+        globalThis.AbortSignal?.timeout(110000),
+      ).then((result) => {
         if (Number.isFinite(result?.endId)) copy.endId = result.endId;
         const text = String(result?.summary || "").trim();
         if (!text) throw new Error(result?.error || "No summary is available for this session.");
@@ -3438,9 +3428,7 @@ function buildCollapsedSession(priorNodes, meaningful, reason) {
   const actions = element("span", "", "session-collapse-actions");
   actions.dataset.startId = String(startId);
   actions.dataset.endId = String(endId);
-  if (typeof renderSessionCollapseActions === "function") {
-    renderSessionCollapseActions(actions, startId, endId);
-  }
+  renderSessionCollapseActions(actions, startId, endId);
   summary.append(actions);
   const body = element("div", "", "session-collapse-body");
   for (const node of priorNodes) {
@@ -3532,10 +3520,6 @@ function patchChildren(current, next) {
 function patchNode(current, next) {
   if (!current || !next) return next || current;
   if (current.nodeType !== next.nodeType) return next;
-  if (current.nodeType === 3) {
-    if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
-    return current;
-  }
   if (current.nodeType !== 1) {
     if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
     return current;
@@ -3653,6 +3637,13 @@ function flushChat() {
   }
 }
 
+function resetQueuedEditState() {
+  editingQueuedId = null;
+  editingQueuedText = "";
+  editingQueuedSaving = false;
+  editingQueuedError = "";
+}
+
 function startEditingQueued(item) {
   if (!item) return;
   editingQueuedId = item.id;
@@ -3668,21 +3659,14 @@ function startEditingQueued(item) {
 }
 
 function cancelEditingQueued() {
-  editingQueuedId = null;
-  editingQueuedText = "";
-  editingQueuedSaving = false;
-  editingQueuedError = "";
+  resetQueuedEditState();
   renderQueuedMessages(queuedMessages, true);
 }
 
 async function cancelQueuedMessage(item, button) {
   button.disabled = true;
   try {
-    await api("/api/chat/queued", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({id: item.id, action: "cancel"}),
-    });
+    await postJson("/api/chat/queued", {id: item.id, action: "cancel"});
     renderQueuedMessages(queuedMessages.filter((entry) => entry.id !== item.id));
   } catch (error) {
     setComposerError(error.message || "Could not cancel queued message.");
@@ -3703,18 +3687,11 @@ async function saveEditingQueued(queuedId) {
   editingQueuedError = "";
   renderQueuedMessages(queuedMessages, true);
   try {
-    const result = await api("/api/chat/queued", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({id: queuedId, text: nextText, project: selected}),
-    });
+    const result = await postJson("/api/chat/queued", {id: queuedId, text: nextText, project: selected});
     if (result?.queued) {
       queuedMessages = queuedMessages.map((entry) => (entry.id === queuedId ? result.queued : entry));
     }
-    editingQueuedId = null;
-    editingQueuedText = "";
-    editingQueuedError = "";
-    editingQueuedSaving = false;
+    resetQueuedEditState();
     renderQueuedMessages(queuedMessages, true);
     wakePoll();
   } catch (error) {
@@ -3724,14 +3701,46 @@ async function saveEditingQueued(queuedId) {
   }
 }
 
+function buildQueuedEditor(item) {
+  const editor = element("div", "", "queued-editor");
+  const input = element("textarea", "", "queued-edit-input");
+  input.rows = 2;
+  input.value = editingQueuedText;
+  input.disabled = editingQueuedSaving;
+  input.addEventListener("input", () => { editingQueuedText = input.value; });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelEditingQueued();
+    } else if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      saveEditingQueued(item.id);
+    }
+  });
+  const controls = element("div", "", "queued-edit-actions");
+  const saveBtn = element("button", editingQueuedSaving ? "Saving…" : "Save", "queued-save-button");
+  saveBtn.type = "button";
+  saveBtn.disabled = editingQueuedSaving;
+  saveBtn.addEventListener("click", () => saveEditingQueued(item.id));
+  const cancelBtn = element("button", "Cancel", "queued-cancel-button");
+  cancelBtn.type = "button";
+  cancelBtn.disabled = editingQueuedSaving;
+  cancelBtn.addEventListener("click", cancelEditingQueued);
+  controls.append(saveBtn, cancelBtn);
+  editor.append(input, controls);
+  if (editingQueuedError) {
+    const err = element("p", editingQueuedError, "queued-edit-error");
+    err.setAttribute("role", "alert");
+    editor.append(err);
+  }
+  return editor;
+}
+
 function renderQueuedMessages(items, force = false) {
   const next = Array.isArray(items) ? items : [];
   queuedMessages = next;
   if (editingQueuedId !== null && !next.some((item) => item.id === editingQueuedId)) {
-    editingQueuedId = null;
-    editingQueuedText = "";
-    editingQueuedSaving = false;
-    editingQueuedError = "";
+    resetQueuedEditState();
   }
   const key = JSON.stringify([next, editingQueuedId, editingQueuedSaving, editingQueuedError]);
   if (!force && key === renderedQueuedKey) return;
@@ -3759,38 +3768,7 @@ function renderQueuedMessages(items, force = false) {
       if (editingQueuedId === item.id) {
         const body = entry.querySelector?.(".message-text");
         if (body) body.hidden = true;
-        const editor = element("div", "", "queued-editor");
-        const input = element("textarea", "", "queued-edit-input");
-        input.rows = 2;
-        input.value = editingQueuedText;
-        input.disabled = editingQueuedSaving;
-        input.addEventListener("input", () => { editingQueuedText = input.value; });
-        input.addEventListener("keydown", (event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            cancelEditingQueued();
-          } else if (event.key === "Enter" && !event.shiftKey) {
-            event.preventDefault();
-            saveEditingQueued(item.id);
-          }
-        });
-        const controls = element("div", "", "queued-edit-actions");
-        const saveBtn = element("button", editingQueuedSaving ? "Saving…" : "Save", "queued-save-button");
-        saveBtn.type = "button";
-        saveBtn.disabled = editingQueuedSaving;
-        saveBtn.addEventListener("click", () => saveEditingQueued(item.id));
-        const cancelBtn = element("button", "Cancel", "queued-cancel-button");
-        cancelBtn.type = "button";
-        cancelBtn.disabled = editingQueuedSaving;
-        cancelBtn.addEventListener("click", cancelEditingQueued);
-        controls.append(saveBtn, cancelBtn);
-        editor.append(input, controls);
-        if (editingQueuedError) {
-          const err = element("p", editingQueuedError, "queued-edit-error");
-          err.setAttribute("role", "alert");
-          editor.append(err);
-        }
-        entry.append(editor);
+        entry.append(buildQueuedEditor(item));
       }
       return entry;
     });
@@ -3906,10 +3884,7 @@ function showLogin(state) {
   if (state.login?.url) {
     if (login.dataset.loginUrl === state.login.url) return;
     login.dataset.loginUrl = state.login.url;
-    const link = element("a", "Open Google sign-in");
-    link.href = state.login.url;
-    link.target = "_blank";
-    link.rel = "noreferrer";
+    const link = externalLink("Open Google sign-in", state.login.url);
     const form = element("form", "", "config-controls");
     const input = element("input");
     input.type = "text";
@@ -3924,11 +3899,7 @@ function showLogin(state) {
       done.disabled = true;
       feedback.textContent = "Completing sign-in…";
       try {
-        await api("/api/config", {
-          method: "POST",
-          headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-          body: JSON.stringify({action: "antigravity_complete_login", code: input.value}),
-        });
+        await postJson("/api/config", {action: "antigravity_complete_login", code: input.value});
         input.value = "";
         feedback.textContent = "";
         wakePoll();
@@ -3948,6 +3919,44 @@ function showLogin(state) {
   }
 }
 
+function renderUpdateDetails(details) {
+  if (!details) return;
+  const release = (updateState.updateAvailable || updateState.updateBuilding) ? updateState.update : null;
+  const compareUrl = typeof release?.compareUrl === "string" && SAFE_COMPARE_URL.test(release.compareUrl)
+    ? release.compareUrl : "";
+  const commits = Array.isArray(release?.commits)
+    ? release.commits.filter((item) => typeof item === "string" && item.trim())
+    : [];
+  if (!compareUrl && !commits.length) {
+    details.replaceChildren();
+    details.hidden = true;
+    return;
+  }
+  const children = [];
+  if (compareUrl) {
+    const shortRun = typeof release.runningCommit === "string" ? release.runningCommit.slice(0, 7) : "";
+    const shortAvail = typeof release.availableCommit === "string" ? release.availableCommit.slice(0, 7) : "";
+    const range = shortRun && shortAvail ? shortRun + "\u2192" + shortAvail : "Compare release";
+    children.push(externalLink(range, compareUrl, "update-compare"));
+    if (Number.isInteger(release.commitCount) && release.commitCount > 0) {
+      const noun = release.commitCount === 1 ? "commit" : "commits";
+      children.push(element("span", "(" + release.commitCount + " " + noun + ")", "muted"));
+    }
+  }
+  if (commits.length === 1 && (!Number.isInteger(release?.commitCount) || release.commitCount <= 1)) {
+    children.push(element("span", commits[0], "update-commit-single"));
+  } else if (commits.length) {
+    const list = element("ul", "", "update-commits");
+    for (const subject of commits) list.append(element("li", subject));
+    if (Number.isInteger(release?.commitCount) && release.commitCount > commits.length) {
+      list.append(element("li", "(+" + (release.commitCount - commits.length) + " more)", "muted"));
+    }
+    children.push(list);
+  }
+  details.replaceChildren(...children);
+  details.hidden = false;
+}
+
 function renderUpdateNotice() {
   const notice = byId("update-notice");
   const text = byId("update-text");
@@ -3965,59 +3974,28 @@ function renderUpdateNotice() {
     error.hidden = true;
     return;
   }
-  notice.dataset.tone = updateState.draining ? "draining" : (updateState.updateBuilding ? "building" : "");
-  text.textContent = updateState.draining
-    ? (updateState.updateBuilding
+  let tone = "";
+  let statusText = "New Symphony version available.";
+  let actionText = "Update";
+  if (updateState.draining) {
+    tone = "draining";
+    statusText = updateState.updateBuilding
       ? "New Symphony version building… New tasks are held until it publishes and current work finishes."
-      : "New tasks are held until current work finishes.")
-    : (updateState.updateBuilding
-      ? "New Symphony version building…"
-      : "New Symphony version available.");
+      : "New tasks are held until current work finishes.";
+    actionText = "Cancel";
+  } else if (updateState.updateBuilding) {
+    tone = "building";
+    statusText = "New Symphony version building…";
+    actionText = "Hold work";
+  }
+  notice.dataset.tone = tone;
+  text.textContent = statusText;
   const auto = updateState.autoUpdate !== false;
   const allowed = updateState.updateAllowed !== false;
   if (!allowed) text.textContent += " Updates are held.";
   else if (!auto) text.textContent += " Manual update requested.";
-  if (details) {
-    const release = (updateState.updateAvailable || updateState.updateBuilding) ? updateState.update : null;
-    const compareUrl = typeof release?.compareUrl === "string" && SAFE_COMPARE_URL.test(release.compareUrl)
-      ? release.compareUrl : "";
-    const commits = Array.isArray(release?.commits)
-      ? release.commits.filter((item) => typeof item === "string" && item.trim())
-      : [];
-    if (compareUrl || commits.length) {
-      const children = [];
-      if (compareUrl) {
-        const shortRun = typeof release.runningCommit === "string" ? release.runningCommit.slice(0, 7) : "";
-        const shortAvail = typeof release.availableCommit === "string" ? release.availableCommit.slice(0, 7) : "";
-        const range = shortRun && shortAvail ? shortRun + "\u2192" + shortAvail : "Compare release";
-        const link = element("a", range, "update-compare");
-        link.href = compareUrl;
-        link.target = "_blank";
-        link.rel = "noreferrer";
-        children.push(link);
-        if (Number.isInteger(release.commitCount) && release.commitCount > 0) {
-          const noun = release.commitCount === 1 ? "commit" : "commits";
-          children.push(element("span", "(" + release.commitCount + " " + noun + ")", "muted"));
-        }
-      }
-      if (commits.length === 1 && (!Number.isInteger(release?.commitCount) || release.commitCount <= 1)) {
-        children.push(element("span", commits[0], "update-commit-single"));
-      } else if (commits.length) {
-        const list = element("ul", "", "update-commits");
-        for (const subject of commits) list.append(element("li", subject));
-        if (Number.isInteger(release?.commitCount) && release.commitCount > commits.length) {
-          list.append(element("li", "(+" + (release.commitCount - commits.length) + " more)", "muted"));
-        }
-        children.push(list);
-      }
-      details.replaceChildren(...children);
-      details.hidden = false;
-    } else {
-      details.replaceChildren();
-      details.hidden = true;
-    }
-  }
-  action.textContent = updateState.draining ? "Cancel" : (updateState.updateBuilding ? "Hold work" : "Update");
+  renderUpdateDetails(details);
+  action.textContent = actionText;
   action.disabled = updatePending || !allowed;
   if (permission) {
     permission.textContent = auto ? "Don't update" : "Send update";
@@ -4034,12 +4012,11 @@ async function toggleUpdatePermission() {
   updateError = "";
   renderUpdateNotice();
   try {
-    const result = await api("/api/drain", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      signal: AbortSignal.timeout(10000),
-      body: JSON.stringify({updateAllowed: updateState.updateAllowed === false}),
-    });
+    const result = await postJson(
+      "/api/drain",
+      {updateAllowed: updateState.updateAllowed === false},
+      AbortSignal.timeout(10000),
+    );
     updateState = {...updateState, updateAllowed: result.updateAllowed, draining: result.draining};
   } catch (error) {
     updateError = error.message;
@@ -4057,12 +4034,7 @@ async function toggleDrain() {
   updateError = "";
   renderUpdateNotice();
   try {
-    const result = await api("/api/drain", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      signal: AbortSignal.timeout(10000),
-      body: JSON.stringify({draining}),
-    });
+    const result = await postJson("/api/drain", {draining}, AbortSignal.timeout(10000));
     if (draining && result.draining !== true) {
       updateState = {...updateState, updateAvailable: false, updateBuilding: false, updateState: "", draining: false, update: null};
     } else {
@@ -4096,7 +4068,10 @@ function showCoordinatorStatus() {
     part.hidden = !limit;
     if (!limit) continue;
     part.textContent = label + " " + limit.left + "% left";
-    part.dataset.level = limit.left <= 10 ? "danger" : limit.left <= 35 ? "caution" : "";
+    let level = "";
+    if (limit.left <= 10) level = "danger";
+    else if (limit.left <= 35) level = "caution";
+    part.dataset.level = level;
     part.title = limit.resetsAt ? "Resets " + formatResetTime(limit.resetsAt) : "";
   }
   const timing = byId("turn-timing");
@@ -4214,16 +4189,13 @@ function renderUsageAlert(alert) {
 }
 
 function canAutoReload() {
+  const dialogIds = [
+    "config-dialog", "hard-stop-dialog", "spotlight-dialog",
+    "shortcut-dialog", "issue-dialog", "image-dialog",
+  ];
   const openDialog = document.querySelector?.("dialog[open]");
-  const hasOpenDialog = Boolean(
-    byId("config-dialog")?.open
-    || byId("hard-stop-dialog")?.open
-    || byId("spotlight-dialog")?.open
-    || byId("shortcut-dialog")?.open
-    || byId("issue-dialog")?.open
-    || byId("image-dialog")?.open
-    || (openDialog && openDialog.id !== "main" && openDialog.tag !== "main")
-  );
+  const hasOpenDialog = dialogIds.some((id) => byId(id)?.open)
+    || Boolean(openDialog && openDialog.id !== "main" && openDialog.tag !== "main");
   return !sending
     && !messageField.value.trim()
     && !pendingImages.length
@@ -4392,8 +4364,6 @@ async function poll() {
     if (nextAuthKey !== configAuthKey) {
       configAuthKey = nextAuthKey;
       if (configDialog.open) loadConfigState();
-    } else if (!state.signedIn && configAuthKey === "") {
-      configAuthKey = nextAuthKey;
     }
     delay = pollDelay(state, document.hidden);
   } catch {
@@ -4412,23 +4382,18 @@ async function submit(text, images = [], project = selected) {
   const errorField = byId("request-error");
   errorField.textContent = "";
   try {
-    const result = await api("/api/chat", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({text, project, images}),
-    });
+    const result = await postJson("/api/chat", {text, project, images});
     if (typeof result.showThinking === "boolean") showThinking = result.showThinking;
     if (typeof result.showTools === "boolean") showTools = result.showTools;
     applyActivityVisibility();
-    if (result.message && (result.message.repo === undefined || selectedRepo === null || result.message.repo === selectedRepo)) {
-      queueMessage(result.message);
-    }
-    if (result.reply && (result.reply.repo === undefined || selectedRepo === null || result.reply.repo === selectedRepo)) {
+    const matchesSelectedRepo = (entry) =>
+      Boolean(entry) && (entry.repo === undefined || selectedRepo === null || entry.repo === selectedRepo);
+    if (matchesSelectedRepo(result.message)) queueMessage(result.message);
+    if (matchesSelectedRepo(result.reply)) {
       queueMessage(result.reply);
-    } else if (result.queued && (result.queued.repo === undefined || selectedRepo === null || result.queued.repo === selectedRepo)) {
-      if (!queuedMessages.some((item) => item.id === result.queued.id)) {
-        renderQueuedMessages([...queuedMessages, result.queued]);
-      }
+    } else if (matchesSelectedRepo(result.queued)
+        && !queuedMessages.some((item) => item.id === result.queued.id)) {
+      renderQueuedMessages([...queuedMessages, result.queued]);
     }
     wakePoll();
     return {ok: true, message: result.message || null, queued: result.queued || null};
@@ -4529,7 +4494,7 @@ function matchingCommands() {
   let options = [];
   if (command === "/model") options = Object.entries(coordinator.models || {});
   if (command === "/retry") {
-    options = tasks.filter((task) => ["parked", "blocked", "finish_failed"].includes(task.phase))
+    options = tasks.filter((task) => blockedWorkerPhases.has(task.phase))
       .map((task) => [task.issue, task.phase.replaceAll("_", " ")]);
   }
   return options.filter(([value]) => value.toLowerCase().startsWith(prefix))
@@ -4542,19 +4507,24 @@ function hideCommands() {
   messageField.removeAttribute("aria-activedescendant");
 }
 
+function keepOptionVisible(container, option) {
+  if (!container || !option) return;
+  const top = option.offsetTop || 0;
+  const bottom = top + (option.offsetHeight || 0);
+  if (top < container.scrollTop) container.scrollTop = top;
+  else if (bottom > container.scrollTop + container.clientHeight) {
+    container.scrollTop = bottom - container.clientHeight;
+  }
+}
+
 function highlightOption(index) {
   activeOption = (index + commandOptions.length) % commandOptions.length;
-  for (const [index, option] of [...commandList.children].entries()) {
-    option.setAttribute("aria-selected", index === activeOption);
+  for (const [optionIndex, option] of [...commandList.children].entries()) {
+    option.setAttribute("aria-selected", optionIndex === activeOption);
   }
   const option = commandList.children[activeOption];
   messageField.setAttribute("aria-activedescendant", option.id);
-  const top = option.offsetTop || 0;
-  const bottom = top + (option.offsetHeight || 0);
-  if (top < commandList.scrollTop) commandList.scrollTop = top;
-  else if (bottom > commandList.scrollTop + commandList.clientHeight) {
-    commandList.scrollTop = bottom - commandList.clientHeight;
-  }
+  keepOptionVisible(commandList, option);
 }
 
 function renderCommands() {
@@ -4629,9 +4599,12 @@ composer.addEventListener("submit", async (event) => {
     setComposerError("Images cannot be sent with slash commands.");
     return;
   }
-  const outgoing = attachedPrompts.length
-    ? attachedPrompts.map((btn) => btn.prompt).concat(text.trim() ? [text] : []).join("\n\n")
-    : text;
+  let outgoing = text;
+  if (attachedPrompts.length) {
+    const segments = attachedPrompts.map((btn) => btn.prompt);
+    if (text.trim()) segments.push(text);
+    outgoing = segments.join("\n\n");
+  }
   setComposerError("");
   sending = true;
   setSendStatus("Sending…");
@@ -4756,8 +4729,7 @@ byId("config-mcp-form")?.addEventListener("submit", async (event) => {
   try {
     servers = JSON.parse(input.value);
   } catch {
-    feedback.textContent = "Enter valid JSON";
-    feedback.dataset.error = "true";
+    setFeedback(feedback, "Enter valid JSON", true);
     input.setAttribute("aria-invalid", "true");
     input.setAttribute("aria-describedby", "config-mcp-hint config-mcp-feedback");
     input.focus();
@@ -4903,30 +4875,22 @@ queueToggle.addEventListener("click", () => setPaneCollapsed("queue", !queueColl
 applyPaneState();
 applyActivityVisibility();
 function loadShortcuts() {
-  let overrides = null;
-  try {
-    const raw = globalThis.localStorage?.getItem(SHORTCUTS_KEY);
-    if (raw) overrides = JSON.parse(raw);
-  } catch {
-    overrides = null;
-  }
+  const overrides = readStorageJson(SHORTCUTS_KEY, null);
   return typeof resolveShortcuts === "function" ? resolveShortcuts(overrides) : {...(overrides || {})};
 }
 
 function saveShortcuts(next) {
   shortcuts = typeof resolveShortcuts === "function" ? resolveShortcuts(next) : {...next};
-  try {
-    globalThis.localStorage?.setItem(SHORTCUTS_KEY, JSON.stringify(shortcuts));
-  } catch {
-    // Ignore storage unavailability.
-  }
+  writeStorageItem(SHORTCUTS_KEY, JSON.stringify(shortcuts));
   renderShortcutTrigger();
 }
 
 function renderKeyCaps(container, binding) {
   if (!container) return;
-  const parts = typeof formatShortcutParts === "function"
-    ? formatShortcutParts(binding, isApplePlatform) : (binding ? [binding] : []);
+  let parts = binding ? [binding] : [];
+  if (typeof formatShortcutParts === "function") {
+    parts = formatShortcutParts(binding, isApplePlatform);
+  }
   container.replaceChildren(...parts.map((label) => element("kbd", label)));
 }
 
@@ -5010,11 +4974,7 @@ function buildSpotlightCatalog() {
 
 async function startIssueFromSpotlight(issue) {
   try {
-    await api("/api/issue-status", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      body: JSON.stringify({issue: issue.identifier, state: "Todo"}),
-    });
+    await postJson("/api/issue-status", {issue: issue.identifier, state: "Todo"});
     closeSpotlight(true);
     wakePoll();
   } catch (error) {
@@ -5040,12 +5000,7 @@ function setActiveSpotlight(index) {
   });
   const chosen = options[activeSpotlightIndex];
   spotlightInput?.setAttribute?.("aria-activedescendant", chosen.id);
-  const top = chosen.offsetTop || 0;
-  const bottom = top + (chosen.offsetHeight || 0);
-  if (spotlightResults && top < spotlightResults.scrollTop) spotlightResults.scrollTop = top;
-  else if (spotlightResults && bottom > spotlightResults.scrollTop + spotlightResults.clientHeight) {
-    spotlightResults.scrollTop = bottom - spotlightResults.clientHeight;
-  }
+  keepOptionVisible(spotlightResults, chosen);
 }
 
 function renderSpotlightResults() {
@@ -5122,8 +5077,7 @@ function closeSpotlight(restoreFocus = true, immediate = false) {
 
 function setShortcutFeedback(text, isError = false) {
   if (!shortcutFeedback) return;
-  shortcutFeedback.textContent = text;
-  shortcutFeedback.dataset.error = isError ? "true" : "";
+  setFeedback(shortcutFeedback, text, isError);
   shortcutFeedback.hidden = !text;
 }
 
@@ -5178,49 +5132,52 @@ function stepSelectedProject(direction) {
 }
 
 function runShortcutAction(id) {
-  if (id === "spotlight") {
-    if (spotlightDialog?.open) closeSpotlight(true);
-    else openSpotlight();
-  } else if (id === "shortcuts") {
-    openShortcutDialog();
-  } else if (id === "config") {
-    openConfig();
-  } else if (id === "toggle-backlog") {
-    setPaneCollapsed("backlog", !backlogCollapsed);
-  } else if (id === "toggle-queue") {
-    setPaneCollapsed("queue", !queueCollapsed);
-  } else if (id === "focus-composer") {
-    messageField.focus({preventScroll: true});
-  } else if (id === "prev-project") {
-    stepSelectedProject(-1);
-  } else if (id === "next-project") {
-    stepSelectedProject(1);
-  } else if (id === "edit-queued") {
-    if (queuedMessages.length) startEditingQueued(queuedMessages[queuedMessages.length - 1]);
+  switch (id) {
+    case "spotlight":
+      if (spotlightDialog?.open) closeSpotlight(true);
+      else openSpotlight();
+      return;
+    case "shortcuts":
+      openShortcutDialog();
+      return;
+    case "config":
+      openConfig();
+      return;
+    case "toggle-backlog":
+      setPaneCollapsed("backlog", !backlogCollapsed);
+      return;
+    case "toggle-queue":
+      setPaneCollapsed("queue", !queueCollapsed);
+      return;
+    case "focus-composer":
+      messageField.focus({preventScroll: true});
+      return;
+    case "prev-project":
+      stepSelectedProject(-1);
+      return;
+    case "next-project":
+      stepSelectedProject(1);
+      return;
+    case "edit-queued":
+      if (queuedMessages.length) startEditingQueued(queuedMessages[queuedMessages.length - 1]);
+      return;
   }
 }
 
 async function saveAppearanceChange(patch) {
   applyAppearance({...appearanceState, ...patch});
-  if (configAppearanceFeedback) {
-    configAppearanceFeedback.textContent = "Saving…";
-    configAppearanceFeedback.dataset.error = "";
-  }
+  setFeedback(configAppearanceFeedback, "Saving…");
   try {
-    const result = await api("/api/config", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "X-Symphony": "1"},
-      signal: AbortSignal.timeout(10000),
-      body: JSON.stringify({action: "set_appearance", ...patch}),
-    });
+    const result = await postJson(
+      "/api/config",
+      {action: "set_appearance", ...patch},
+      AbortSignal.timeout(10000),
+    );
     configData = result;
     if (result?.appearance) applyAppearance(result.appearance);
-    if (configAppearanceFeedback) configAppearanceFeedback.textContent = "Appearance saved.";
+    setFeedback(configAppearanceFeedback, "Appearance saved.");
   } catch (error) {
-    if (configAppearanceFeedback) {
-      configAppearanceFeedback.textContent = error.message || "Could not save appearance.";
-      configAppearanceFeedback.dataset.error = "true";
-    }
+    setFeedback(configAppearanceFeedback, error.message || "Could not save appearance.", true);
   }
 }
 
@@ -5325,8 +5282,9 @@ document.addEventListener("keydown", (event) => {
   }
   if (document.querySelector("dialog[open]")) return;
   if (typeof shortcutMatchesEvent === "function") {
-    const editable = event.target && typeof event.target.closest === "function"
-      && Boolean(event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])"));
+    const editable = Boolean(
+      event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+    );
     for (const def of SHORTCUT_DEFINITIONS) {
       if (def.id === "spotlight") continue;
       if (shortcutMatchesEvent(shortcuts[def.id], event)) {

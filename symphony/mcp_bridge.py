@@ -64,15 +64,9 @@ def handle_message(message):
         name = params.get("name")
         arguments = params.get("arguments") or {}
         if not isinstance(name, str) or not isinstance(arguments, dict):
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "isError": True,
-                    "content": [{"type": "text", "text": "Invalid tool call arguments."}],
-                },
-            }
-        ok, text = _call_symphony(name, arguments)
+            ok, text = False, "Invalid tool call arguments."
+        else:
+            ok, text = _call_symphony(name, arguments)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,

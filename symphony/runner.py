@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 from stat import S_ISREG
 import time
@@ -54,6 +55,12 @@ WORKER_CONFIG = {
         },
     },
 }
+WORKER_STRIPPED_ENV_VARS = frozenset({
+    "GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "OPENAI_API_KEY",
+    "CODEX_HOME", "OPENCODE_GO_API_KEY", "LINEAR_WEBHOOK_SECRET",
+    "LINEAR_WEBHOOK_PATH_TOKEN", "SYMPHONY_INTERNAL_TOKEN",
+    "SYMPHONY_INTERNAL_URL", "SYMPHONY_TURN_ID", "KUBECONFIG", "POD_NAMESPACE",
+})
 CI_DISCOVERY_SECONDS = 480
 AGENTS_BYTES = 32000
 SHARED_AGENTS = Path(__file__).resolve().parents[1] / "agents" / "AGENTS.md"
@@ -173,6 +180,55 @@ CREATE INDEX IF NOT EXISTS token_usage_breakdown ON token_usage(source, repo, mo
 """
 
 
+def _sql_placeholders(items):
+    return ", ".join("?" for _ in items)
+
+
+def _json_dict(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        with suppress(ValueError):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+    return {}
+
+
+def _opencode_error(event):
+    payload = event.get("error")
+    if isinstance(payload, dict):
+        return str(payload.get("message") or payload.get("type") or "OpenCode error"), payload.get("status")
+    return str(payload or "OpenCode error"), None
+
+
+def _has_opencode_key(entry):
+    return isinstance(entry, dict) and isinstance(entry.get("key"), str) and bool(entry["key"].strip())
+
+
+def _unavailable_notes(detail):
+    return {"available": False, "text": "", "truncated": False, "detail": detail}
+
+
+def _read_blocker(artifacts, default):
+    path = artifacts / "blocked.txt"
+    if not path.exists():
+        return None
+    return read_small(path, 4000).strip() or default
+
+
+def _remove_path(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+async def _stage_tree(cwd):
+    await git(cwd, "add", "-A")
+    return await git(cwd, "write-tree")
+
+
 def _finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -208,10 +264,13 @@ def preview_direction(row, artifacts):
     if not row.get("preview"):
         return ""
     feedback = row.get("preview_feedback")
-    direction = f"\nApply this feedback to the existing preview worktree:\n{feedback}\n" if feedback else ""
-    if not feedback and row.get("preview_revision"):
+    if feedback:
+        direction = f"\nApply this feedback to the existing preview worktree:\n{feedback}\n"
+    elif row.get("preview_revision"):
         direction = ("\nRetry against current origin/main. Reconcile the task with the current code, "
                      "which may already include changes from an earlier approval.\n")
+    else:
+        direction = ""
     return f"""
 {direction}
 Record a 5–15 second walkthrough of the changed UI using `/opt/symphony/bin/python` and
@@ -283,9 +342,7 @@ def read_small(path, limit):
 def shared_agents():
     path = SHARED_AGENTS
     try:
-        if path.is_symlink():
-            raise RuntimeError(f"{path.name} must be a regular file.")
-        if not S_ISREG(path.stat().st_mode):
+        if path.is_symlink() or not S_ISREG(path.stat().st_mode):
             raise RuntimeError(f"{path.name} must be a regular file.")
         return read_small(path, AGENTS_BYTES)
     except FileNotFoundError:
@@ -302,7 +359,7 @@ def rules_state(cwd):
     if cwd:
         rules = (cwd / "AGENTS.md").resolve()
         if rules.is_relative_to(cwd) and rules.is_file():
-            repo_rules = read_small(rules, 32000)
+            repo_rules = read_small(rules, AGENTS_BYTES)
     hashes = (sha256(defaults.encode()).hexdigest(), sha256(repo_rules.encode()).hexdigest())
     return defaults, repo_rules, hashes
 
@@ -317,22 +374,17 @@ def install_agent_instructions(directory):
     relative = Path("worker-config") / "opencode" / "AGENTS.md"
     path = directory / relative
     path.parent.mkdir(parents=True, exist_ok=True)
+    needs_link = True
     if path.is_symlink():
-        if path.resolve() != source:
+        if path.resolve() == source:
+            needs_link = False
+        else:
             path.unlink()
-            try:
-                path.symlink_to(source)
-            except OSError as error:
-                raise RuntimeError(f"Cannot link global AGENTS.md at {relative}: {error}") from None
     elif path.exists():
         if not path.is_file():
             raise RuntimeError(f"{relative} must be a regular file or symlink.")
         path.unlink()
-        try:
-            path.symlink_to(source)
-        except OSError as error:
-            raise RuntimeError(f"Cannot link global AGENTS.md at {relative}: {error}") from None
-    else:
+    if needs_link:
         try:
             path.symlink_to(source)
         except OSError as error:
@@ -343,27 +395,18 @@ def install_agent_instructions(directory):
         for entry in list(skills_dir.iterdir()):
             if entry.name not in allowed:
                 with suppress(OSError):
-                    if entry.is_dir() and not entry.is_symlink():
-                        import shutil
-                        shutil.rmtree(entry)
-                    else:
-                        entry.unlink()
-    if allowed:
-        skills_dir.mkdir(parents=True, exist_ok=True)
-        for name, target in allowed.items():
-            link = skills_dir / name
-            if link.is_symlink():
-                if link.resolve() == target:
-                    continue
-                link.unlink()
-            elif link.exists():
-                if link.is_dir():
-                    import shutil
-                    shutil.rmtree(link)
-                else:
-                    link.unlink()
-            with suppress(OSError):
-                link.symlink_to(target)
+                    _remove_path(entry)
+    if not allowed:
+        return
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    for name, target in allowed.items():
+        link = skills_dir / name
+        if link.is_symlink() and link.resolve() == target:
+            continue
+        if link.is_symlink() or link.exists():
+            _remove_path(link)
+        with suppress(OSError):
+            link.symlink_to(target)
 
 
 def bounded_snapshot(text, limit):
@@ -471,7 +514,12 @@ def serialize_repo_env(entries):
 def open_blockers(live):
     """Return sorted identifiers of open Linear blockers."""
     inverse = (live or {}).get("inverseRelations")
-    nodes = inverse.get("nodes") if isinstance(inverse, dict) else (inverse if isinstance(inverse, list) else [])
+    if isinstance(inverse, dict):
+        nodes = inverse.get("nodes")
+    elif isinstance(inverse, list):
+        nodes = inverse
+    else:
+        nodes = []
     blockers = []
     for node in nodes or ():
         if not isinstance(node, dict) or node.get("type") != "blocks":
@@ -499,16 +547,7 @@ SESSION_RESET_MESSAGES = {
 def is_session_boundary_row(row):
     if not row:
         return False
-    raw_meta = row.get("meta")
-    meta = {}
-    if isinstance(raw_meta, dict):
-        meta = raw_meta
-    elif isinstance(raw_meta, str) and raw_meta:
-        with suppress(ValueError):
-            parsed = json.loads(raw_meta)
-            if isinstance(parsed, dict):
-                meta = parsed
-    if meta.get("kind") == "new_session":
+    if _json_dict(row.get("meta")).get("kind") == "new_session":
         return True
     return row.get("role") == "system" and (row.get("text") or "").strip() == SESSION_RESET_MESSAGES["manual"]
 
@@ -560,33 +599,31 @@ class Runner:
         with self.db:
             self.db.execute("DROP INDEX IF EXISTS repository_owner")
             self.db.execute("DROP INDEX IF EXISTS repo_active_lock")
-            task_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tasks)")}
-            for col, ddl in (
-                ("tier", "TEXT NOT NULL DEFAULT ''"),
-                ("escalated", "INTEGER NOT NULL DEFAULT 0"),
-                ("trigger", "TEXT NOT NULL DEFAULT ''"),
-                ("branch", "TEXT NOT NULL DEFAULT ''"),
-                ("priority", "INTEGER NOT NULL DEFAULT 2"),
-                ("preview", "INTEGER NOT NULL DEFAULT 0"),
-                ("preview_revision", "TEXT NOT NULL DEFAULT ''"),
-                ("preview_feedback", "TEXT"),
-                ("estimate", "REAL"),
+            for table, columns in (
+                ("tasks", (
+                    ("tier", "TEXT NOT NULL DEFAULT ''"),
+                    ("escalated", "INTEGER NOT NULL DEFAULT 0"),
+                    ("trigger", "TEXT NOT NULL DEFAULT ''"),
+                    ("branch", "TEXT NOT NULL DEFAULT ''"),
+                    ("priority", "INTEGER NOT NULL DEFAULT 2"),
+                    ("preview", "INTEGER NOT NULL DEFAULT 0"),
+                    ("preview_revision", "TEXT NOT NULL DEFAULT ''"),
+                    ("preview_feedback", "TEXT"),
+                    ("estimate", "REAL"),
+                )),
+                ("threads", (("account_id", "TEXT NOT NULL DEFAULT ''"),)),
+                ("events", (("phase", "TEXT NOT NULL DEFAULT ''"),)),
+                ("chat", (
+                    ("attachments", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("repo", "TEXT NOT NULL DEFAULT ''"),
+                    ("meta", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("created_at", "REAL"),
+                )),
             ):
-                if col not in task_cols:
-                    self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
-            if "account_id" not in {row["name"] for row in self.db.execute("PRAGMA table_info(threads)")}:
-                self.db.execute("ALTER TABLE threads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''")
-            if "phase" not in {row["name"] for row in self.db.execute("PRAGMA table_info(events)")}:
-                self.db.execute("ALTER TABLE events ADD COLUMN phase TEXT NOT NULL DEFAULT ''")
-            chat_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(chat)")}
-            if "attachments" not in chat_cols:
-                self.db.execute("ALTER TABLE chat ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
-            if "repo" not in chat_cols:
-                self.db.execute("ALTER TABLE chat ADD COLUMN repo TEXT NOT NULL DEFAULT ''")
-            if "meta" not in chat_cols:
-                self.db.execute("ALTER TABLE chat ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
-            if "created_at" not in chat_cols:
-                self.db.execute("ALTER TABLE chat ADD COLUMN created_at REAL")
+                existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+                for col, ddl in columns:
+                    if col not in existing:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
             self.db.execute("CREATE INDEX IF NOT EXISTS chat_by_repo ON chat(repo, id)")
             # Cleanly migrate legacy phases and stale Codex settings from previous PVC databases.
             self.db.execute("UPDATE tasks SET phase='queued' WHERE phase IN ('approving', 'approved')")
@@ -596,7 +633,7 @@ class Runner:
                 "DELETE FROM settings WHERE key='model' AND value NOT LIKE 'gemini-%' AND value NOT LIKE 'claude-%'"
             )
             # Re-queue any duplicate active rows per repo left by an earlier concurrent-same-repo build.
-            placeholders = ", ".join("?" for _ in ACTIVE_LOCK_PHASES)
+            placeholders = _sql_placeholders(ACTIVE_LOCK_PHASES)
             seen_repos = set()
             for active_row in self.db.execute(
                 f"SELECT issue, repo FROM tasks WHERE phase IN ({placeholders}) ORDER BY updated ASC, issue ASC",
@@ -728,10 +765,7 @@ class Runner:
     def opencode_auth_env(self):
         env = {key: value for key, value in os.environ.items()
                if key not in self.coordinator_secret_names
-               and key not in {"GITHUB_TOKEN", "GH_TOKEN", "LINEAR_API_KEY", "OPENAI_API_KEY",
-                              "CODEX_HOME", "OPENCODE_GO_API_KEY", "LINEAR_WEBHOOK_SECRET",
-                              "LINEAR_WEBHOOK_PATH_TOKEN", "SYMPHONY_INTERNAL_TOKEN",
-                              "SYMPHONY_INTERNAL_URL", "SYMPHONY_TURN_ID", "KUBECONFIG", "POD_NAMESPACE"}
+               and key not in WORKER_STRIPPED_ENV_VARS
                and not key.startswith("KUBERNETES_")}
         home = self.directory / "worker-home"
         home.mkdir(exist_ok=True)
@@ -743,6 +777,13 @@ class Runner:
         env["PIXI_CACHE_DIR"] = str(self.directory / "worker-cache" / "pixi")
         env["RATTLER_CACHE_DIR"] = str(self.directory / "worker-cache" / "rattler")
         return env
+
+    def _opencode_run_command(self, prompt, *, config=WORKER_CONFIG):
+        model = os.environ.get("SYMPHONY_WORKER_MODEL", WORKER_MODEL)
+        args = ["opencode", "run", "--standalone", "--auto", "--format", "json", "--model", model, prompt]
+        env = self.opencode_auth_env()
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+        return args, env
 
     def _read_opencode_auth_dict(self):
         path = self.opencode_auth_path()
@@ -779,25 +820,14 @@ class Runner:
                     ).fetchall()
                 finally:
                     con.close()
-                configured = False
-                for (raw_value,) in rows:
-                    entry = json.loads(raw_value)
-                    if (isinstance(entry, dict) and isinstance(entry.get("key"), str)
-                            and entry["key"].strip()):
-                        configured = True
-                        break
+                configured = any(_has_opencode_key(json.loads(raw_value)) for (raw_value,) in rows)
                 return {"configured": configured, "malformed": False}
             except (OSError, sqlite3.Error, UnicodeDecodeError, ValueError):
                 return {"configured": False, "malformed": True}
         _, data, malformed = self._read_opencode_auth_dict()
         if malformed:
             return {"configured": False, "malformed": True}
-        entry = data.get("opencode-go") if data else None
-        configured = (
-            isinstance(entry, dict)
-            and isinstance(entry.get("key"), str)
-            and bool(entry["key"].strip())
-        )
+        configured = _has_opencode_key(data.get("opencode-go") if data else None)
         return {"configured": configured, "malformed": False}
 
     def has_opencode_go_key(self):
@@ -929,11 +959,8 @@ class Runner:
                 raw_meta = row.get("meta")
                 if not raw_meta or "plan_proposal" not in raw_meta:
                     continue
-                try:
-                    meta = json.loads(raw_meta)
-                except ValueError:
-                    continue
-                if not isinstance(meta, dict) or meta.get("kind") != "plan_proposal":
+                meta = _json_dict(raw_meta)
+                if meta.get("kind") != "plan_proposal":
                     continue
                 issue_id = meta.get("issue") or ""
                 if issue_id and issue_id in backlog_ids and issue_id not in task_issues:
@@ -1052,16 +1079,13 @@ class Runner:
             raise ValueError("No chat messages to summarize.")
         if not self.has_opencode_go_key():
             raise RuntimeError("OpenCode Go is not configured in Config.")
-        model = os.environ.get("SYMPHONY_WORKER_MODEL", WORKER_MODEL)
         prompt = (
             "Summarize this Symphony chat session so the user can paste it elsewhere or carry context into a new session.\n"
             "Do not run any tools, shell commands, or edit any files—reply with Markdown text only.\n"
             "Include: Goal, Key Decisions & Findings, Referenced Issues/Files, Current Status, and Next Steps (omit empty sections).\n\n"
             "Transcript:\n" + transcript
         )
-        args = ["opencode", "run", "--standalone", "--auto", "--format", "json", "--model", model, prompt]
-        env = self.opencode_auth_env()
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"permission": {"*": "deny"}})
+        args, env = self._opencode_run_command(prompt, config={"permission": {"*": "deny"}})
         process = await asyncio.create_subprocess_exec(
             *args, cwd=self.directory, env=env,
             stdin=asyncio.subprocess.DEVNULL,
@@ -1090,11 +1114,7 @@ class Runner:
                     if not isinstance(event, dict):
                         continue
                     if event.get("type") == "error":
-                        payload = event.get("error")
-                        if isinstance(payload, dict):
-                            error = str(payload.get("message") or payload.get("type") or "OpenCode error")
-                        else:
-                            error = str(payload or "OpenCode error")
+                        error, _ = _opencode_error(event)
                     elif event.get("type") == "text":
                         part = event.get("part")
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
@@ -1112,13 +1132,6 @@ class Runner:
         if not summary:
             raise RuntimeError("Summary worker returned an empty summary.")
         return redact(summary)
-
-    def thread_repo(self, thread_id):
-        row = self.db.execute(
-            "SELECT repo FROM threads WHERE thread_id=?",
-            (thread_id,),
-        ).fetchone()
-        return row["repo"] if row else None
 
     def save_thread(self, repo, thread_id, tools_hash, context_used=None, account_id=None):
         if account_id is None:
@@ -1204,10 +1217,7 @@ class Runner:
 
     def open_execution(self, issue, kind, *, detail="", data=None, started=None):
         started = time.time() if started is None else started
-        for row in self.rows("""SELECT id FROM execution WHERE issue=? AND kind=? AND ended IS NULL""",
-                             (issue, kind)):
-            self.close_execution(row["id"], ended=started,
-                                 detail=f"Superseded by a new {kind} interval.")
+        self.close_execution_kind(issue, kind, ended=started, detail=f"Superseded by a new {kind} interval.")
         return self.record_execution(issue, kind, started=started, detail=detail, data=data)
 
     def close_execution(self, execution_id, *, ended=None, detail=None):
@@ -1273,19 +1283,15 @@ class Runner:
         path = self.artifacts(issue) / "notes.md"
         try:
             if path.is_symlink() or not path.is_file():
-                return {"available": False, "text": "", "truncated": False,
-                        "detail": "No notes.md was produced for this attempt."}
+                return _unavailable_notes("No notes.md was produced for this attempt.")
             with path.open("rb") as stream:
                 raw = stream.read(NOTES_BYTES + 1)
         except OSError:
-            return {"available": False, "text": "", "truncated": False,
-                    "detail": "notes.md could not be read for this attempt."}
+            return _unavailable_notes("notes.md could not be read for this attempt.")
         if len(raw) > NOTES_BYTES:
-            return {"available": False, "text": "", "truncated": False,
-                    "detail": "notes.md exceeded the retained size limit and was not snapshotted."}
+            return _unavailable_notes("notes.md exceeded the retained size limit and was not snapshotted.")
         if not raw.strip():
-            return {"available": False, "text": "", "truncated": False,
-                    "detail": "notes.md was empty when this attempt completed."}
+            return _unavailable_notes("notes.md was empty when this attempt completed.")
         text = redact(raw.decode(errors="replace"))
         lines = text.splitlines()
         truncated = len(lines) > NOTES_LINES
@@ -1295,48 +1301,33 @@ class Runner:
                 "truncated": truncated or bounded,
                 "detail": "" if text.strip() else "No notes.md content was retained for this attempt."}
 
-    def mark_attempt_notes_ready(self, issue, attempt_id):
+    def _attempt_data(self, issue, attempt_id):
         if attempt_id is None:
-            return
+            return None
         rows = self.rows(
             "SELECT data FROM execution WHERE id=? AND issue=? AND kind='attempt'",
             (attempt_id, issue),
         )
-        if not rows:
+        return _json_dict(rows[0]["data"]) if rows else None
+
+    def mark_attempt_notes_ready(self, issue, attempt_id):
+        data = self._attempt_data(issue, attempt_id)
+        if data is None:
             return
-        try:
-            data = json.loads(rows[0]["data"] or "{}")
-        except ValueError:
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
         data["notesReady"] = True
         self.update_execution_data(attempt_id, data)
 
     def finish_attempt(self, issue, attempt_id, *, detail=None, ended=None):
-        if attempt_id is None:
+        data = self._attempt_data(issue, attempt_id)
+        if data is None:
             return
-        rows = self.rows(
-            "SELECT * FROM execution WHERE id=? AND issue=? AND kind='attempt'",
-            (attempt_id, issue),
-        )
-        if not rows:
-            return
-        row = rows[0]
-        try:
-            data = json.loads(row["data"] or "{}")
-        except ValueError:
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
         if "notes" not in data:
             if data.get("notesReady") is True:
                 data["notes"] = self.notes_snapshot(issue)
             else:
-                data["notes"] = {
-                    "available": False, "text": "", "truncated": False,
-                    "detail": "This attempt did not initialize notes.md, so no notes snapshot was retained.",
-                }
+                data["notes"] = _unavailable_notes(
+                    "This attempt did not initialize notes.md, so no notes snapshot was retained."
+                )
         self.update_execution_data(attempt_id, data)
         self.close_execution(attempt_id, ended=ended, detail=detail)
 
@@ -1438,7 +1429,7 @@ class Runner:
         return task
 
     def active_tasks(self):
-        placeholders = ", ".join("?" for _ in ACTIVE_LOCK_PHASES)
+        placeholders = _sql_placeholders(ACTIVE_LOCK_PHASES)
         return self.rows(
             f"""SELECT issue, repo, title, phase, tier, escalated, updated
                 FROM tasks WHERE phase IN ({placeholders}) ORDER BY updated ASC""",
@@ -1457,12 +1448,16 @@ class Runner:
             repo = row["repo"] if row else self._issue_repo(issue)
             title = row["title"] if row else issue
             tier = row.get("tier", "") if row else ""
+
+            def record_failure(message):
+                failed.append({"kind": "worker", "id": issue, "repo": repo, "phase": phase, "error": message})
+
             proc = self.active_procs.pop(issue, None)
             if proc is not None:
                 try:
                     await stop_process(proc)
                 except (OSError, RuntimeError, TimeoutError) as error:
-                    failed.append({"kind": "worker", "id": issue, "repo": repo, "phase": phase, "error": str(error) or "Could not stop subprocess."})
+                    record_failure(str(error) or "Could not stop subprocess.")
             task = self.task_jobs.get(issue)
             if task is not None and not task.done():
                 task.cancel()
@@ -1472,9 +1467,9 @@ class Runner:
                 except asyncio.CancelledError:
                     pass
                 except TimeoutError:
-                    failed.append({"kind": "worker", "id": issue, "repo": repo, "phase": phase, "error": "Task did not cancel within 5s."})
+                    record_failure("Task did not cancel within 5s.")
                 except Exception as error:
-                    failed.append({"kind": "worker", "id": issue, "repo": repo, "phase": phase, "error": str(error) or "Task stopped with error."})
+                    record_failure(str(error) or "Task stopped with error.")
             self.task_jobs.pop(issue, None)
             if row is not None:
                 current = self.rows("SELECT phase FROM tasks WHERE issue=?", (issue,))
@@ -1595,11 +1590,11 @@ class Runner:
         closed_issues = set(closed_issues)
         if not closed_issues:
             return
-        placeholders = ", ".join("?" for _ in PREVIEW_CLOSE_PHASES)
+        placeholders = _sql_placeholders(PREVIEW_CLOSE_PHASES)
         now = time.time()
         with self.db:
             rows = self.rows(
-                f"""SELECT issue, project, preview FROM tasks WHERE phase IN ({placeholders})
+                f"""SELECT issue, preview FROM tasks WHERE phase IN ({placeholders})
                     OR (phase='queued' AND preview=1 AND attempts>0)""",
                 PREVIEW_CLOSE_PHASES,
             )
@@ -1641,9 +1636,7 @@ class Runner:
                 if state.get("name") == "Todo" and state.get("type") == "unstarted":
                     identifier = issue["identifier"]
                     title = (issue.get("title") or identifier).strip()
-                    plan = (issue.get("plan") or "").strip()
-                    if not plan:
-                        plan = title
+                    plan = (issue.get("plan") or "").strip() or title
                     priority = issue.get("priority") or 4
                     live_todos[identifier] = (project_id, repo, title, plan, priority, issue.get("estimate"))
         queued_new = []
@@ -1767,14 +1760,11 @@ class Runner:
         return {"issue": task_id, "phase": "queued"}
 
     def _repo_busy(self, repo):
-        placeholders = ", ".join("?" for _ in ACTIVE_LOCK_PHASES)
+        placeholders = _sql_placeholders(ACTIVE_LOCK_PHASES)
         return bool(self.rows(
             f"SELECT 1 FROM tasks WHERE repo=? AND phase IN ({placeholders}) LIMIT 1",
             (repo, *ACTIVE_LOCK_PHASES),
         ))
-
-    def _workers_running(self):
-        return len(self.rows("SELECT 1 FROM tasks WHERE phase='working'"))
 
     async def dispatch_queued(self):
         if self.is_holding_dispatch():
@@ -1788,101 +1778,103 @@ class Runner:
         claimed_repos = set()
         held = set(self.held_plans())
         for row in candidates:
-            issue = row["issue"]
-            repo = row["repo"]
-            follow_up = row["phase"] == "preview_queued"
-            if not follow_up and issue in held:
-                continue
-            approving = follow_up and row["preview_feedback"] is None
-            tier2 = self.setting(DISPATCH_TIER_PREFIX + issue) == "tier2"
-            if not approving and not (self.escalator if tier2 else has_key):
-                continue
-            if repo in claimed_repos or self._repo_busy(repo):
-                continue
-            full_plan = row["plan"]
-            title = row["title"]
-            preview = row["preview"]
-            estimate = row["estimate"]
-            try:
-                live = await self.linear.issue(issue)
-            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                self.change(issue, detail=f"Could not read Linear: {error}")
-                continue
-            live_state = live.get("state") or {}
-            todo = live_state.get("name") == "Todo" and live_state.get("type") == "unstarted"
-            started = row["attempts"] > 0 and live_state.get("type") == "started"
-            closed = live_state.get("type") in CLOSED_STATES
-            same_project = (live.get("project") or {}).get("id") == row["project"]
-            if follow_up and preview and closed:
-                self.change(issue, phase="preview_cleanup", detail=CLOSED_IN_LINEAR_DETAIL, supersede=True)
-                continue
-            if not follow_up and (not same_project or not (todo or started)):
-                with self.db:
-                    self.drop_queued_linear_task(row, closed=closed)
-                continue
-            blockers = open_blockers(live)
-            if blockers:
-                waiting = f"Waiting on blockers: {', '.join(blockers)}"
-                if row.get("detail") != waiting:
-                    self.change(issue, detail=waiting, notify=False)
-                continue
-            if repo in claimed_repos or self._repo_busy(repo):
-                continue
-            if not follow_up:
-                desc = (live.get("description") or "").strip()
-                title = (live.get("title") or title).strip()
-                full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
-                preview = bool(row["preview_revision"] or (row["attempts"] and row["preview"])) or has_preview_label(live)
-            estimate = live.get("estimate", estimate)
-            if not follow_up and todo:
-                try:
-                    await self.linear.set_state(issue, "In Progress", "started")
-                    self.request_issue_refresh()
-                except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                    self.change(issue, detail=f"Could not move {issue} to In Progress: {error}")
-                    continue
-            async with self.config_lock:
-                current = self.rows("SELECT phase, attempts FROM tasks WHERE issue=?", (issue,))
-                if (not current or current[0]["phase"] != row["phase"]
-                        or (not follow_up and self.setting(PLAN_HOLD_PREFIX + issue))
-                        or repo in claimed_repos or self._repo_busy(repo)):
-                    continue
-                if approving:
-                    self.change(issue, phase="publishing", detail=None, check_exit=None,
-                                revision=None, workflows=None, supersede=True)
-                    self.issue_job(issue, self.publish_approved_preview(issue))
-                    claimed_repos.add(repo)
-                    dispatched.append(issue)
-                    continue
-                attempt = current[0]["attempts"] + 1
-                direction = self.setting(RETRY_DIRECTION_PREFIX + issue)
-                if direction:
-                    full_plan += f"\n\nRetry direction:\n{direction}"
-                self.change(
-                    issue,
-                    event=(f"Started Tier-2 worker ({ESCALATION_MODEL})." if tier2
-                           else "Started Tier-1 worker (deepseek-v4.1-flash)."),
-                    phase="working",
-                    tier="agy" if tier2 else "flash",
-                    escalated=0,
-                    trigger="",
-                    title=title,
-                    plan=full_plan,
-                    preview=preview,
-                    estimate=estimate,
-                    attempts=attempt,
-                    check_exit=None,
-                    tree=None,
-                    detail=None,
-                    supersede=True,
-                )
-                with self.db:
-                    self.db.execute("DELETE FROM settings WHERE key IN (?, ?)",
-                                    (DISPATCH_TIER_PREFIX + issue, RETRY_DIRECTION_PREFIX + issue))
-                claimed_repos.add(repo)
-            self.issue_job(issue, self.run_worker(issue))
-            dispatched.append(issue)
+            if await self._dispatch_candidate(row, has_key=has_key, held=held, claimed_repos=claimed_repos):
+                dispatched.append(row["issue"])
         return dispatched
+
+    async def _dispatch_candidate(self, row, *, has_key, held, claimed_repos):
+        issue = row["issue"]
+        repo = row["repo"]
+        follow_up = row["phase"] == "preview_queued"
+        if not follow_up and issue in held:
+            return False
+        approving = follow_up and row["preview_feedback"] is None
+        tier2 = self.setting(DISPATCH_TIER_PREFIX + issue) == "tier2"
+        if not approving and not (self.escalator if tier2 else has_key):
+            return False
+        if repo in claimed_repos or self._repo_busy(repo):
+            return False
+        try:
+            live = await self.linear.issue(issue)
+        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+            self.change(issue, detail=f"Could not read Linear: {error}")
+            return False
+        live_state = live.get("state") or {}
+        todo = live_state.get("name") == "Todo" and live_state.get("type") == "unstarted"
+        started = row["attempts"] > 0 and live_state.get("type") == "started"
+        closed = live_state.get("type") in CLOSED_STATES
+        same_project = (live.get("project") or {}).get("id") == row["project"]
+        if follow_up and row["preview"] and closed:
+            self.change(issue, phase="preview_cleanup", detail=CLOSED_IN_LINEAR_DETAIL, supersede=True)
+            return False
+        if not follow_up and (not same_project or not (todo or started)):
+            with self.db:
+                self.drop_queued_linear_task(row, closed=closed)
+            return False
+        blockers = open_blockers(live)
+        if blockers:
+            waiting = f"Waiting on blockers: {', '.join(blockers)}"
+            if row.get("detail") != waiting:
+                self.change(issue, detail=waiting, notify=False)
+            return False
+        if repo in claimed_repos or self._repo_busy(repo):
+            return False
+        title = row["title"]
+        full_plan = row["plan"]
+        preview = row["preview"]
+        if not follow_up:
+            desc = (live.get("description") or "").strip()
+            title = (live.get("title") or title).strip()
+            full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
+            preview = bool(row["preview_revision"] or (row["attempts"] and row["preview"])) or has_preview_label(live)
+        estimate = live.get("estimate", row["estimate"])
+        if not follow_up and todo:
+            try:
+                await self.linear.set_state(issue, "In Progress", "started")
+                self.request_issue_refresh()
+            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                self.change(issue, detail=f"Could not move {issue} to In Progress: {error}")
+                return False
+        async with self.config_lock:
+            current = self.rows("SELECT phase, attempts FROM tasks WHERE issue=?", (issue,))
+            if (not current or current[0]["phase"] != row["phase"]
+                    or (not follow_up and self.setting(PLAN_HOLD_PREFIX + issue))
+                    or repo in claimed_repos or self._repo_busy(repo)):
+                return False
+            if approving:
+                self.change(issue, phase="publishing", detail=None, check_exit=None,
+                            revision=None, workflows=None, supersede=True)
+                self.issue_job(issue, self.publish_approved_preview(issue))
+                claimed_repos.add(repo)
+                return True
+            attempt = current[0]["attempts"] + 1
+            direction = self.setting(RETRY_DIRECTION_PREFIX + issue)
+            if direction:
+                full_plan += f"\n\nRetry direction:\n{direction}"
+            self.change(
+                issue,
+                event=(f"Started Tier-2 worker ({ESCALATION_MODEL})." if tier2
+                       else "Started Tier-1 worker (deepseek-v4.1-flash)."),
+                phase="working",
+                tier="agy" if tier2 else "flash",
+                escalated=0,
+                trigger="",
+                title=title,
+                plan=full_plan,
+                preview=preview,
+                estimate=estimate,
+                attempts=attempt,
+                check_exit=None,
+                tree=None,
+                detail=None,
+                supersede=True,
+            )
+            with self.db:
+                self.db.execute("DELETE FROM settings WHERE key IN (?, ?)",
+                                (DISPATCH_TIER_PREFIX + issue, RETRY_DIRECTION_PREFIX + issue))
+            claimed_repos.add(repo)
+        self.issue_job(issue, self.run_worker(issue))
+        return True
 
     async def _run_optional_checks(self, issue, worktree, artifacts, env, log, attempt_id=None):
         checks_path = artifacts / "checks.sh"
@@ -1964,6 +1956,20 @@ class Runner:
                 await git(worktree, "clean", "-fdx")
         return base
 
+    async def _prepare_attempt_worktree(self, issue, repo, attempt_id, *, start_revision="", parked_branch=""):
+        worktree, artifacts = self.worktree(issue), self.artifacts(issue)
+        artifacts.mkdir(parents=True, exist_ok=True)
+        for name in ("checks.sh", "blocked.txt", "notes.md", PENDING_VIDEO):
+            (artifacts / name).unlink(missing_ok=True)
+        self.mark_attempt_notes_ready(issue, attempt_id)
+        repo_path = await self.checkout(repo)
+        base = await self._reset_worktree_clean(
+            repo_path, worktree, issue, repo=repo,
+            preview_revision=start_revision, parked_branch=parked_branch,
+        )
+        self.change(issue, base=base, branch="", revision=None, workflows=None)
+        return base
+
     async def park(self, issue, detail, *, trigger=None):
         """Push any WIP diff to a parked branch, mark parked, and release the repo queue."""
         detail = (detail or "Stopped.").strip()
@@ -1976,8 +1982,7 @@ class Runner:
         pushed_branch = False
         if worktree.is_dir() and row.get("base") and not row.get("revision"):
             with suppress(RuntimeError, OSError, TimeoutError):
-                await git(worktree, "add", "-A")
-                tree = await git(worktree, "write-tree")
+                tree = await _stage_tree(worktree)
                 base_tree = await git(worktree, "rev-parse", f"{row['base']}^{{tree}}")
                 if tree != base_tree:
                     wip_rev = await git(
@@ -1991,12 +1996,7 @@ class Runner:
                     pushed_branch = True
         if pushed_branch and worktree.exists():
             with suppress(RuntimeError, OSError):
-                repo = self.repo_dir(row["repo"])
-                async with self.cloning.setdefault(row["repo"], asyncio.Lock()):
-                    await git(repo, "worktree", "remove", "--force", str(worktree))
-                    local_branch = f"symphony/{issue}"
-                    if await git(repo, "branch", "--list", local_branch):
-                        await git(repo, "branch", "-D", local_branch)
+                await self._remove_worktree(row["repo"], issue)
         self.finish_open_attempt(issue)
         self.close_open_execution(issue)
         self.record_execution(issue, "failure", started=time.time(), ended=time.time(), detail=detail)
@@ -2024,23 +2024,14 @@ class Runner:
         self.open_execution(issue, "startup", detail="Setting up worktree.",
                             data={"attempt": row["attempts"], "attemptId": attempt_id})
         try:
-            artifacts.mkdir(parents=True, exist_ok=True)
-            for name in ("checks.sh", "blocked.txt", "notes.md", PENDING_VIDEO):
-                (artifacts / name).unlink(missing_ok=True)
-            self.mark_attempt_notes_ready(issue, attempt_id)
-            repo_path = await self.checkout(row["repo"])
-            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=start_revision, parked_branch=parked_branch)
-            self.change(issue, base=base, branch="", revision=None, workflows=None)
+            base = await self._prepare_attempt_worktree(
+                issue, row["repo"], attempt_id, start_revision=start_revision, parked_branch=parked_branch,
+            )
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
             await self.park(issue, str(error))
             return
 
-        # --- Tier 1: DeepSeek-V4.1-Flash (OpenCode Go) ---
-        env = self.opencode_auth_env()
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(WORKER_CONFIG)
-        flash_model = os.environ.get("SYMPHONY_WORKER_MODEL", WORKER_MODEL)
-        args = ["opencode", "run", "--standalone", "--auto", "--format", "json", "--model", flash_model]
+        args, env = self._opencode_run_command(worker_prompt(row, artifacts))
         self.close_execution_kind(issue, "startup", detail="Flash worker started.")
         self.open_execution(issue, "worker", detail="Tier-1 Flash worker started.",
                             data={"attempt": row["attempts"], "attemptId": attempt_id, "tier": "flash"})
@@ -2051,11 +2042,11 @@ class Runner:
             with log_path.open("ab") as log:
                 log.write(f"\n--- tier 1 flash (attempt {row['attempts']}) ---\n".encode())
                 async with asyncio.timeout(timeout):
-                    await self.run_opencode(issue, args + [worker_prompt(row, artifacts)], worktree, env, log)
+                    await self.run_opencode(issue, args, worktree, env, log)
                     self.close_execution_kind(issue, "worker", detail="Tier-1 Flash worker exited.")
-                    if (artifacts / "blocked.txt").exists():
-                        trigger = "blocked"
-                        reason = read_small(artifacts / "blocked.txt", 4000).strip() or "Worker reported a blocker."
+                    blocker = _read_blocker(artifacts, "Worker reported a blocker.")
+                    if blocker is not None:
+                        trigger, reason = "blocked", blocker
                     else:
                         status = await self._run_optional_checks(issue, worktree, artifacts, env, log, attempt_id)
                         self.change(issue, check_exit=status)
@@ -2142,14 +2133,9 @@ class Runner:
             check_exit=None,
         )
         try:
-            artifacts.mkdir(parents=True, exist_ok=True)
-            for name in ("checks.sh", "blocked.txt", "notes.md", PENDING_VIDEO):
-                (artifacts / name).unlink(missing_ok=True)
-            self.mark_attempt_notes_ready(issue, esc_attempt_id)
-            repo_path = await self.checkout(row["repo"])
-            base = await self._reset_worktree_clean(repo_path, worktree, issue, repo=row["repo"],
-                                                    preview_revision=start_revision, parked_branch=parked_branch)
-            self.change(issue, base=base, branch="", revision=None, workflows=None)
+            await self._prepare_attempt_worktree(
+                issue, row["repo"], esc_attempt_id, start_revision=start_revision, parked_branch=parked_branch,
+            )
             self.open_execution(issue, "worker", detail=f"Tier-2 escalation ({ESCALATION_MODEL}) started.",
                                 data={"attempt": esc_attempt, "attemptId": esc_attempt_id, "tier": "agy"})
             with log_path.open("ab") as log:
@@ -2160,8 +2146,9 @@ class Runner:
                     worktree, log, timeout=timeout,
                 )
                 self.close_execution_kind(issue, "worker", detail="Tier-2 escalation exited.")
-                if (artifacts / "blocked.txt").exists():
-                    raise RuntimeError(read_small(artifacts / "blocked.txt", 4000).strip() or "Escalation reported a blocker.")
+                blocker = _read_blocker(artifacts, "Escalation reported a blocker.")
+                if blocker is not None:
+                    raise RuntimeError(blocker)
                 status = await self._run_optional_checks(issue, worktree, artifacts, env, log, esc_attempt_id)
                 self.change(issue, check_exit=status)
                 if status != 0:
@@ -2216,11 +2203,7 @@ class Runner:
                     if session != self.task(issue)["session"]:
                         self.change(issue, session=session)
                 if event.get("type") == "error":
-                    payload = event.get("error")
-                    if not isinstance(payload, dict):
-                        payload = {"message": payload}
-                    error = str(payload.get("message") or payload.get("type") or "OpenCode error")
-                    error_status = payload.get("status")
+                    error, error_status = _opencode_error(event)
                 elif event.get("type") == "step_finish":
                     inp, out, total, cost = _opencode_step_usage(event.get("part"))
                     self.record_token_usage(
@@ -2254,8 +2237,7 @@ class Runner:
         ref = f"refs/heads/{branch}"
         try:
             async with asyncio.timeout(180):
-                await git(cwd, "add", "-A")
-                tree = await git(cwd, "write-tree")
+                tree = await _stage_tree(cwd)
                 revision = await git(cwd, "commit-tree", tree, "-p", row["base"],
                                      "-m", f"Preview {issue} (attempt {row['attempts']}) [skip ci]")
                 try:
@@ -2292,21 +2274,18 @@ class Runner:
     async def record_late_preview(self, issue, tree):
         row = self.task(issue)
         cwd, artifacts = self.worktree(issue), self.artifacts(issue)
-        env = self.opencode_auth_env()
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(WORKER_CONFIG)
-        model = os.environ.get("SYMPHONY_WORKER_MODEL", WORKER_MODEL)
         prompt = (f"Record a walkthrough for the already verified changes for {issue}. "
                   "Keep all repository changes exactly as they are. Use temporary files outside the worktree. "
                   "Do not push or change Linear.\n"
                   f"Task context:\n{redact(row['plan'])}\n{preview_direction(row, artifacts)}")
-        args = ["opencode", "run", "--standalone", "--auto", "--format", "json", "--model", model, prompt]
+        args, env = self._opencode_run_command(prompt)
         async with asyncio.timeout(180):
             with (artifacts / "worker.log").open("ab") as log:
                 await self.run_opencode(issue, args, cwd, env, log)
-            if (artifacts / "blocked.txt").exists():
-                raise RuntimeError(read_small(artifacts / "blocked.txt", 4000).strip() or "Preview recording was blocked.")
-            await git(cwd, "add", "-A")
-            if await git(cwd, "write-tree") != tree:
+            blocker = _read_blocker(artifacts, "Preview recording was blocked.")
+            if blocker is not None:
+                raise RuntimeError(blocker)
+            if await _stage_tree(cwd) != tree:
                 raise RuntimeError("Recording the preview changed the verified worktree. Review the parked changes.")
             self.validate_walkthrough(issue)
         await self.publish_preview(issue)
@@ -2347,6 +2326,40 @@ class Runner:
         detail = row["detail"] if row["detail"] in {CLOSED_IN_LINEAR_DETAIL, "Preview discarded."} else "Preview retired."
         self.change(issue, phase="done", detail=detail, branch="", preview_revision="", preview_feedback=None)
 
+    async def _rebase_worktree(self, cwd, issue, base, remote_main):
+        await git(cwd, "reset", "--soft", base)
+        await git(cwd, "add", "-A")
+        await git(cwd, "commit", "-m", f"WIP {issue}")
+        try:
+            await git(cwd, "rebase", remote_main)
+        except RuntimeError as rebase_error:
+            unmerged = []
+            with suppress(RuntimeError):
+                unmerged = [
+                    path for path in (await git(cwd, "diff", "--name-only", "--diff-filter=U")).splitlines()
+                    if path.strip()
+                ]
+            with suppress(RuntimeError):
+                await git(cwd, "rebase", "--abort")
+            with suppress(RuntimeError):
+                await git(cwd, "reset", "--mixed", base)
+            if unmerged:
+                files = ", ".join(unmerged[:5])
+                raise RuntimeError(f"Auto-rebase onto origin/main hit a merge conflict ({files}).") from None
+            detail = str(rebase_error).strip() or "git rebase failed."
+            raise RuntimeError(f"Auto-rebase onto origin/main failed: {detail}") from None
+
+    async def _push_main(self, cwd, issue, revision):
+        try:
+            await git(cwd, "push", "origin", f"{revision}:refs/heads/main")
+        except (RuntimeError, TimeoutError) as push_error:
+            try:
+                await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+                await git(cwd, "merge-base", "--is-ancestor", revision, "origin/main")
+            except (RuntimeError, TimeoutError):
+                self.change(issue, revision=None)
+                raise RuntimeError("Git push failed. " + (str(push_error) or "Timed out.")) from None
+
     async def publish(self, issue, *, approved_preview=False):
         row = self.task(issue)
         self.change(issue, phase="publishing", pid=None, supersede=True)
@@ -2356,8 +2369,7 @@ class Runner:
                 cwd = self.worktree(issue)
                 artifacts = self.artifacts(issue)
                 base = row["base"]
-                await git(cwd, "add", "-A")
-                tree = await git(cwd, "write-tree")
+                tree = await _stage_tree(cwd)
                 base_tree = await git(cwd, "rev-parse", f"{base}^{{tree}}")
                 if tree == base_tree and not approved_preview:
                     self.close_execution(publication, detail="No repository changes to publish.")
@@ -2367,34 +2379,14 @@ class Runner:
                 await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
                 remote_main = await git(cwd, "rev-parse", "origin/main")
                 if remote_main != base and tree != base_tree:
-                    # Auto-rebase cleanly onto updated origin/main.
-                    await git(cwd, "reset", "--soft", base)
-                    await git(cwd, "add", "-A")
-                    await git(cwd, "commit", "-m", f"WIP {issue}")
-                    try:
-                        await git(cwd, "rebase", remote_main)
-                    except RuntimeError as rebase_error:
-                        unmerged = []
-                        with suppress(RuntimeError):
-                            unmerged = [
-                                path for path in (await git(cwd, "diff", "--name-only", "--diff-filter=U")).splitlines()
-                                if path.strip()
-                            ]
-                        with suppress(RuntimeError):
-                            await git(cwd, "rebase", "--abort")
-                        with suppress(RuntimeError):
-                            await git(cwd, "reset", "--mixed", base)
-                        if unmerged:
-                            files = ", ".join(unmerged[:5])
-                            raise RuntimeError(f"Auto-rebase onto origin/main hit a merge conflict ({files}).") from None
-                        detail = str(rebase_error).strip() or "git rebase failed."
-                        raise RuntimeError(f"Auto-rebase onto origin/main failed: {detail}") from None
+                    await self._rebase_worktree(cwd, issue, base, remote_main)
                     base = remote_main
                     self.change(issue, base=base)
                 elif approved_preview and remote_main != base:
                     await git(cwd, "reset", "--hard", remote_main)
                     base = remote_main
                     self.change(issue, base=base)
+
                 if base != row["base"] or approved_preview:
                     with (artifacts / "worker.log").open("ab") as log:
                         status = await self._run_optional_checks(issue, cwd, artifacts, self.opencode_auth_env(), log)
@@ -2403,8 +2395,7 @@ class Runner:
                     if status != 0:
                         step = "on the approved preview" if approved_preview else "after auto-rebasing onto origin/main"
                         raise RuntimeError(f"Checks exited {status} {step}.")
-                    await git(cwd, "add", "-A")
-                    tree = await git(cwd, "write-tree")
+                    tree = await _stage_tree(cwd)
                     if tree == await git(cwd, "rev-parse", f"{base}^{{tree}}"):
                         self.close_execution(publication, detail="No repository changes to publish after rebasing onto origin/main.")
                         self.change(issue, phase="finishing")
@@ -2421,15 +2412,7 @@ class Runner:
                         self.close_execution(publication, detail="Direct publication deferred for preview review.")
                         return await self.record_late_preview(issue, tree)
                 self.change(issue, revision=revision, tree=tree, workflows=json.dumps(workflows))
-                try:
-                    await git(cwd, "push", "origin", f"{revision}:refs/heads/main")
-                except (RuntimeError, TimeoutError) as push_error:
-                    try:
-                        await git(cwd, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
-                        await git(cwd, "merge-base", "--is-ancestor", revision, "origin/main")
-                    except (RuntimeError, TimeoutError):
-                        self.change(issue, revision=None)
-                        raise RuntimeError("Git push failed. " + (str(push_error) or "Timed out.")) from None
+                await self._push_main(cwd, issue, revision)
             self.close_execution(publication, detail=f"Pushed {revision} to main.")
             await self.after_push(issue)
         except (RuntimeError, OSError, ValueError, TimeoutError) as error:
@@ -2515,58 +2498,65 @@ class Runner:
                 continue
             current = self.rows("SELECT jobs_fetched FROM ci_runs WHERE run_id=? AND attempt=?",
                                 (run_id, attempt))[0]
-            if current["jobs_fetched"]:
-                continue
-            try:
-                jobs = await ci_jobs(row["repo"], run_id, attempt)
-            except (OSError, RuntimeError, ValueError, TimeoutError) as error:
-                with self.db:
-                    self.db.execute("UPDATE ci_runs SET diagnostic=? WHERE run_id=? AND attempt=?",
-                                    (f"GitHub job details are unavailable: {error}", run_id, attempt))
-                continue
-            details = []
-            with self.db:
-                self.db.execute("DELETE FROM ci_jobs WHERE run_id=? AND attempt=?", (run_id, attempt))
-                for job in jobs:
-                    job_conclusion = job.get("conclusion")
-                    failed_steps = [
-                        step.get("name") for step in job.get("steps") or []
-                        if step.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}
-                    ]
-                    job_diagnostic = ""
-                    if job_conclusion not in (None, "success"):
-                        job_diagnostic = f"{job.get('name') or 'Job'} ended with {job_conclusion}."
-                        if failed_steps:
-                            job_diagnostic += " Failed steps: " + ", ".join(failed_steps[:5]) + "."
-                        details.append(job_diagnostic)
-                    self.db.execute(
-                        """INSERT OR REPLACE INTO ci_jobs(run_id,attempt,job_id,issue,name,status,
-                                                          conclusion,started_at,completed_at,url,
-                                                          diagnostic,observed)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (run_id, attempt, job.get("id") or 0, issue,
-                         job.get("name") or "Job", job.get("status") or "",
-                         job_conclusion, job.get("started_at"), job.get("completed_at"),
-                         job.get("html_url") or "", job_diagnostic, time.time()),
-                    )
-                joined = " ".join(details[:8])
-                combined = " ".join(part for part in (diagnostic, joined) if part)
-                self.db.execute(
-                    """UPDATE ci_runs SET jobs_fetched=1, diagnostic=? WHERE run_id=? AND attempt=?""",
-                    (combined, run_id, attempt),
-                )
+            if not current["jobs_fetched"]:
+                await self._observe_ci_jobs(issue, row["repo"], run_id, attempt, diagnostic)
 
-    async def cleanup(self, issue):
-        row = self.task(issue)
-        self.discard_stale_events(issue)
-        repo = self.repo_dir(row["repo"])
+    async def _observe_ci_jobs(self, issue, repo, run_id, attempt, diagnostic):
+        try:
+            jobs = await ci_jobs(repo, run_id, attempt)
+        except (OSError, RuntimeError, ValueError, TimeoutError) as error:
+            with self.db:
+                self.db.execute(
+                    "UPDATE ci_runs SET diagnostic=? WHERE run_id=? AND attempt=?",
+                    (f"GitHub job details are unavailable: {error}", run_id, attempt),
+                )
+            return
+        details = []
+        with self.db:
+            self.db.execute("DELETE FROM ci_jobs WHERE run_id=? AND attempt=?", (run_id, attempt))
+            for job in jobs:
+                job_conclusion = job.get("conclusion")
+                failed_steps = [
+                    step.get("name") for step in job.get("steps") or []
+                    if step.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}
+                ]
+                job_diagnostic = ""
+                if job_conclusion not in (None, "success"):
+                    job_diagnostic = f"{job.get('name') or 'Job'} ended with {job_conclusion}."
+                    if failed_steps:
+                        job_diagnostic += " Failed steps: " + ", ".join(failed_steps[:5]) + "."
+                    details.append(job_diagnostic)
+                self.db.execute(
+                    """INSERT OR REPLACE INTO ci_jobs(run_id,attempt,job_id,issue,name,status,
+                                                      conclusion,started_at,completed_at,url,
+                                                      diagnostic,observed)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (run_id, attempt, job.get("id") or 0, issue,
+                     job.get("name") or "Job", job.get("status") or "",
+                     job_conclusion, job.get("started_at"), job.get("completed_at"),
+                     job.get("html_url") or "", job_diagnostic, time.time()),
+                )
+            joined = " ".join(details[:8])
+            combined = " ".join(part for part in (diagnostic, joined) if part)
+            self.db.execute(
+                "UPDATE ci_runs SET jobs_fetched=1, diagnostic=? WHERE run_id=? AND attempt=?",
+                (combined, run_id, attempt),
+            )
+
+    async def _remove_worktree(self, repo_name, issue):
+        repo = self.repo_dir(repo_name)
         path = self.worktree(issue)
-        async with self.cloning.setdefault(row["repo"], asyncio.Lock()):
+        async with self.cloning.setdefault(repo_name, asyncio.Lock()):
             if path.exists():
                 await git(repo, "worktree", "remove", "--force", str(path))
             branch = f"symphony/{issue}"
             if await git(repo, "branch", "--list", branch):
                 await git(repo, "branch", "-D", branch)
+
+    async def cleanup(self, issue):
+        row = self.task(issue)
+        self.discard_stale_events(issue)
+        await self._remove_worktree(row["repo"], issue)
 
     async def finish(self, issue):
         row = self.task(issue)

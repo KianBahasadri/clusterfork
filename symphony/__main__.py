@@ -57,7 +57,21 @@ APPROVE_BODY_LIMIT = 1024
 PREVIEW_BODY_LIMIT = 24576
 TOOL_BODY_LIMIT = 256 * 1024
 TEXT_LIMIT = 23000
+APPEARANCE_THEMES = {"system", "light", "dark"}
 SYNTAX_THEMES = {"neutral", "github", "nord"}
+CONFIG_ACTION_FIELDS = {
+    "set_opencode_key": {"action", "apiKey"},
+    "clear_opencode_key": {"action"},
+    "antigravity_login": {"action"},
+    "antigravity_complete_login": {"action", "code"},
+    "antigravity_cancel_login": {"action"},
+    "antigravity_logout": {"action"},
+    "antigravity_select_account": {"action", "accountId"},
+    "antigravity_rename_account": {"action", "accountId", "name"},
+    "pause_symphony": {"action"},
+    "resume_symphony": {"action"},
+    "hard_stop_symphony": {"action"},
+}
 ISSUE_TITLE_LIMIT = 255
 ISSUE_DESCRIPTION_LIMIT = 24000
 LABEL_NAME_LIMIT = 80
@@ -217,6 +231,16 @@ def _render_activity_items(items):
         else:
             rendered.append(dict(item))
     return rendered
+
+
+def _queued_message_payload(entry):
+    return {
+        "id": entry["id"],
+        "role": "user",
+        "text": entry["message"],
+        "images": entry["images"],
+        "repo": entry["repo"],
+    }
 
 
 def chat_message(row, repo_roots=None):
@@ -401,7 +425,7 @@ class Symphony:
         placeholders = ", ".join("?" for _ in PREVIEW_CLOSE_PHASES)
         stopped = [
             row for row in self.runner.rows(
-                f"""SELECT issue, project FROM tasks WHERE phase IN ({placeholders})
+                f"""SELECT issue FROM tasks WHERE phase IN ({placeholders})
                     OR (phase='queued' AND preview=1 AND attempts>0)""",
                 PREVIEW_CLOSE_PHASES,
             )
@@ -429,18 +453,14 @@ class Symphony:
             if not_before:
                 remaining = not_before - loop.time()
                 if remaining > 0:
-                    try:
+                    with suppress(TimeoutError):
                         await asyncio.wait_for(self.runner.issue_refresh.wait(), timeout=remaining)
-                    except TimeoutError:
-                        pass
                     remaining = not_before - loop.time()
                     if remaining > 0:
                         await asyncio.sleep(remaining)
             elif delay:
-                try:
+                with suppress(TimeoutError):
                     await asyncio.wait_for(self.runner.issue_refresh.wait(), timeout=delay)
-                except TimeoutError:
-                    pass
             else:
                 self.runner.issue_refresh.set()
             try:
@@ -588,11 +608,9 @@ class Symphony:
             project_id = project_id.strip()
         parent_id = args.get("parent_id")
         if parent_id is not None:
-            if not isinstance(parent_id, str):
+            if not isinstance(parent_id, str) or not ISSUE_ID.fullmatch(parent_id.strip()):
                 raise ValueError("Use an uppercase Linear issue identifier.")
             parent_id = parent_id.strip()
-            if not ISSUE_ID.fullmatch(parent_id):
-                raise ValueError("Use an uppercase Linear issue identifier.")
         blocked_by = args.get("blocked_by", [])
         if not isinstance(blocked_by, list) or any(not isinstance(item, str) for item in blocked_by):
             raise ValueError("blocked_by must be a list of uppercase Linear issue identifiers.")
@@ -697,6 +715,57 @@ class Symphony:
                 "state": actual_state, "priority": priority, "estimate": estimate,
                 "blockedBy": links, "message": message}
 
+    async def _set_plan(self, issue_id, args):
+        batch = args.get("batch_issues", [])
+        target = args.get("dispatch_target")
+        preview = args.get("preview", False)
+        if not isinstance(preview, bool):
+            raise ValueError("preview must be a boolean.")
+        if target not in {None, "tier1", "tier2", "coordinator"}:
+            raise ValueError("Choose tier1, tier2, or coordinator.")
+        if (not isinstance(batch, list) or any(not isinstance(identifier, str)
+                or not ISSUE_ID.fullmatch(identifier) or identifier == issue_id for identifier in batch)
+                or len(set(batch)) != len(batch)):
+            raise ValueError("Batch candidates must be distinct Linear issue identifiers other than the primary issue.")
+        issue, repo = await self.live_issue(issue_id)
+        plan = args["plan"].strip()
+        if not plan or len(plan) > 24000:
+            raise ValueError("The plan must contain between 1 and 24,000 characters.")
+        description = with_plan(issue["description"], plan)
+        if proposed_plan(description) != plan:
+            raise ValueError("Use level-three headings within the Proposed Plan.")
+        primary_state = issue.get("state") or {}
+        if batch and (primary_state.get("name"), primary_state.get("type")) != ("Backlog", "backlog"):
+            raise ValueError("The primary issue must be in Backlog to propose a batch.")
+        for identifier in batch:
+            candidate, candidate_repo = await self.live_issue(identifier)
+            state = candidate.get("state") or {}
+            if (candidate_repo != repo or state.get("type") != "backlog"
+                    or state.get("name") not in {"Backlog", "Unsure"}
+                    or has_preview_label(candidate) != has_preview_label(issue)):
+                raise ValueError(f"{identifier} must be in Backlog or Unsure in the same repository with the same Preview setting.")
+        updated = await self.linear.update(issue["id"], description=description)
+        self.request_issue_refresh()
+        title = issue.get("title") or ""
+        saved_plan = proposed_plan((updated or {}).get("description") or "") or plan
+        plan_hash = hashlib.sha256(saved_plan.encode()).hexdigest()
+        label = f": {title}" if title else ""
+        options = {"planHash": plan_hash}
+        if target:
+            options["dispatchTarget"] = target
+        if preview:
+            options["preview"] = True
+        if batch:
+            options["batchIssues"] = batch
+        self.runner.save_setting("plan_options:" + issue_id, json.dumps(options))
+        self.runner.chat(
+            "system",
+            f"Proposed plan for {issue_id}{label}",
+            repo=repo,
+            meta={"kind": "plan_proposal", "issue": issue_id, "title": title, **options},
+        )
+        return f"Saved the Proposed Plan section for {issue_id}."
+
     async def tool(self, name, args, *, turn_id=""):
         if name not in TOOL_SPECS:
             raise ValueError("Unknown tool.")
@@ -717,61 +786,13 @@ class Symphony:
         if name == "set_issue_state":
             return await self.set_issue_state(issue_id, args["state"])
         if name == "set_plan":
-            batch = args.get("batch_issues", [])
-            target = args.get("dispatch_target")
-            preview = args.get("preview", False)
-            if not isinstance(preview, bool):
-                raise ValueError("preview must be a boolean.")
-            if target not in {None, "tier1", "tier2", "coordinator"}:
-                raise ValueError("Choose tier1, tier2, or coordinator.")
-            if (not isinstance(batch, list) or any(not isinstance(identifier, str)
-                    or not ISSUE_ID.fullmatch(identifier) or identifier == issue_id for identifier in batch)
-                    or len(set(batch)) != len(batch)):
-                raise ValueError("Batch candidates must be distinct Linear issue identifiers other than the primary issue.")
-            issue, repo = await self.live_issue(issue_id)
-            plan = args["plan"].strip()
-            if not plan or len(plan) > 24000:
-                raise ValueError("The plan must contain between 1 and 24,000 characters.")
-            description = with_plan(issue["description"], plan)
-            if proposed_plan(description) != plan:
-                raise ValueError("Use level-three headings within the Proposed Plan.")
-            primary_state = issue.get("state") or {}
-            if batch and (primary_state.get("name"), primary_state.get("type")) != ("Backlog", "backlog"):
-                raise ValueError("The primary issue must be in Backlog to propose a batch.")
-            for identifier in batch:
-                candidate, candidate_repo = await self.live_issue(identifier)
-                state = candidate.get("state") or {}
-                if (candidate_repo != repo or state.get("type") != "backlog"
-                        or state.get("name") not in {"Backlog", "Unsure"}
-                        or has_preview_label(candidate) != has_preview_label(issue)):
-                    raise ValueError(f"{identifier} must be in Backlog or Unsure in the same repository with the same Preview setting.")
-            updated = await self.linear.update(issue["id"], description=description)
-            self.request_issue_refresh()
-            title = issue.get("title") or ""
-            saved_plan = proposed_plan((updated or {}).get("description") or "") or plan
-            plan_hash = hashlib.sha256(saved_plan.encode()).hexdigest()
-            label = f": {title}" if title else ""
-            options = {"planHash": plan_hash}
-            if target:
-                options["dispatchTarget"] = target
-            if preview:
-                options["preview"] = True
-            if batch:
-                options["batchIssues"] = batch
-            self.runner.save_setting("plan_options:" + issue_id, json.dumps(options))
-            self.runner.chat(
-                "system",
-                f"Proposed plan for {issue_id}{label}",
-                repo=repo,
-                meta={"kind": "plan_proposal", "issue": issue_id, "title": title, **options},
-            )
-            return f"Saved the Proposed Plan section for {issue_id}."
+            return await self._set_plan(issue_id, args)
         if name == "worker_status":
             return {"tasks": self.runner.status(), "stats": self.runner.stats()}
         if name == "retry_task":
             return self.runner.retry(args["task_id"], args.get("tier", "tier1"), args.get("direction", ""))
         if name == "request_preview_changes":
-            task_id = (args["task_id"] or "").strip().upper()
+            task_id = args["task_id"].strip().upper()
             if not TASK_ID_RE.fullmatch(task_id):
                 raise ValueError("Enter a valid task ID.")
             preview = self.preview_details(task_id)
@@ -924,21 +945,14 @@ class Symphony:
         self.runner.chat("system", f"Moved {issue_id} to Todo for automatic Flash dispatch.", repo=repo)
         return {"approved": issue_id, "repo": repo}
 
-    async def update_issue_status(self, body):
-        if (not isinstance(body, dict)
-                or not isinstance(body.get("issue"), str) or not ISSUE_ID.fullmatch(body["issue"])):
-            raise ValueError("Expected an issue identifier and target state.")
-        keys = set(body)
-        if keys == {"issue", "state"} and isinstance(body["state"], str) and body["state"].strip():
-            return await self.set_issue_state(body["issue"], body["state"])
-        if keys != {"issue", "stateId"} or not isinstance(body["stateId"], str) or not body["stateId"].strip():
-            raise ValueError("Expected an issue identifier and target stateId.")
-        issue_id = body["issue"]
-        state_id = body["stateId"].strip()
+    async def _apply_issue_state(self, issue_id, *, state_id=None, state_name=None):
         for row in self.runner.rows("SELECT phase FROM tasks WHERE issue=?", (issue_id,)):
             if row["phase"] in ACTIVE_PHASES:
                 raise BusyError(f"Cannot change status of {issue_id} while a worker is {row['phase']}.")
-        _, repo = await self.live_issue(issue_id)
+        issue, repo = await self.live_issue(issue_id)
+        if state_id is None:
+            team = await self.linear.team_context(issue["team"]["id"])
+            state_id = resolve_team_state(team, state_name)["id"]
         updated = await self.linear.set_issue_state(issue_id, state_id)
         self.request_issue_refresh()
         return {
@@ -948,24 +962,22 @@ class Symphony:
             "repo": repo,
         }
 
+    async def update_issue_status(self, body):
+        if (not isinstance(body, dict)
+                or not isinstance(body.get("issue"), str) or not ISSUE_ID.fullmatch(body["issue"])):
+            raise ValueError("Expected an issue identifier and target state.")
+        keys = set(body)
+        if keys == {"issue", "state"} and isinstance(body["state"], str) and body["state"].strip():
+            return await self.set_issue_state(body["issue"], body["state"])
+        if keys != {"issue", "stateId"} or not isinstance(body["stateId"], str) or not body["stateId"].strip():
+            raise ValueError("Expected an issue identifier and target stateId.")
+        return await self._apply_issue_state(body["issue"], state_id=body["stateId"].strip())
+
     async def set_issue_state(self, issue_id, state_name):
         state_name = state_name.strip()
         if not state_name:
             raise ValueError("state must be a nonempty Linear workflow state name.")
-        for row in self.runner.rows("SELECT phase FROM tasks WHERE issue=?", (issue_id,)):
-            if row["phase"] in ACTIVE_PHASES:
-                raise BusyError(f"Cannot change status of {issue_id} while a worker is {row['phase']}.")
-        issue, repo = await self.live_issue(issue_id)
-        team = await self.linear.team_context(issue["team"]["id"])
-        target = resolve_team_state(team, state_name)
-        updated = await self.linear.set_issue_state(issue_id, target["id"])
-        self.request_issue_refresh()
-        return {
-            "issue": issue_id,
-            "state": updated["state"],
-            "updatedAt": updated.get("updatedAt") or "",
-            "repo": repo,
-        }
+        return await self._apply_issue_state(issue_id, state_name=state_name)
 
     def resolve_repo(self, project=None, repo=""):
         if repo and repo in self.repos:
@@ -1107,18 +1119,14 @@ class Symphony:
         return self.control_state()
 
     async def hard_stop_symphony(self):
-        # Block all new dispatches and coordinator turns first.
         self.runner.set_manual_pause("hard_stopped")
         self.runner.draining = False
         failed = []
-        interrupted_coordinators = []
 
-        # Stop active Antigravity coordinator and escalation subprocesses.
         agy_result = await self.coordinator.hard_stop_all()
         failed.extend(agy_result["failed"])
         stopped_repos = set(agy_result["coordinators"])
 
-        # Cancel active coordinator worker tasks across all repositories.
         for repo, task in list(self.repo_workers.items()):
             stopped_repos.add(repo)
             if not task.done():
@@ -1144,10 +1152,11 @@ class Symphony:
             self.busy_repos.discard(repo)
             self.compacting_repos.discard(repo)
 
-        for repo in sorted(stopped_repos):
-            interrupted_coordinators.append({"repo": repo, "label": self._repo_label(repo)})
+        interrupted_coordinators = [
+            {"repo": repo, "label": self._repo_label(repo)}
+            for repo in sorted(stopped_repos)
+        ]
 
-        # Cancel active workers, publications, CI waits, and finishes while preserving worktrees/logs/queue.
         runner_result = await self.runner.stop_all_active("Hard stopped from Config.")
         failed.extend(runner_result["failed"])
 
@@ -1173,12 +1182,10 @@ class Symphony:
 
     def appearance_state(self):
         theme = self.runner.setting("appearance_theme", "system")
-        if theme not in {"system", "light", "dark"}:
-            theme = "system"
         syntax_theme = self.runner.setting("appearance_syntax_theme", "neutral")
         return {
             "showTimestamps": self.runner.setting("appearance_timestamps") == "1",
-            "theme": theme,
+            "theme": theme if theme in APPEARANCE_THEMES else "system",
             "syntaxTheme": syntax_theme if syntax_theme in SYNTAX_THEMES else "neutral",
         }
 
@@ -1206,6 +1213,9 @@ class Symphony:
         if not isinstance(body, dict) or not isinstance(body.get("action"), str):
             raise ValueError("Unsupported config action.")
         action = body["action"]
+        expected_fields = CONFIG_ACTION_FIELDS.get(action)
+        if expected_fields is not None and set(body) != expected_fields:
+            raise ValueError("Unsupported config fields.")
         if action in {"set_coordinator_secret", "delete_coordinator_secret"}:
             fields = {"action", "name", "value"} if action == "set_coordinator_secret" else {"action", "name"}
             if set(body) != fields or ("value" in body and not isinstance(body["value"], str)):
@@ -1216,58 +1226,36 @@ class Symphony:
                 raise ValueError("Expected a custom MCP server object.")
             self.coordinator.save_custom_servers(body["servers"])
         elif action == "set_opencode_key":
-            if set(body) != {"action", "apiKey"}:
-                raise ValueError("Unsupported config fields.")
             await self.runner.set_opencode_go_key(body["apiKey"])
             self.runner.wake.set()
         elif action == "clear_opencode_key":
-            if set(body) != {"action"}:
-                raise ValueError("Unsupported config fields.")
             await self.runner.clear_opencode_go_key()
         elif action == "antigravity_login":
-            if set(body) != {"action"}:
-                raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
                 await self.start_antigravity_login()
         elif action == "antigravity_complete_login":
-            if set(body) != {"action", "code"}:
-                raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
                 await self.coordinator.complete_login(body["code"])
                 self.login = None
         elif action == "antigravity_cancel_login":
-            if set(body) != {"action"}:
-                raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
                 await self.coordinator.cancel_login()
                 self.login = None
         elif action == "antigravity_logout":
-            if set(body) != {"action"}:
-                raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(50), self.auth_config_lock:
                 await self.coordinator.logout()
                 self.login = None
         elif action == "antigravity_select_account":
-            if set(body) != {"action", "accountId"}:
-                raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(5), self.auth_config_lock:
                 self.coordinator.select_account(body["accountId"])
         elif action == "antigravity_rename_account":
-            if set(body) != {"action", "accountId", "name"}:
-                raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(5), self.auth_config_lock:
                 self.coordinator.rename_account(body["accountId"], body["name"])
         elif action == "pause_symphony":
-            if set(body) != {"action"}:
-                raise ValueError("Unsupported config fields.")
             await self.pause_symphony()
         elif action == "resume_symphony":
-            if set(body) != {"action"}:
-                raise ValueError("Unsupported config fields.")
             await self.resume_symphony()
         elif action == "hard_stop_symphony":
-            if set(body) != {"action"}:
-                raise ValueError("Unsupported config fields.")
             async with asyncio.timeout(30):
                 await self.hard_stop_symphony()
         elif action == "set_appearance":
@@ -1281,7 +1269,7 @@ class Symphony:
                 settings["appearance_timestamps"] = "1" if body["showTimestamps"] else "0"
             if "theme" in body:
                 theme = body["theme"]
-                if theme not in ("system", "light", "dark"):
+                if not isinstance(theme, str) or theme not in APPEARANCE_THEMES:
                     raise ValueError("theme must be system, light, or dark.")
                 settings["appearance_theme"] = theme
             if "syntaxTheme" in body:
@@ -1346,26 +1334,7 @@ class Symphony:
             return False
         raise ValueError(f"Usage: {command_name} [on|off]")
 
-    async def state(self, after, issue_revision="", project=None, repo=""):
-        active_login = self.active_login()
-        login = {"url": active_login["url"]} if active_login else None
-        active_repo = self.resolve_repo(project, repo)
-        rows = self.runner.rows(
-            "SELECT * FROM chat WHERE id > ? AND repo = ? ORDER BY id LIMIT 200",
-            (after, active_repo),
-        )
-        repo_roots = {repo: self.runner.repo_dir(repo) for repo in self.repos}
-        messages = [chat_message(row, repo_roots) for row in rows]
-        text = self.coordinator.stream_for(active_repo)
-        cached_text, cached_html = self.stream_caches.get(active_repo, ("", ""))
-        if cached_text != text:
-            cached_html = coordinator_markdown(text, repo_roots) if text else ""
-            self.stream_caches[active_repo] = (text, cached_html)
-        stream_activity = self.stream_activity_for(active_repo)
-        raw_buttons = self.runner.repo_buttons(active_repo) if active_repo else []
-        raw_diagram = self.runner.diagram(active_repo) if active_repo else None
-        tasks = self.runner.status()
-        paused = self.runner.setting("paused")
+    def _repo_work_state(self, tasks, paused):
         stopped_repos = {
             task["repo"] for task in tasks
             if task["repo"] and (task["phase"] in STOPPED_PHASES or (paused and task["phase"] == "queued"))
@@ -1382,15 +1351,17 @@ class Symphony:
                 continue
             ids = backlog_by_repo.setdefault(proj_repo, set())
             for issue in proj.get("issues") or ():
-                state_type = (issue.get("state") or {}).get("type")
-                identifier = issue.get("identifier") or ""
-                if state_type == "backlog":
-                    ids.add(identifier)
+                if (issue.get("state") or {}).get("type") == "backlog":
+                    ids.add(issue.get("identifier") or "")
         raw_waiting = self.runner.waiting_plan_repos(backlog_by_repo, task_issues) if backlog_by_repo else set()
         waiting_repos = raw_waiting if isinstance(raw_waiting, set) else set()
         waiting_repos.update(task["repo"] for task in tasks if task["repo"] and task["phase"] == "preview")
-        waiting_repos.update(repo for repo, (card, *_) in self.coordinator.kubectl_active.items()
-                             if repo and card["status"] == "pending")
+        pending_kubectl = [
+            (repo, card["id"])
+            for repo, (card, *_) in self.coordinator.kubectl_active.items()
+            if repo and card["status"] == "pending"
+        ]
+        waiting_repos.update(repo for repo, _ in pending_kubectl)
         repo_attention = {}
         for row in self.runner.rows("""SELECT repo, MAX(id) AS id FROM coordinator_turns
                                       WHERE repo<>'' AND status<>'cancelled' GROUP BY repo"""):
@@ -1399,13 +1370,11 @@ class Symphony:
             if task["repo"] and task["phase"] in (*STOPPED_PHASES, "preview"):
                 repo_attention.setdefault(task["repo"], []).append(
                     f"{task['phase']}:{task['issue']}:{task.get('attempts', 0)}:{task.get('preview_revision', '')}")
-        for repo, (card, *_) in self.coordinator.kubectl_active.items():
-            if repo and card["status"] == "pending":
-                repo_attention.setdefault(repo, []).append(f"approval:{card['id']}")
-        all_status_repos = stopped_repos | worker_repos | coord_repos | waiting_repos
+        for repo, card_id in pending_kubectl:
+            repo_attention.setdefault(repo, []).append(f"approval:{card_id}")
         work_by_repo = {}
         repo_work_detail = {}
-        for r in sorted(all_status_repos):
+        for r in sorted(stopped_repos | worker_repos | coord_repos | waiting_repos):
             w_worker = r in worker_repos
             w_coord = r in coord_repos
             w_stopped = r in stopped_repos
@@ -1422,21 +1391,40 @@ class Symphony:
                 work_by_repo[r] = "stopped"
             elif w_waiting:
                 work_by_repo[r] = "waiting"
+        return work_by_repo, repo_work_detail, repo_attention
+
+    async def state(self, after, issue_revision="", project=None, repo=""):
+        active_login = self.active_login()
+        login = {"url": active_login["url"]} if active_login else None
+        active_repo = self.resolve_repo(project, repo)
+        rows = self.runner.rows(
+            "SELECT * FROM chat WHERE id > ? AND repo = ? ORDER BY id LIMIT 200",
+            (after, active_repo),
+        )
+        repo_roots = {name: self.runner.repo_dir(name) for name in self.repos}
+        messages = [chat_message(row, repo_roots) for row in rows]
+        text = self.coordinator.stream_for(active_repo)
+        cached_text, cached_html = self.stream_caches.get(active_repo, ("", ""))
+        if cached_text != text:
+            cached_html = coordinator_markdown(text, repo_roots) if text else ""
+            self.stream_caches[active_repo] = (text, cached_html)
+        stream_activity = self.stream_activity_for(active_repo)
+        raw_buttons = self.runner.repo_buttons(active_repo) if active_repo else []
+        raw_diagram = self.runner.diagram(active_repo) if active_repo else None
+        tasks = self.runner.status()
+        paused = self.runner.setting("paused")
+        work_by_repo, repo_work_detail, repo_attention = self._repo_work_state(tasks, paused)
         repo_queue = self.repo_queues.get(active_repo, ())
+        if active_repo in self.compacting_repos:
+            compacting = "running"
+        elif any(entry["text"] == "/compact" for entry in repo_queue):
+            compacting = "queued"
+        else:
+            compacting = ""
         state = {
             "messages": messages,
             "kubectlApprovals": [dict(card) for card in self.coordinator.kubectl_cards.get(active_repo, ())],
-            "queuedMessages": [
-                {
-                    "id": entry["id"],
-                    "role": "user",
-                    "text": entry["message"],
-                    "images": entry["images"],
-                    "repo": entry["repo"],
-                }
-                for entry in repo_queue
-                if entry["deferred"]
-            ],
+            "queuedMessages": [_queued_message_payload(entry) for entry in repo_queue if entry["deferred"]],
             "busy": bool(active_repo in self.busy_repos or self.coordinator.turn_for(active_repo)),
             "canInterrupt": bool(self.coordinator.turn_for(active_repo)),
             "stream": text,
@@ -1460,10 +1448,7 @@ class Symphony:
             "diagram": raw_diagram if isinstance(raw_diagram, dict) else None,
             "coordinator": self.coordinator.status(active_repo),
             "issueError": self.issue_error,
-            "compacting": (
-                "running" if active_repo in self.compacting_repos else
-                "queued" if any(entry["text"] == "/compact" for entry in repo_queue) else ""
-            ),
+            "compacting": compacting,
             "updateAvailable": self.updates.available,
             "updateBuilding": self.updates.building,
             "updateState": self.updates.state,
@@ -1521,11 +1506,11 @@ class Symphony:
             await self.coordinator.interrupt(repo)
             message_id = self.runner.chat("user", text, repo=repo)
             return {"message": self.saved_message(message_id)}
+        if project and not found:
+            raise ValueError("The selected project is unavailable. Refresh the project list.")
+        repo = found[0] if found else ""
         command, _, argument = text.partition(" ")
         if command in {"/thinking", "/show-thinking", "/show-tools"}:
-            if project and not found:
-                raise ValueError("The selected project is unavailable. Refresh the project list.")
-            repo = found[0] if found else ""
             if command in {"/thinking", "/show-thinking"}:
                 enabled = self._parse_toggle(argument, self.show_thinking(), command)
                 self.runner.save_setting("show_thinking", "1" if enabled else "")
@@ -1542,52 +1527,34 @@ class Symphony:
                 "showThinking": self.show_thinking(),
                 "showTools": self.show_tools(),
             }
-        if project and not found:
-            raise ValueError("The selected project is unavailable. Refresh the project list.")
         if self.runner.draining:
             raise BusyError("Symphony is holding new work for an update. Try again after the update or cancel the hold.")
-        repo = found[0] if found else ""
-        previous = self.runner.setting("view")
-        if project != previous:
+        if project != self.runner.setting("view"):
             self.runner.save_setting("view", project)
-        message = text
         attachments = self.save_chat_images(images)
         queue = self.queue_for(repo)
-        deferred = self.repo_busy(repo) or self._manual_pause()
-        if deferred:
-            self.queued_seq += 1
-            queued_id = self.queued_seq
-            queue.append({
-                "id": queued_id,
-                "repo": repo,
-                "project": project,
-                "text": text,
-                "message": message,
-                "images": attachments,
-                "deferred": True,
-            })
-            self.runner.wake.set()
-            return {"queued": {
-                "id": queued_id,
-                "role": "user",
-                "text": message,
-                "images": attachments,
-                "repo": repo,
-            }}
-        try:
-            message_id = self.runner.chat("user", message, attachments, repo=repo)
-        except Exception:
-            self.remove_chat_images(attachments)
-            raise
-        queue.append({
+        deferred = bool(self.repo_busy(repo) or self._manual_pause())
+        entry = {
             "id": None,
             "repo": repo,
             "project": project,
             "text": text,
-            "message": message,
+            "message": text,
             "images": attachments,
-            "deferred": False,
-        })
+            "deferred": deferred,
+        }
+        if deferred:
+            self.queued_seq += 1
+            entry["id"] = self.queued_seq
+            queue.append(entry)
+            self.runner.wake.set()
+            return {"queued": _queued_message_payload(entry)}
+        try:
+            message_id = self.runner.chat("user", text, attachments, repo=repo)
+        except Exception:
+            self.remove_chat_images(attachments)
+            raise
+        queue.append(entry)
         self.runner.wake.set()
         return {"message": self.saved_message(message_id)}
 
@@ -1611,22 +1578,17 @@ class Symphony:
             raise ValueError("Unknown queued message action.")
         for queue in self.repo_queues.values():
             for entry in queue:
-                if entry.get("deferred") and entry.get("id") == queued_id:
-                    if action == "cancel":
-                        queue.remove(entry)
-                        self.remove_chat_images(entry["images"])
-                        return {"canceled": queued_id}
-                    if entry.get("images") and text.startswith("/"):
-                        raise ValueError("Images cannot be sent with slash commands.")
-                    entry["text"] = text
-                    entry["message"] = text
-                    return {"queued": {
-                        "id": entry["id"],
-                        "role": "user",
-                        "text": entry["message"],
-                        "images": entry["images"],
-                        "repo": entry["repo"],
-                    }}
+                if not entry.get("deferred") or entry.get("id") != queued_id:
+                    continue
+                if action == "cancel":
+                    queue.remove(entry)
+                    self.remove_chat_images(entry["images"])
+                    return {"canceled": queued_id}
+                if entry.get("images") and text.startswith("/"):
+                    raise ValueError("Images cannot be sent with slash commands.")
+                entry["text"] = text
+                entry["message"] = text
+                return {"queued": _queued_message_payload(entry)}
         raise BusyError("That queued message has already started or is no longer queued.")
 
     async def summarize_chat_context(self, body):
@@ -1638,23 +1600,21 @@ class Symphony:
         if project and not self.mapped_project(project):
             raise ValueError("The selected project is unavailable. Refresh the project list.")
         repo = self.resolve_repo(project)
-        if "startId" in body or "endId" in body:
+        explicit_range = "startId" in body or "endId" in body
+        if explicit_range:
             start_id, end_id = body.get("startId"), body.get("endId")
             if (type(start_id) is not int or type(end_id) is not int
                     or not 0 < start_id <= end_id < 2**63):
                 raise ValueError("Expected a valid previous session range.")
             key = repo, start_id, end_id
-            summary = self.runner.cached_chat_summary(key)
-            if summary is None:
-                if not self.runner.valid_chat_summary_range(key):
-                    raise ValueError("The range must contain messages from one session in this repository.")
-                summary = await asyncio.shield(self.runner.start_chat_summary(key))
-            return {**summary, "repo": repo, "endId": end_id}
-        key = self.runner.chat_summary_range(repo)
-        if not key:
-            raise ValueError("No chat messages to summarize.")
+        else:
+            key = self.runner.chat_summary_range(repo)
+            if not key:
+                raise ValueError("No chat messages to summarize.")
         summary = self.runner.cached_chat_summary(key)
         if summary is None:
+            if explicit_range and not self.runner.valid_chat_summary_range(key):
+                raise ValueError("The range must contain messages from one session in this repository.")
             summary = await asyncio.shield(self.runner.start_chat_summary(key))
         return {**summary, "repo": repo, "endId": key[2]}
 
@@ -1732,10 +1692,11 @@ class Symphony:
         elif command in {"/run", "/preview"}:
             if not repo:
                 raise ValueError("Select a project before running a task.")
-            if not argument.strip():
+            task_prompt = argument.strip()
+            if not task_prompt:
                 raise ValueError(f"Enter a task after {command}.")
             await self.create_and_queue_task(
-                repo, argument.strip(), preview=(command == "/preview"), project_id=project,
+                repo, task_prompt, preview=(command == "/preview"), project_id=project,
             )
         elif command == "/stats":
             self.runner.chat("system", self.runner.stats(), repo=repo)
@@ -2055,12 +2016,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/internal/tool":
             self._handle_internal_tool()
             return
-        if self.path not in {
-            "/api/chat", "/api/chat/queued", "/api/chat/summarize",
-            "/api/drain", "/api/config", "/api/approve", "/api/issue-status", "/api/preview",
-            "/api/repo-env",
-            "/api/kubectl-approval",
-        }:
+        limits = {
+            "/api/chat": BODY_LIMIT,
+            "/api/chat/queued": BODY_LIMIT,
+            "/api/chat/summarize": APPROVE_BODY_LIMIT,
+            "/api/drain": DRAIN_BODY_LIMIT,
+            "/api/config": CONFIG_BODY_LIMIT,
+            "/api/approve": APPROVE_BODY_LIMIT,
+            "/api/issue-status": APPROVE_BODY_LIMIT,
+            "/api/preview": PREVIEW_BODY_LIMIT,
+            "/api/repo-env": REPO_ENV_BODY_LIMIT,
+            "/api/kubectl-approval": APPROVE_BODY_LIMIT,
+        }
+        limit = limits.get(self.path)
+        if limit is None:
             self.json_response({"error": "Page not found."}, 404)
             return
         if (self.headers.get("X-Symphony") != "1" or self.headers.get_content_type() != "application/json"
@@ -2068,19 +2037,14 @@ class Handler(BaseHTTPRequestHandler):
                 or not self.valid_origin()):
             self.json_response({"error": "Same-origin requests only."}, 403)
             return
+        app = self.server.app
         try:
             if self.headers.get("Transfer-Encoding") is not None:
                 raise ValueError("Transfer-Encoding is not supported.")
             length = int(self.headers["Content-Length"])
-            limit = (APPROVE_BODY_LIMIT if self.path in {
-                         "/api/approve", "/api/issue-status", "/api/chat/summarize", "/api/kubectl-approval"}
-                     else PREVIEW_BODY_LIMIT if self.path == "/api/preview"
-                     else CONFIG_BODY_LIMIT if self.path == "/api/config"
-                     else REPO_ENV_BODY_LIMIT if self.path == "/api/repo-env"
-                     else DRAIN_BODY_LIMIT if self.path == "/api/drain" else BODY_LIMIT)
             if not 0 < length <= limit:
-                raise ValueError("Request is too large." if self.path not in {"/api/chat", "/api/chat/queued"}
-                                 else "Message is too large.")
+                error = "Message is too large." if self.path in {"/api/chat", "/api/chat/queued"} else "Request is too large."
+                raise ValueError(error)
             raw = self.rfile.read(length)
             if len(raw) != length:
                 raise ValueError("Request body is incomplete.")
@@ -2089,45 +2053,45 @@ class Handler(BaseHTTPRequestHandler):
             except (UnicodeDecodeError, json.JSONDecodeError):
                 raise ValueError("Invalid JSON request.") from None
             if self.path == "/api/drain":
-                if not isinstance(body, dict) or len(body) != 1 or not isinstance(next(iter(body.values())), bool):
+                if (not isinstance(body, dict) or len(body) != 1
+                        or not set(body) <= {"draining", "updateAllowed"}
+                        or not isinstance(next(iter(body.values())), bool)):
                     raise ValueError("Expected a draining or updateAllowed boolean.")
                 if "draining" in body:
-                    self.json_response(self.run_async(self.server.app.set_draining(body["draining"])))
-                elif "updateAllowed" in body:
-                    self.json_response(self.run_async(self.server.app.set_update_allowed(body["updateAllowed"])))
+                    self.json_response(self.run_async(app.set_draining(body["draining"])))
                 else:
-                    raise ValueError("Expected a draining or updateAllowed boolean.")
+                    self.json_response(self.run_async(app.set_update_allowed(body["updateAllowed"])))
                 return
             if self.path == "/api/config":
-                self.json_response(self.run_async(self.server.app.update_config(body)))
+                self.json_response(self.run_async(app.update_config(body)))
                 return
             if self.path == "/api/repo-env":
                 if (not isinstance(body, dict) or body.keys() != {"repo", "entries"}
                         or not isinstance(body["entries"], list)):
                     raise ValueError("Expected a repository and a list of .env entries.")
-                self.json_response(self.run_async(self.server.app.repo_env(body["repo"], body["entries"])))
+                self.json_response(self.run_async(app.repo_env(body["repo"], body["entries"])))
                 return
             if self.path == "/api/kubectl-approval":
-                self.json_response(self.run_async(self.server.app.approve_kubectl(body)))
+                self.json_response(self.run_async(app.approve_kubectl(body)))
                 return
             if self.path == "/api/approve":
-                self.json_response(self.run_async(self.server.app.approve_plan(body)))
+                self.json_response(self.run_async(app.approve_plan(body)))
                 return
             if self.path == "/api/preview":
-                self.json_response(self.run_async(self.server.app.preview_action(body)), 202)
+                self.json_response(self.run_async(app.preview_action(body)), 202)
                 return
             if self.path == "/api/issue-status":
-                self.json_response(self.run_async(self.server.app.update_issue_status(body)))
+                self.json_response(self.run_async(app.update_issue_status(body)))
                 return
             if self.path == "/api/chat/queued":
-                self.json_response(self.run_async(self.server.app.edit_queued_message(body)))
+                self.json_response(self.run_async(app.edit_queued_message(body)))
                 return
             if self.path == "/api/chat/summarize":
-                self.json_response(self.run_async(self.server.app.summarize_chat_context(body), timeout=120))
+                self.json_response(self.run_async(app.summarize_chat_context(body), timeout=120))
                 return
             if not isinstance(body, dict):
                 raise ValueError("Expected a chat message.")
-            self.json_response(self.run_async(self.server.app.submit(body)), 202)
+            self.json_response(self.run_async(app.submit(body)), 202)
         except BusyError as error:
             self.json_response({"error": str(error)}, 409)
         except (TypeError, ValueError, RuntimeError, OSError) as error:
@@ -2138,27 +2102,31 @@ class IdleHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def _run(self, task):
+        try:
+            future = asyncio.run_coroutine_threadsafe(task, self.server.loop)
+        except RuntimeError:
+            task.close()
+            raise
+        try:
+            return future.result(timeout=5)
+        except RequestTimeout:
+            future.cancel()
+            raise
+
     def do_GET(self):
         path = urlsplit(self.path).path
         content_type = "application/json; charset=utf-8"
         if path == "/idle":
-            future = asyncio.run_coroutine_threadsafe(self.server.app.update_gate(), self.server.loop)
             try:
-                body, status = json.dumps(future.result(timeout=5)).encode(), 200
-            except RequestTimeout:
-                future.cancel()
-                body, status = b'{"error":"Unavailable."}', 503
-            except (RuntimeError, OSError):
+                body, status = json.dumps(self._run(self.server.app.update_gate())).encode(), 200
+            except (RequestTimeout, RuntimeError, OSError):
                 body, status = b'{"error":"Unavailable."}', 503
         elif path == "/metrics":
-            future = asyncio.run_coroutine_threadsafe(self.server.app.metrics(), self.server.loop)
             try:
-                text = future.result(timeout=5)
+                text = self._run(self.server.app.metrics())
                 body, content_type, status = text.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8", 200
-            except RequestTimeout:
-                future.cancel()
-                body, status = b'{"error":"Unavailable."}', 503
-            except (RuntimeError, OSError, sqlite3.Error, ValueError, TypeError):
+            except (RequestTimeout, RuntimeError, OSError, sqlite3.Error, ValueError, TypeError):
                 body, status = b'{"error":"Unavailable."}', 503
         else:
             body, status = b'{"error":"Not found."}', 404
@@ -2307,28 +2275,28 @@ async def serve():
           ThreadingHTTPServer(("0.0.0.0", 8081), IdleHandler) as idle_http,
           ThreadingHTTPServer(("0.0.0.0", 8082), WebhookHandler) as webhook_http):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        http.loop = idle_http.loop = webhook_http.loop = loop
-        http.app = idle_http.app = webhook_http.app = Symphony(root)
-        Thread(target=http.serve_forever, daemon=True).start()
-        Thread(target=idle_http.serve_forever, daemon=True).start()
-        Thread(target=webhook_http.serve_forever, daemon=True).start()
-        pump = asyncio.create_task(http.app.pump())
-        http.app.runner.job(http.app.start())
+        servers = (http, idle_http, webhook_http)
+        app = Symphony(root)
+        for server in servers:
+            server.loop = loop
+            server.app = app
+            Thread(target=server.serve_forever, daemon=True).start()
+        pump = asyncio.create_task(app.pump())
+        app.runner.job(app.start())
         try:
             await exit_event.wait()
         finally:
-            await asyncio.to_thread(http.shutdown)
-            await asyncio.to_thread(idle_http.shutdown)
-            await asyncio.to_thread(webhook_http.shutdown)
+            for server in servers:
+                await asyncio.to_thread(server.shutdown)
             pump.cancel()
             with suppress(asyncio.CancelledError):
                 await pump
-            tasks = list(http.app.runner.jobs)
+            tasks = list(app.runner.jobs)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await http.app.coordinator.close()
-            http.app.runner.db.close()
+            await app.coordinator.close()
+            app.runner.db.close()
 
 
 if __name__ == "__main__":

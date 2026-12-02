@@ -4,7 +4,7 @@ const STATUS_GROUPS = ["Todo", "In Progress", "Done", "Canceled", "Duplicate"];
 function pollDelay(state, hidden) {
   if (state.messages.length === 200) return 0;
   if (hidden) return 2000;
-  if (state.busy || state.canInterrupt || state.stream || (state.streamActivity && state.streamActivity.length)) return 200;
+  if (state.busy || state.canInterrupt || state.stream || state.streamActivity?.length) return 200;
   return 1000;
 }
 
@@ -39,44 +39,35 @@ function isPausedProject(project) {
   return name === "paused" || type === "paused";
 }
 
-function isPromotedProject(project, attention) {
-  if (!attention || isPausedProject(project)) return false;
-  const repo = project?.repo || "";
-  if (!repo) return false;
-  const work = attention.workByRepo?.[repo];
-  if (work === "working" || work === "stopped" || work === "waiting") return true;
-  const unread = attention.unreadRepos;
-  if (typeof unread?.has === "function") return unread.has(repo);
-  if (Array.isArray(unread)) return unread.includes(repo);
-  return Boolean(unread && unread[repo]);
-}
-
 function projectChipStatusBucket(project, attention) {
   if (!attention || isPausedProject(project)) return "idle";
   const repo = project?.repo || "";
   if (!repo) return "idle";
   const work = attention.workByRepo?.[repo];
-  if (work === "stopped") return "stopped";
-  if (work === "working") return "working";
-  if (work === "waiting") return "waiting";
+  if (work === "stopped" || work === "working" || work === "waiting") return work;
   const unread = attention.unreadRepos;
-  const hasUnread = typeof unread?.has === "function"
-    ? unread.has(repo)
-    : Array.isArray(unread) ? unread.includes(repo) : Boolean(unread && unread[repo]);
+  let hasUnread = false;
+  if (typeof unread?.has === "function") hasUnread = Boolean(unread.has(repo));
+  else if (Array.isArray(unread)) hasUnread = unread.includes(repo);
+  else hasUnread = Boolean(unread?.[repo]);
   return hasUnread ? "unread" : "idle";
 }
 
+function isPromotedProject(project, attention) {
+  return projectChipStatusBucket(project, attention) !== "idle";
+}
+
 function applyProjectStatusTriggers(projects, savedOrder, prevStatuses, nextStatuses) {
-  const active = projects.filter((project) => !isPausedProject(project));
-  const paused = projects.filter((project) => isPausedProject(project));
-  const orderedActive = orderProjects(active, savedOrder).active.map((project) => project.id);
-  const orderedPaused = orderProjects(paused, savedOrder).paused.map((project) => project.id);
-  const current = [...orderedActive];
+  const statusOf = (statuses, id) => (statuses?.get ? statuses.get(id) : statuses?.[id]);
+  const ordered = orderProjects(projects, savedOrder);
+  const current = ordered.active.map((project) => project.id);
+  const orderedPaused = ordered.paused.map((project) => project.id);
   let changed = false;
-  for (const project of active) {
+  for (const project of projects) {
+    if (isPausedProject(project)) continue;
     const id = project.id;
-    const prev = prevStatuses?.get ? prevStatuses.get(id) : prevStatuses?.[id];
-    const next = nextStatuses?.get ? nextStatuses.get(id) : nextStatuses?.[id];
+    const prev = statusOf(prevStatuses, id);
+    const next = statusOf(nextStatuses, id);
     if (!prev || !next || prev === next) continue;
     const index = current.indexOf(id);
     if (index < 0) continue;
@@ -88,9 +79,9 @@ function applyProjectStatusTriggers(projects, savedOrder, prevStatuses, nextStat
       // Newly sleeping chip moves right after currently non-idle active chips.
       let insertAt = 0;
       while (insertAt < current.length) {
-        const otherStatus = nextStatuses?.get ? nextStatuses.get(current[insertAt]) : nextStatuses?.[current[insertAt]];
-        if (otherStatus && otherStatus !== "idle") insertAt += 1;
-        else break;
+        const otherStatus = statusOf(nextStatuses, current[insertAt]);
+        if (!otherStatus || otherStatus === "idle") break;
+        insertAt += 1;
       }
       current.splice(insertAt, 0, id);
     }
@@ -313,16 +304,17 @@ const DEFAULT_SHORTCUTS = {
   "edit-queued": "Alt+E",
 };
 
+const ALLOWED_SHORTCUT_KEYS = new Set([
+  "Escape", "Enter", "Tab", "Backspace", "Delete", "Space",
+  "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End",
+  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+]);
+
 function normalizeShortcutKey(key) {
   if (!key || typeof key !== "string") return "";
   if (key === " ") return "Space";
   if (key.length === 1) return key.toUpperCase();
-  const allowed = new Set([
-    "Escape", "Enter", "Tab", "Backspace", "Delete", "Space",
-    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End",
-    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
-  ]);
-  return allowed.has(key) ? key : "";
+  return ALLOWED_SHORTCUT_KEYS.has(key) ? key : "";
 }
 
 function shortcutFromEvent(event) {
@@ -353,12 +345,9 @@ function shortcutMatchesEvent(binding, event) {
   const wantShift = mods.has("Shift");
   const hasMod = Boolean(event.ctrlKey || event.metaKey);
   if (hasMod !== wantMod || Boolean(event.altKey) !== wantAlt) return false;
-  const eventKey = normalizeShortcutKey(event.key);
-  if (eventKey !== key) return false;
+  if (normalizeShortcutKey(event.key) !== key) return false;
   // For punctuation keys like "/" or ",", Shift may differ across layouts; only enforce Shift for letters/named keys.
-  if (key.length > 1 || /[A-Z]/.test(key)) {
-    if (Boolean(event.shiftKey) !== wantShift) return false;
-  }
+  if ((key.length > 1 || /[A-Z]/.test(key)) && Boolean(event.shiftKey) !== wantShift) return false;
   return true;
 }
 
@@ -374,11 +363,10 @@ function formatShortcutParts(binding, isApple = false) {
 
 function resolveShortcuts(overrides) {
   const result = {...DEFAULT_SHORTCUTS};
-  if (overrides && typeof overrides === "object") {
-    for (const [id, value] of Object.entries(overrides)) {
-      if (Object.hasOwn(DEFAULT_SHORTCUTS, id) && typeof value === "string" && value.trim()) {
-        result[id] = value.trim();
-      }
+  if (!overrides || typeof overrides !== "object") return result;
+  for (const [id, value] of Object.entries(overrides)) {
+    if (Object.hasOwn(DEFAULT_SHORTCUTS, id) && typeof value === "string" && value.trim()) {
+      result[id] = value.trim();
     }
   }
   return result;

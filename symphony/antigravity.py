@@ -194,34 +194,38 @@ TOOL_SPECS = {
 
 
 def _build_tools():
+    custom_schemas = {
+        "create_issue": CREATE_ISSUE_SCHEMA,
+        "set_plan": SET_PLAN_SCHEMA,
+        "retry_task": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "tier": {"type": "string", "enum": ["tier1", "tier2"]},
+                "direction": {"type": "string"},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "kubectl": {
+            "type": "object",
+            "properties": {
+                "args": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "stdin": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["args"],
+            "additionalProperties": False,
+        },
+    }
     tools = []
     for name, (description, keys) in TOOL_SPECS.items():
-        if name == "create_issue":
-            schema = CREATE_ISSUE_SCHEMA
-        elif name == "set_plan":
-            schema = SET_PLAN_SCHEMA
-        elif name == "retry_task":
-            schema = {"type": "object", "properties": {"task_id": {"type": "string"},
-                "tier": {"type": "string", "enum": ["tier1", "tier2"]}, "direction": {"type": "string"}},
-                "required": ["task_id"], "additionalProperties": False}
-        elif name == "kubectl":
-            schema = {
-                "type": "object",
-                "properties": {
-                    "args": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                    "stdin": {"type": "string"},
-                    "reason": {"type": "string"},
-                },
-                "required": ["args"],
-                "additionalProperties": False,
-            }
-        else:
-            schema = {
-                "type": "object",
-                "properties": {key: {"type": "string"} for key in keys},
-                "required": list(keys),
-                "additionalProperties": False,
-            }
+        schema = custom_schemas.get(name) or {
+            "type": "object",
+            "properties": {key: {"type": "string"} for key in keys},
+            "required": list(keys),
+            "additionalProperties": False,
+        }
         tools.append({"name": name, "description": description, "inputSchema": schema})
     return tools
 
@@ -229,6 +233,7 @@ def _build_tools():
 TOOLS = _build_tools()
 TOOLS_HASH = sha256(json.dumps(TOOLS, sort_keys=True).encode()).hexdigest()
 
+OAUTH_TOKEN_FILE = "antigravity-oauth-token"
 OAUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/o/oauth2/auth\S+)(?=\s)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
 MODEL_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9._-]{1,63})\s+(.+?)\s*$")
@@ -289,14 +294,54 @@ def _parse_iso_epoch(value):
     return int(dt.timestamp())
 
 
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _cli_dir(home):
+    return Path(home) / ".gemini" / "antigravity-cli"
+
+
+def _parse_json_line(raw):
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
+    line = text.strip()
+    if not line.startswith("{"):
+        return None
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def _read_skill_metadata(skill_dir):
+    name = skill_dir.name
+    with suppress(OSError, UnicodeError, yaml.YAMLError):
+        text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        if not text.startswith("---\n"):
+            return name, ""
+        frontmatter, sep, _ = text[4:].partition("\n---")
+        if not sep:
+            return name, ""
+        meta = yaml.safe_load(frontmatter)
+        if not isinstance(meta, dict):
+            return name, ""
+        raw_name = meta.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            name = raw_name.strip()
+        raw_desc = meta.get("description")
+        description = " ".join(raw_desc.split()) if isinstance(raw_desc, str) else ""
+        return name, description
+    return name, ""
+
+
 def _extract_access_token(data):
     if not isinstance(data, dict):
         return ""
     nested = data.get("token")
-    if isinstance(nested, dict) and isinstance(nested.get("access_token"), str) and nested["access_token"].strip():
-        return nested["access_token"].strip()
-    for key in ("access_token", "accessToken"):
-        value = data.get(key)
+    candidates = [nested.get("access_token")] if isinstance(nested, dict) else []
+    candidates.extend((data.get("access_token"), data.get("accessToken")))
+    for value in candidates:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
@@ -305,13 +350,12 @@ def _extract_access_token(data):
 def _has_stored_token(data):
     if _extract_access_token(data):
         return True
-    if isinstance(data, dict):
-        nested = data.get("token")
-        if isinstance(nested, dict) and isinstance(nested.get("refresh_token"), str) and nested["refresh_token"].strip():
-            return True
-        if isinstance(data.get("refresh_token"), str) and data["refresh_token"].strip():
-            return True
-    return False
+    if not isinstance(data, dict):
+        return False
+    nested = data.get("token")
+    candidates = [nested.get("refresh_token")] if isinstance(nested, dict) else []
+    candidates.append(data.get("refresh_token"))
+    return any(isinstance(value, str) and value.strip() for value in candidates)
 
 
 def _code_assist_post(path, token, body):
@@ -345,10 +389,11 @@ def model_context_window(model):
 def _context_percent(usage, model):
     if not isinstance(usage, dict):
         return None
+
     def _num(key):
         val = usage.get(key)
-        return (int(val) if isinstance(val, (int, float)) and not isinstance(val, bool)
-                and math.isfinite(val) and val >= 0 else 0)
+        return int(val) if _is_finite_number(val) and val >= 0 else 0
+
     window = _num("context_window") or _num("max_context_tokens") or model_context_window(model)
     if window <= 0:
         return None
@@ -391,7 +436,7 @@ def fetch_code_assist_quota(token):
     limits = {}
     for bucket, group_id in buckets:
         rem = bucket.get("remainingFraction")
-        if not (isinstance(rem, (int, float)) and not isinstance(rem, bool) and math.isfinite(rem)):
+        if not _is_finite_number(rem):
             continue
         left = max(0, min(100, int(round(rem * 100))))
         reset_epoch = _parse_iso_epoch(bucket.get("resetTime"))
@@ -422,7 +467,7 @@ def current_quota(limits, checked_at):
 def read_latest_compaction(conv_id, home_dir=None):
     if not conv_id:
         return None, ""
-    logs = Path(home_dir or Path.home()) / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs"
+    logs = _cli_dir(home_dir or Path.home()) / "brain" / conv_id / ".system_generated" / "logs"
     for filename in ("transcript_full.jsonl", "transcript.jsonl"):
         path = logs / filename
         if not path.is_file():
@@ -467,13 +512,14 @@ def _clip_activity_text(value, limit=ACTIVITY_FIELD_LIMIT):
 
 
 def _tool_summary(name, params):
-    if isinstance(params, dict):
-        for key in ("CommandLine", "command", "Path", "path", "file_path", "Query", "query",
-                    "url", "Url", "issue_id", "repo", "title", "TaskId", "Action"):
-            value = params.get(key)
-            if isinstance(value, str) and value.strip():
-                line = redact(value.strip().splitlines()[0])
-                return line[:120] + ("…" if len(line) > 120 else "")
+    if not isinstance(params, dict):
+        return ""
+    for key in ("CommandLine", "command", "Path", "path", "file_path", "Query", "query",
+                "url", "Url", "issue_id", "repo", "title", "TaskId", "Action"):
+        value = params.get(key)
+        if isinstance(value, str) and value.strip():
+            line = redact(value.strip().splitlines()[0])
+            return line[:120] + ("…" if len(line) > 120 else "")
     return ""
 
 
@@ -578,17 +624,18 @@ def validate_kubectl_manifests(stdin, namespace):
         if (not isinstance(kind, str) or not kind or not isinstance(version, str) or not version
                 or not isinstance(metadata, dict)):
             raise ValueError("Each Kubernetes object needs kind, apiVersion, and mapping metadata.")
-        if kind.lower() in RBAC_RESOURCES or version.partition("/")[0] == "rbac.authorization.k8s.io":
+        kind_lower = kind.lower()
+        if kind_lower in RBAC_RESOURCES or version.partition("/")[0] == "rbac.authorization.k8s.io":
             raise ValueError("Kubernetes RBAC resources are outside Symphony's scope.")
-        name = metadata.get("name") if kind.lower() == "namespace" else None
+        name = metadata.get("name") if kind_lower == "namespace" else None
         target = metadata.get("namespace")
         if any(value is not None and not isinstance(value, str) for value in (name, target)):
             raise ValueError("Kubernetes namespace names must be strings.")
         if name in PROTECTED_NAMESPACES or target in PROTECTED_NAMESPACES:
             raise ValueError("The manifest targets a protected Kubernetes namespace.")
-        if kind.lower() == "secret" and document.get("type") == "kubernetes.io/service-account-token":
+        if kind_lower == "secret" and document.get("type") == "kubernetes.io/service-account-token":
             raise ValueError("Kubernetes service account token Secrets are outside Symphony's scope.")
-        if not namespace and kind.lower() != "namespace" and not (target and target.strip()):
+        if not namespace and kind_lower != "namespace" and not (target and target.strip()):
             raise ValueError("Set metadata.namespace on each namespaced manifest or pass -n.")
         if kind == "List" or (kind.endswith("List") and "items" in document):
             items = document.get("items")
@@ -734,7 +781,6 @@ class Antigravity:
         self.internal_token = internal_token
         self.internal_url = internal_url
         self.agy_bin = agy_bin
-        self.ready = True
         self.account = ""
         self.account_info = {}
         self.login_pending = False
@@ -755,7 +801,6 @@ class Antigravity:
         self.turn_timings = {}
         self.context_usages = {}
         self.injected_rules = {}
-        self.native_rules = {}
         self.compacted_repos = set()
         self.last_replies = {}
         self.usage_error = None
@@ -781,7 +826,23 @@ class Antigravity:
 
     @property
     def accounts_path(self):
-        return self.home_dir / ".gemini" / "antigravity-cli" / "symphony-accounts.json"
+        return _cli_dir(self.home_dir) / "symphony-accounts.json"
+
+    @property
+    def token_path(self):
+        return _cli_dir(self.home_dir) / OAUTH_TOKEN_FILE
+
+    @property
+    def mcp_config_path(self):
+        return self.home_dir / ".gemini" / "config" / "mcp_config.json"
+
+    @property
+    def coordinator_env_path(self):
+        return self.accounts_path.with_name("coordinator-env.json")
+
+    @property
+    def custom_mcp_path(self):
+        return self.accounts_path.with_name("custom-mcp-servers.json")
 
     @property
     def login_home(self):
@@ -794,11 +855,10 @@ class Antigravity:
         return self.home_dir / ".symphony-worker-accounts" / (account_id or "default")
 
     def _account_token_path(self, account_id):
-        return self.account_home(account_id) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        return _cli_dir(self.account_home(account_id)) / OAUTH_TOKEN_FILE
 
     def _worker_token_path(self, account_id):
-        return (self.worker_account_home(account_id) / ".gemini" / "antigravity-cli"
-                / "antigravity-oauth-token")
+        return _cli_dir(self.worker_account_home(account_id)) / OAUTH_TOKEN_FILE
 
     def account_names(self):
         raw = self.runner.setting(ACCOUNT_NAMES_KEY)
@@ -892,42 +952,33 @@ class Antigravity:
                 link.unlink()
         link.symlink_to(target)
 
-    def install_skills(self):
-        skills_root = self.home_dir / ".gemini" / "antigravity-cli" / "skills"
-        checkout_root = self.runner.repo_dir("kianbahasadri/clusterfork") / "skills"
-        sources = {skill.name: skill for root in (SKILL_ROOT, checkout_root) if root.is_dir()
-                   for skill in root.iterdir() if (skill / "SKILL.md").is_file()}
-        for name, source in sorted(sources.items()):
-            target = skills_root / name
-            if target.is_symlink() or not target.exists():
-                self._ensure_symlink(target, source)
-
-    def available_skills(self):
-        installed_root = self.home_dir / ".gemini" / "antigravity-cli" / "skills"
-        checkout_root = self.runner.repo_dir("kianbahasadri/clusterfork") / "skills"
+    @staticmethod
+    def _discover_skills(roots):
         sources = {}
-        for root in (SKILL_ROOT, checkout_root, installed_root):
+        for root in roots:
             if not root.is_dir():
                 continue
             with suppress(OSError):
                 for skill in sorted(root.iterdir(), key=lambda item: item.name):
                     if (skill / "SKILL.md").is_file():
                         sources[skill.name] = skill
+        return sources
+
+    def install_skills(self):
+        skills_root = _cli_dir(self.home_dir) / "skills"
+        checkout_root = self.runner.repo_dir("kianbahasadri/clusterfork") / "skills"
+        for name, source in sorted(self._discover_skills((SKILL_ROOT, checkout_root)).items()):
+            target = skills_root / name
+            if target.is_symlink() or not target.exists():
+                self._ensure_symlink(target, source)
+
+    def available_skills(self):
+        installed_root = _cli_dir(self.home_dir) / "skills"
+        checkout_root = self.runner.repo_dir("kianbahasadri/clusterfork") / "skills"
+        sources = self._discover_skills((SKILL_ROOT, checkout_root, installed_root))
         skills = []
         for directory_name, skill_dir in sorted(sources.items()):
-            name = directory_name
-            description = ""
-            with suppress(OSError, UnicodeError, yaml.YAMLError):
-                text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-                if text.startswith("---\n"):
-                    frontmatter, sep, _ = text[4:].partition("\n---")
-                    if sep:
-                        meta = yaml.safe_load(frontmatter)
-                        if isinstance(meta, dict):
-                            if isinstance(meta.get("name"), str) and meta["name"].strip():
-                                name = meta["name"].strip()
-                            if isinstance(meta.get("description"), str):
-                                description = " ".join(meta["description"].split())
+            name, description = _read_skill_metadata(skill_dir)
             worker_available = directory_name in WORKER_SKILLS and (SKILL_ROOT / directory_name).is_dir()
             skills.append({
                 "name": name,
@@ -938,16 +989,15 @@ class Antigravity:
 
     def _prepare_account_home(self, account_id):
         self.install_mcp_config()
-        shared_brain = self.home_dir / ".gemini" / "antigravity-cli" / "brain"
+        shared_cli = _cli_dir(self.home_dir)
+        shared_brain = shared_cli / "brain"
         shared_brain.mkdir(parents=True, exist_ok=True)
         acct_home = self.account_home(account_id)
-        (acct_home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        acct_cli = _cli_dir(acct_home)
+        acct_cli.mkdir(parents=True, exist_ok=True)
         (acct_home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
-        self._ensure_symlink(acct_home / ".gemini" / "antigravity-cli" / "brain", shared_brain)
-        self._ensure_symlink(
-            acct_home / ".gemini" / "antigravity-cli" / "skills",
-            self.home_dir / ".gemini" / "antigravity-cli" / "skills",
-        )
+        self._ensure_symlink(acct_cli / "brain", shared_brain)
+        self._ensure_symlink(acct_cli / "skills", shared_cli / "skills")
         self._ensure_symlink(acct_home / ".gemini" / "config" / "mcp_config.json", self.mcp_config_path)
         token_path = self._account_token_path(account_id)
         if account_id in self.accounts and (not token_path.exists() or not self.account_busy(account_id)):
@@ -958,12 +1008,13 @@ class Antigravity:
         shared_brain = self.home_dir / ".symphony-worker-accounts" / "brain"
         shared_brain.mkdir(parents=True, exist_ok=True)
         worker_home = self.worker_account_home(account_id)
-        (worker_home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
-        self._ensure_symlink(worker_home / ".gemini" / "antigravity-cli" / "brain", shared_brain)
+        worker_cli = _cli_dir(worker_home)
+        worker_cli.mkdir(parents=True, exist_ok=True)
+        self._ensure_symlink(worker_cli / "brain", shared_brain)
         mcp_config = worker_home / ".gemini" / "config" / "mcp_config.json"
         with suppress(OSError):
             mcp_config.unlink(missing_ok=True)
-        skills = worker_home / ".gemini" / "antigravity-cli" / "skills"
+        skills = worker_cli / "skills"
         if skills.is_symlink() or skills.is_file():
             with suppress(OSError):
                 skills.unlink(missing_ok=True)
@@ -1031,8 +1082,10 @@ class Antigravity:
         if self.accounts_loaded:
             return
         if self.accounts_path.exists():
-            if (self.accounts_path.is_symlink() or not S_ISREG(self.accounts_path.stat().st_mode)
-                    or self.accounts_path.stat().st_size > 1048576):
+            if self.accounts_path.is_symlink():
+                raise ValueError("Antigravity saved accounts file is invalid.")
+            stat = self.accounts_path.stat()
+            if not S_ISREG(stat.st_mode) or stat.st_size > 1048576:
                 raise ValueError("Antigravity saved accounts file is invalid.")
             saved = json.loads(self.accounts_path.read_text(encoding="utf-8"))
             accounts = saved.get("accounts") if isinstance(saved, dict) else None
@@ -1097,15 +1150,17 @@ class Antigravity:
         self.runner.wake.set()
 
     def account_available(self, entry, model, reserve=0):
-        group = "partner" if partner_model(model) else "gemini"
-        if entry.get("blocked", {}).get(group, 0) > time.time():
+        now = time.time()
+        is_partner = partner_model(model)
+        group = "partner" if is_partner else "gemini"
+        if entry.get("blocked", {}).get(group, 0) > now:
             return False
-        keys = PARTNER_QUOTA_WINDOWS if partner_model(model) else QUOTA_WINDOWS
+        keys = PARTNER_QUOTA_WINDOWS if is_partner else QUOTA_WINDOWS
         limits = entry.get("limits", {})
         if reserve:
             limits = current_quota(limits, entry.get("checkedAt"))
         return all(limit.get("left", 100) > reserve
-                   or (limit.get("resetsAt") or entry.get("checkedAt", time.time()) + 300) <= time.time()
+                   or (limit.get("resetsAt") or entry.get("checkedAt", now) + 300) <= now
                    for key in keys if isinstance(limit := limits.get(key), dict))
 
     def next_alternating_account(self, model=None, *, reserve=0):
@@ -1149,6 +1204,18 @@ class Antigravity:
                 return key
         return ""
 
+    def _notify_account_switch(self, account_id, repo=""):
+        label = self.account_label(account_id)
+        self.runner.chat(
+            "system",
+            f"Antigravity switched to {label}; the previous account's allowance is unavailable.",
+            repo=repo,
+        )
+
+    def _activate_if_idle(self, account_id):
+        if account_id != self.active_account and not self.accounts_busy():
+            self.select_account(account_id, prime_round_robin=False)
+
     def rotate_account(self, model=None, *, reserve=0, repo=""):
         model = model or self.current_model()
         if self.login_pending or not self.active_account:
@@ -1157,15 +1224,14 @@ class Antigravity:
         current["limits"] = self.rate_limits
         if self.account_available(current, model, reserve):
             return False
-        keys = list(self.accounts)
-        start = keys.index(self.active_account)
-        for key in keys[start + 1:] + keys[:start]:
-            if self.account_available(self.accounts[key], model, reserve):
-                self.select_account(key, prime_round_robin=False)
-                label = self.account_label(key)
-                self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
-                return True
-        return False
+        next_account = self._pick_available_account(
+            self.active_account, model, reserve=reserve, tried=(self.active_account,),
+        )
+        if not next_account:
+            return False
+        self.select_account(next_account, prime_round_robin=False)
+        self._notify_account_switch(next_account, repo)
+        return True
 
     def prepare_account(self, model, repo="", *, reserve=0, preferred="", tried=()):
         if self.login_pending:
@@ -1182,27 +1248,9 @@ class Antigravity:
         if not chosen:
             raise RuntimeError("Antigravity quota unavailable on saved accounts. Wait for running jobs or a quota reset, or add an account in Config.")
         if chosen != target and target:
-            label = self.account_label(chosen)
-            self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
-        if chosen != self.active_account and not self.accounts_busy():
-            self.select_account(chosen, prime_round_robin=False)
+            self._notify_account_switch(chosen, repo)
+        self._activate_if_idle(chosen)
         return chosen
-
-    @property
-    def token_path(self):
-        return self.home_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-
-    @property
-    def mcp_config_path(self):
-        return self.home_dir / ".gemini" / "config" / "mcp_config.json"
-
-    @property
-    def coordinator_env_path(self):
-        return self.accounts_path.with_name("coordinator-env.json")
-
-    @property
-    def custom_mcp_path(self):
-        return self.accounts_path.with_name("custom-mcp-servers.json")
 
     def _load_coordinator_config(self):
         for path in (self.coordinator_env_path, self.custom_mcp_path):
@@ -1267,7 +1315,7 @@ class Antigravity:
             worker_cache = self.runner.directory / "worker-cache"
             env["PIXI_CACHE_DIR"] = str(worker_cache / "pixi")
             env["RATTLER_CACHE_DIR"] = str(worker_cache / "rattler")
-        if not worker:
+        else:
             env.update(self.coordinator_secrets)
             if env.get("GITHUB_TOKEN"):
                 env["GH_TOKEN"] = env["GITHUB_TOKEN"]
@@ -1319,29 +1367,26 @@ class Antigravity:
         if self.login_pending:
             return
         data = self._read_token_data()
-        if data and _has_stored_token(data):
-            self.account = "antigravity"
-            email = ""
-            if isinstance(data.get("email"), str):
-                email = data["email"].strip()
-            names = self.account_names()
-            custom_name = names.get(self.active_account, "") if self.active_account else ""
-            info = {"type": "antigravity"}
-            if self.active_account:
-                info["id"] = self.active_account
-            if custom_name:
-                info["name"] = custom_name
-            if email:
-                info["email"] = email
-            label = custom_name or email or self.active_account
-            if label:
-                info["label"] = label
-            if self.account_info.get("plan"):
-                info["plan"] = self.account_info["plan"]
-            self.account_info = info
-        else:
+        if not data or not _has_stored_token(data):
             self.account = ""
             self.account_info = {}
+            return
+        self.account = "antigravity"
+        email = data["email"].strip() if isinstance(data.get("email"), str) else ""
+        custom_name = self.account_names().get(self.active_account, "") if self.active_account else ""
+        info = {"type": "antigravity"}
+        if self.active_account:
+            info["id"] = self.active_account
+        if custom_name:
+            info["name"] = custom_name
+        if email:
+            info["email"] = email
+        label = custom_name or email or self.active_account
+        if label:
+            info["label"] = label
+        if self.account_info.get("plan"):
+            info["plan"] = self.account_info["plan"]
+        self.account_info = info
 
     async def connect(self):
         self.home_dir.mkdir(parents=True, exist_ok=True)
@@ -1349,7 +1394,6 @@ class Antigravity:
         self.install_mcp_config()
         self._load_accounts()
         self.read_account()
-        self.ready = True
         self.status_wake.set()
 
     def turn_for(self, repo=""):
@@ -1392,10 +1436,7 @@ class Antigravity:
             except Exception as error:
                 card.update(status="failed", error=redact(error)[:1000] or "kubectl could not run.")
                 raise ValueError(card["error"]) from None
-            if result["exitCode"] == 0:
-                card.update(status="completed", **result)
-            else:
-                card.update(status="failed", **result)
+            card.update(status="completed" if result["exitCode"] == 0 else "failed", **result)
             return result
         except asyncio.CancelledError:
             card["status"] = "interrupted"
@@ -1417,12 +1458,13 @@ class Antigravity:
 
     def cancel_kubectl(self, repo):
         active = self.kubectl_active.get(repo)
-        if active:
-            card, _, _, task = active
-            if card["status"] in {"pending", "running"}:
-                card["status"] = "interrupted"
-                if not task.cancelling():
-                    task.cancel()
+        if not active:
+            return
+        card, _, _, task = active
+        if card["status"] in {"pending", "running"}:
+            card["status"] = "interrupted"
+            if not task.cancelling():
+                task.cancel()
 
     def stream_for(self, repo=""):
         return redact(self.streams.get(repo, ""))
@@ -1577,15 +1619,16 @@ class Antigravity:
     def record_usage_error(self, message, repo="", model=None, account_id=""):
         detail = str(message or "").strip()[:500] or "Antigravity usage limit reached."
         chosen_model = model or self.current_model()
-        self.usage_error = {"detail": detail, "model": chosen_model, "at": time.time()}
+        now = time.time()
+        self.usage_error = {"detail": detail, "model": chosen_model, "at": now}
         target_account = account_id or self.active_account
         if target_account and target_account in self.accounts:
             group = "partner" if partner_model(chosen_model) else "gemini"
             limits = self.model_rate_limits(chosen_model, target_account)
             resets = [limit["resetsAt"] for limit in limits.values()
                       if limit.get("left") == 0 and isinstance(limit.get("resetsAt"), (int, float))
-                      and limit["resetsAt"] > time.time()]
-            self.accounts[target_account].setdefault("blocked", {})[group] = max(resets) if resets else time.time() + 300
+                      and limit["resetsAt"] > now]
+            self.accounts[target_account].setdefault("blocked", {})[group] = max(resets) if resets else now + 300
             self._save_accounts()
         posted = self._sync_usage_notice(repo=repo)
         self.status_wake.set()
@@ -1730,7 +1773,7 @@ class Antigravity:
             self.login_pending = False
             self.login_completing = False
             self.login_url = ""
-        login_token = self.login_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        login_token = _cli_dir(self.login_home) / OAUTH_TOKEN_FILE
         data = self._read_token_data(login_token)
         shutil.rmtree(self.login_home, ignore_errors=True)
         if not data or not _has_stored_token(data):
@@ -1807,6 +1850,7 @@ class Antigravity:
             return
         account_id = self.active_account
         self._begin_account_use(account_id)
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 self.agy_bin, "models",
@@ -1822,14 +1866,14 @@ class Antigravity:
         except (OSError, TimeoutError):
             return
         finally:
-            if "process" in locals():
+            if process is not None:
                 await stop_process(process)
             self._end_account_use(account_id, self._worker_token_path(account_id))
         if process.returncode:
             return
         parsed = {}
         for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
-            clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|\r", "", raw_line).strip()
+            clean = ANSI_RE.sub("", raw_line).strip()
             match = MODEL_LINE_RE.match(clean)
             if match:
                 parsed[match.group(1)] = match.group(2)
@@ -1867,11 +1911,12 @@ class Antigravity:
                 continue
             if revision != self.account_revision or self.login_pending:
                 return  # A response for the previous account must never overwrite the current one.
+            now = time.time() if limits else 0
             if account_id and account_id in self.accounts:
                 entry = self.accounts[account_id]
                 if limits:
                     entry["limits"] = limits
-                    entry["checkedAt"] = time.time()
+                    entry["checkedAt"] = now
                     for group, keys in (("gemini", QUOTA_WINDOWS), ("partner", PARTNER_QUOTA_WINDOWS)):
                         if all(key in limits and limits[key]["left"] > 0 for key in keys):
                             entry.setdefault("blocked", {}).pop(group, None)
@@ -1882,7 +1927,7 @@ class Antigravity:
             if account_id == self.active_account or not account_id:
                 if limits:
                     self.rate_limits = limits
-                    self.quota_checked_at = time.time()
+                    self.quota_checked_at = now
                     error_limits = self.model_rate_limits(self.usage_error["model"]) if self.usage_error else {}
                     if error_limits and all(limit["left"] > 0 for limit in error_limits.values()):
                         self.usage_error = None
@@ -1934,6 +1979,13 @@ class Antigravity:
         else:
             self.session_accounts.pop(repo, None)
 
+    def _reset_stale_thread(self, repo):
+        self.context_usages.pop(repo, None)
+        self.injected_rules.pop(repo, None)
+        self.compacted_repos.discard(repo)
+        self.runner.delete_thread(repo)
+        self.runner.record_session_reset(repo, reason="tools_updated")
+
     def reconcile_stale_threads(self):
         """Proactively invalidate saved threads whose tools_hash no longer matches TOOLS_HASH."""
         reset_repos = []
@@ -1941,11 +1993,7 @@ class Antigravity:
             if row.get("tools_hash") == TOOLS_HASH:
                 continue
             repo = row.get("repo") or ""
-            self.context_usages.pop(repo, None)
-            self.injected_rules.pop(repo, None)
-            self.compacted_repos.discard(repo)
-            self.runner.delete_thread(repo)
-            self.runner.record_session_reset(repo, reason="tools_updated")
+            self._reset_stale_thread(repo)
             reset_repos.append(repo)
         return reset_repos
 
@@ -1986,130 +2034,133 @@ class Antigravity:
             "text": cleaned,
         })
 
+    def _record_thinking_step(self, repo, step, step_type, step_index, done_state, step_map, attempt_prefix):
+        thinking_delta = step.get("thinking_delta") or ""
+        thinking_full = step.get("thinking") or ""
+        if not (step_type == "thinking" or thinking_delta or thinking_full):
+            return
+        key = (attempt_prefix, step_index, "thinking")
+        item = step_map.get(key)
+        chunk = thinking_delta or (step.get("text_delta") if step_type == "thinking" else "")
+        if item is None:
+            text = chunk or thinking_full
+            if text:
+                step_map[key] = self._append_activity(repo, {
+                    "id": f"{attempt_prefix}think-{step_index}-{len(self.activities.get(repo, ()))}",
+                    "kind": "thinking",
+                    "text": _clip_activity_text(text, ACTIVITY_OUTPUT_LIMIT),
+                    "state": done_state,
+                })
+            return
+        if chunk:
+            item["text"] = _clip_activity_text(item["text"] + chunk, ACTIVITY_OUTPUT_LIMIT)
+        elif thinking_full and not item["text"]:
+            item["text"] = _clip_activity_text(thinking_full, ACTIVITY_OUTPUT_LIMIT)
+        item["state"] = done_state
+
+    def _record_tool_step(self, repo, step, step_type, step_index, done_state, step_map, attempt_prefix):
+        tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        subagent_info = step.get("subagent_info") if isinstance(step.get("subagent_info"), dict) else {}
+        if not (step_type in {"tool", "subagent"} or tool_info or step.get("tool_name") or subagent_info):
+            return False
+        default_name = "subagent" if step_type == "subagent" or subagent_info else "tool"
+        name = str(tool_info.get("name") or step.get("tool_name") or default_name)
+        params = tool_info.get("parameters")
+        if params is None and subagent_info:
+            params = {k: v for k, v in subagent_info.items() if k in {"role", "type", "conversation_id"}}
+        output = tool_info.get("output")
+        err = tool_info.get("error") or step.get("error")
+        if err:
+            done_state = "error"
+            output = f"{output}\n{err}".strip() if output else str(err)
+        elif subagent_info and output is None:
+            output = subagent_info
+        input_text = _clip_activity_text(params, ACTIVITY_FIELD_LIMIT) if params is not None else ""
+        output_text = _clip_activity_text(output, ACTIVITY_OUTPUT_LIMIT) if output is not None else ""
+        summary = _tool_summary(name, params)
+        raw_duration = step.get("duration_seconds")
+        duration = round(raw_duration, 2) if _is_finite_number(raw_duration) else None
+        key = (attempt_prefix, step_index, "tool")
+        item = step_map.get(key)
+        if item is None:
+            step_map[key] = self._append_activity(repo, {
+                "id": f"{attempt_prefix}tool-{step_index}-{len(self.activities.get(repo, ()))}",
+                "kind": "tool",
+                "name": name,
+                "summary": summary,
+                "state": done_state,
+                "input": input_text,
+                "output": output_text,
+                "duration": duration,
+            })
+            return True
+        if name:
+            item["name"] = name
+        if summary:
+            item["summary"] = summary
+        if input_text:
+            item["input"] = input_text
+        if output_text:
+            item["output"] = output_text
+        if duration is not None:
+            item["duration"] = duration
+        item["state"] = done_state
+        return True
+
     def _record_stream_event(self, repo, event, step_map, attempt_prefix=""):
         kind = event.get("event")
-        if kind == "step_update":
-            step = event.get("step_update") or {}
-            if not isinstance(step, dict):
-                return
-            step_type = str(step.get("step_type") or "").lower()
-            step_index = step.get("step_index")
-            raw_state = str(step.get("state") or "").upper()
-            done_state = "error" if raw_state in {"ERROR", "FAILED", "CANCELED", "CANCELLED"} else (
-                "done" if raw_state in {"DONE", "COMPLETED", "SUCCESS"} else "active"
-            )
-            api_retry = step.get("api_retry")
-            if api_retry or step_type in {"api_retry", "retry"}:
-                self._record_notice(repo, "retry", _retry_notice_text(api_retry or step))
-            if step_type in {"warning", "error"}:
-                detail = step.get("message") or step.get("error") or step.get("text_delta") or ""
+        if kind != "step_update":
+            if kind in {"api_retry", "retry"}:
+                self._record_notice(repo, "retry", _retry_notice_text(event.get("api_retry") or event))
+            elif kind in {"warning", "error"}:
+                detail = event.get("message") or event.get("error") or event.get("detail") or ""
                 if detail:
-                    self._record_notice(repo, step_type, detail)
-                return
-
-            thinking_delta = step.get("thinking_delta") or ""
-            thinking_full = step.get("thinking") or ""
-            if step_type == "thinking" or thinking_delta or thinking_full:
-                key = (attempt_prefix, step_index, "thinking")
-                item = step_map.get(key)
-                chunk = thinking_delta or (step.get("text_delta") if step_type == "thinking" else "")
-                if item is None:
-                    text = chunk or thinking_full
-                    if text:
-                        item = self._append_activity(repo, {
-                            "id": f"{attempt_prefix}think-{step_index}-{len(self.activities.get(repo, ())) }",
-                            "kind": "thinking",
-                            "text": _clip_activity_text(text, ACTIVITY_OUTPUT_LIMIT),
-                            "state": done_state,
-                        })
-                        step_map[key] = item
-                else:
-                    if chunk:
-                        item["text"] = _clip_activity_text(item["text"] + chunk, ACTIVITY_OUTPUT_LIMIT)
-                    elif thinking_full and not item["text"]:
-                        item["text"] = _clip_activity_text(thinking_full, ACTIVITY_OUTPUT_LIMIT)
-                    item["state"] = done_state
-
-            tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-            subagent_info = step.get("subagent_info") if isinstance(step.get("subagent_info"), dict) else {}
-            if step_type in {"tool", "subagent"} or tool_info or step.get("tool_name") or subagent_info:
-                name = str(tool_info.get("name") or step.get("tool_name") or (
-                    "subagent" if step_type == "subagent" or subagent_info else "tool"
-                ))
-                params = tool_info.get("parameters")
-                if params is None and subagent_info:
-                    params = {k: v for k, v in subagent_info.items() if k in {"role", "type", "conversation_id"}}
-                output = tool_info.get("output")
-                err = tool_info.get("error") or step.get("error")
-                if err:
-                    done_state = "error"
-                    output = f"{output}\n{err}".strip() if output else str(err)
-                elif subagent_info and output is None:
-                    output = subagent_info
-                key = (attempt_prefix, step_index, "tool")
-                item = step_map.get(key)
-                input_text = _clip_activity_text(params, ACTIVITY_FIELD_LIMIT) if params is not None else ""
-                output_text = _clip_activity_text(output, ACTIVITY_OUTPUT_LIMIT) if output is not None else ""
-                summary = _tool_summary(name, params)
-                duration = step.get("duration_seconds")
-                if not isinstance(duration, (int, float)) or isinstance(duration, bool) or not math.isfinite(duration):
-                    duration = None
-                if item is None:
-                    item = self._append_activity(repo, {
-                        "id": f"{attempt_prefix}tool-{step_index}-{len(self.activities.get(repo, ())) }",
-                        "kind": "tool",
-                        "name": name,
-                        "summary": summary,
-                        "state": done_state,
-                        "input": input_text,
-                        "output": output_text,
-                        "duration": round(duration, 2) if duration is not None else None,
-                    })
-                    step_map[key] = item
-                else:
-                    if name:
-                        item["name"] = name
-                    if summary:
-                        item["summary"] = summary
-                    if input_text:
-                        item["input"] = input_text
-                    if output_text:
-                        item["output"] = output_text
-                    if duration is not None:
-                        item["duration"] = round(duration, 2)
-                    item["state"] = done_state
-                return
-
-            if step_type == "agent_response":
-                delta = step.get("text_delta") or ""
-                if delta:
-                    self.streams[repo] = self.streams.get(repo, "") + delta
-                    key = (attempt_prefix, step_index, "text")
-                    item = step_map.get(key)
-                    if item is None:
-                        item = self._append_activity(repo, {
-                            "id": f"{attempt_prefix}text-{step_index}-{len(self.activities.get(repo, ())) }",
-                            "kind": "text",
-                            "text": delta,
-                        })
-                        step_map[key] = item
-                    else:
-                        item["text"] += delta
+                    self._record_notice(repo, kind, detail)
             return
 
-        if kind in {"api_retry", "retry"}:
-            self._record_notice(repo, "retry", _retry_notice_text(event.get("api_retry") or event))
-        elif kind in {"warning", "error"}:
-            detail = event.get("message") or event.get("error") or event.get("detail") or ""
+        step = event.get("step_update") or {}
+        if not isinstance(step, dict):
+            return
+        step_type = str(step.get("step_type") or "").lower()
+        step_index = step.get("step_index")
+        raw_state = str(step.get("state") or "").upper()
+        if raw_state in {"ERROR", "FAILED", "CANCELED", "CANCELLED"}:
+            done_state = "error"
+        elif raw_state in {"DONE", "COMPLETED", "SUCCESS"}:
+            done_state = "done"
+        else:
+            done_state = "active"
+        api_retry = step.get("api_retry")
+        if api_retry or step_type in {"api_retry", "retry"}:
+            self._record_notice(repo, "retry", _retry_notice_text(api_retry or step))
+        if step_type in {"warning", "error"}:
+            detail = step.get("message") or step.get("error") or step.get("text_delta") or ""
             if detail:
-                self._record_notice(repo, kind, detail)
+                self._record_notice(repo, step_type, detail)
+            return
+
+        self._record_thinking_step(repo, step, step_type, step_index, done_state, step_map, attempt_prefix)
+        if self._record_tool_step(repo, step, step_type, step_index, done_state, step_map, attempt_prefix):
+            return
+        if step_type == "agent_response":
+            delta = step.get("text_delta") or ""
+            if not delta:
+                return
+            self.streams[repo] = self.streams.get(repo, "") + delta
+            key = (attempt_prefix, step_index, "text")
+            item = step_map.get(key)
+            if item is None:
+                step_map[key] = self._append_activity(repo, {
+                    "id": f"{attempt_prefix}text-{step_index}-{len(self.activities.get(repo, ()))}",
+                    "kind": "text",
+                    "text": delta,
+                })
+            else:
+                item["text"] += delta
 
     @staticmethod
     def _persisted_activity(items, reply):
-        if not items:
-            return []
-        non_text = [item for item in items if item.get("kind") != "text"]
-        if not non_text:
+        if not items or not any(item.get("kind") != "text" for item in items):
             return []
         # Preserve original order; drop trailing text block if it duplicates the final assistant reply.
         cleaned = []
@@ -2124,11 +2175,21 @@ class Antigravity:
                 if copy.get("state") == "active":
                     copy["state"] = "done"
                 cleaned.append(copy)
-        if cleaned and cleaned[-1].get("kind") == "text":
-            last_text = cleaned[-1]["text"]
-            if last_text == reply.strip() or (reply.strip() and reply.strip().endswith(last_text)):
-                cleaned.pop()
+        stripped_reply = reply.strip()
+        if cleaned and cleaned[-1].get("kind") == "text" and stripped_reply and stripped_reply.endswith(cleaned[-1]["text"]):
+            cleaned.pop()
         return cleaned
+
+    def _agy_stream_args(self, prompt, model, conv_id=""):
+        args = [
+            self.agy_bin, "--print", prompt,
+            "--model", model,
+            "--output-format", "stream-json",
+            "--dangerously-skip-permissions",
+        ]
+        if conv_id:
+            args += ["--conversation", conv_id]
+        return args
 
     async def _run_turn(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True, account_id=""):
         chosen = model or self.current_model()
@@ -2175,14 +2236,11 @@ class Antigravity:
             preferred = next_account
             label = self.account_label(next_account)
             self._record_notice(repo, "retry", f"Switching to {label} after usage limit; continuing turn.")
-            self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
-            if next_account != self.active_account and not self.accounts_busy():
-                self.select_account(next_account, prime_round_robin=False)
+            self._notify_account_switch(next_account, repo)
+            self._activate_if_idle(next_account)
             prompt = "/compact" if compacting else (
                 "Continue the previous request from where the usage limit interrupted it. "
                 "Inspect the current state and do not repeat completed actions.")
-        self.activities.pop(repo, None)
-        raise failure
 
     async def _run_turn_once(self, repo, prompt, cwd, *, model=None, conv_id="", record_chat=True,
                              account_id="", attempt_index=0):
@@ -2191,14 +2249,7 @@ class Antigravity:
             raise ValueError("Antigravity needs sign-in. Open Config or type /login.")
         self.install_mcp_config()
         chosen_model = model or self.current_model()
-        args = [
-            self.agy_bin, "--print", prompt,
-            "--model", chosen_model,
-            "--output-format", "stream-json",
-            "--dangerously-skip-permissions",
-        ]
-        if conv_id:
-            args += ["--conversation", conv_id]
+        args = self._agy_stream_args(prompt, chosen_model, conv_id)
         started = time.time()
         turn_id = "turn-" + uuid4().hex
         self.turns[repo] = turn_id
@@ -2240,56 +2291,51 @@ class Antigravity:
         step_map = {}
         attempt_prefix = f"a{attempt_index}-"
 
+        def _record_stderr_line(raw_line):
+            clean = ANSI_RE.sub("", raw_line).strip()
+            if not clean:
+                return
+            lower = clean.lower()
+            if "error" in lower or "failed" in lower:
+                level = "error"
+            elif "retry" in lower:
+                level = "retry"
+            else:
+                level = "warning"
+            self._record_notice(repo, level, clean)
+
         async def _drain_stderr():
             buffer = ""
-            while True:
-                chunk = await process.stderr.read(4096)
-                if not chunk:
-                    break
-                if sum(len(c) for c in stderr_chunks) < 16384:
+            stderr_size = 0
+            while chunk := await process.stderr.read(4096):
+                if stderr_size < 16384:
                     stderr_chunks.append(chunk)
+                    stderr_size += len(chunk)
                 buffer += chunk.decode("utf-8", errors="replace")
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
-                    clean = ANSI_RE.sub("", line).strip()
-                    if not clean:
-                        continue
-                    lower = clean.lower()
-                    level = ("error" if "error" in lower or "failed" in lower else
-                             "retry" if "retry" in lower else "warning")
-                    self._record_notice(repo, level, clean)
-            tail = ANSI_RE.sub("", buffer).strip()
-            if tail:
-                lower = tail.lower()
-                level = ("error" if "error" in lower or "failed" in lower else
-                         "retry" if "retry" in lower else "warning")
-                self._record_notice(repo, level, tail)
+                    _record_stderr_line(line)
+            _record_stderr_line(buffer)
 
         stderr_task = asyncio.create_task(_drain_stderr())
         try:
             async for raw in process.stdout:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
+                event = _parse_json_line(raw)
+                if event is None:
                     continue
                 kind = event.get("event")
+                if kind == "result":
+                    result_payload = event.get("result") or event
+                    continue
+                self._record_stream_event(repo, event, step_map, attempt_prefix)
                 if kind == "step_update":
                     step = event.get("step_update") or {}
-                    self._record_stream_event(repo, event, step_map, attempt_prefix)
-                    pct = _context_percent(step.get("usage"), chosen_model)
-                    if pct is not None:
-                        step_context_pct = pct
-                        self.context_usages[repo] = pct
-                        self.runner.save_thread_context(repo, pct)
-                elif kind == "result":
-                    result_payload = event.get("result") or event
-                else:
-                    self._record_stream_event(repo, event, step_map, attempt_prefix)
+                    if isinstance(step, dict):
+                        pct = _context_percent(step.get("usage"), chosen_model)
+                        if pct is not None:
+                            step_context_pct = pct
+                            self.context_usages[repo] = pct
+                            self.runner.save_thread_context(repo, pct)
             exit_code = await process.wait()
             await stderr_task
         finally:
@@ -2323,11 +2369,11 @@ class Antigravity:
                     pct = _context_percent(usage, chosen_model)
                     if pct is not None:
                         self.context_usages[repo] = pct
-                extracted = {}
-                for key in ("input_tokens", "output_tokens", "total_tokens"):
-                    val = usage.get(key)
-                    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
-                        extracted[key] = int(val)
+                extracted = {
+                    key: int(val)
+                    for key in ("input_tokens", "output_tokens", "total_tokens")
+                    if _is_finite_number(val := usage.get(key)) and val >= 0
+                }
                 if extracted:
                     previous = self.turn_token_usage.get(repo, {})
                     self.turn_token_usage[repo] = {key: previous.get(key, 0) + extracted.get(key, 0)
@@ -2346,30 +2392,21 @@ class Antigravity:
                 self.activities.pop(repo, None)
                 raise RuntimeError(error_msg)
             reply = redact(result_payload.get("response") or streamed).strip()
-            self.last_replies[repo] = reply
-            self.activities.pop(repo, None)
-            if record_chat and (reply or captured_activity):
-                saved_activity = self._persisted_activity(captured_activity, reply)
-                meta = {"activity": saved_activity} if saved_activity else None
-                self.runner.chat("assistant", reply, repo=repo, meta=meta)
-            self.usage_error = None
-            self._sync_usage_notice(repo=repo)
-            self.status_wake.set()
-            return "completed"
+        else:
+            if exit_code:
+                message = stderr_text[:500] or f"Antigravity exited {exit_code}."
+                if is_usage_error(message):
+                    raise UsageLimitError(message, conv_id)
+                self.activities.pop(repo, None)
+                raise RuntimeError(message)
+            reply = redact(streamed).strip()
 
-        if exit_code:
-            message = stderr_text[:500] or f"Antigravity exited {exit_code}."
-            if is_usage_error(message):
-                raise UsageLimitError(message, conv_id)
-            self.activities.pop(repo, None)
-            raise RuntimeError(message)
-        streamed = redact(streamed)
-        self.last_replies[repo] = streamed.strip()
+        self.last_replies[repo] = reply
         self.activities.pop(repo, None)
-        if record_chat and (streamed.strip() or captured_activity):
-            saved_activity = self._persisted_activity(captured_activity, streamed.strip())
+        if record_chat and (reply or captured_activity):
+            saved_activity = self._persisted_activity(captured_activity, reply)
             meta = {"activity": saved_activity} if saved_activity else None
-            self.runner.chat("assistant", streamed.strip(), repo=repo, meta=meta)
+            self.runner.chat("assistant", reply, repo=repo, meta=meta)
         self.usage_error = None
         self._sync_usage_notice(repo=repo)
         self.status_wake.set()
@@ -2378,13 +2415,9 @@ class Antigravity:
     async def respond(self, repo, text, cwd, attachments=()):
         saved = self.runner.thread(repo)
         if saved and saved.get("tools_hash") != TOOLS_HASH:
-            self.context_usages.pop(repo, None)
-            self.injected_rules.pop(repo, None)
-            self.compacted_repos.discard(repo)
-            self.runner.delete_thread(repo)
-            self.runner.record_session_reset(repo, reason="tools_updated")
+            self._reset_stale_thread(repo)
             saved = None
-        conv_id = saved["thread_id"] if saved and saved.get("tools_hash") == TOOLS_HASH else ""
+        conv_id = saved["thread_id"] if saved else ""
         if not conv_id and self.accounts and self.session_accounts.get(repo) not in self.accounts:
             self.session_accounts[repo] = self.next_alternating_account(self.current_model())
         account_id = self.session_account(repo)
@@ -2404,8 +2437,8 @@ class Antigravity:
             self.compacted_repos.add(repo)
             after_index, after_text = read_latest_compaction(conv_id, self.home_dir)
             fallback = self.last_replies.get(repo, "").strip()
-            compaction_text = redact(after_text if (after_text and after_index != before_index)
-                                     else (fallback or after_text))[:64000]
+            raw_compaction = after_text if after_text and after_index != before_index else (fallback or after_text)
+            compaction_text = redact(raw_compaction)[:64000]
             self.runner.record_session_reset(repo, reason="compaction", compaction_text=compaction_text)
         return outcome
 
@@ -2455,24 +2488,13 @@ class Antigravity:
             if attempt + 1 == attempts or not next_account:
                 raise failure
             preferred = next_account
-            label = self.account_label(next_account)
-            self.runner.chat("system", f"Antigravity switched to {label}; the previous account's allowance is unavailable.", repo=repo)
-            if next_account != self.active_account and not self.accounts_busy():
-                self.select_account(next_account, prime_round_robin=False)
+            self._notify_account_switch(next_account, repo)
+            self._activate_if_idle(next_account)
             prompt = ("Continue the previous worker task from where the usage limit interrupted it. "
                       "Inspect the worktree and task artifacts; do not repeat completed actions.")
-        raise failure
 
     async def _run_escalation_worker(self, issue, repo, prompt, cwd, log, *, timeout, model, conv_id, account_id=""):
-        chosen = model
-        args = [
-            self.agy_bin, "--print", prompt,
-            "--model", chosen,
-            "--output-format", "stream-json",
-            "--dangerously-skip-permissions",
-        ]
-        if conv_id:
-            args += ["--conversation", conv_id]
+        args = self._agy_stream_args(prompt, model, conv_id)
         process = await asyncio.create_subprocess_exec(
             *args,
             cwd=cwd,
@@ -2491,15 +2513,10 @@ class Antigravity:
         try:
             async with asyncio.timeout(timeout):
                 async for raw in process.stdout:
-                    log.write(redact(raw.decode(errors="replace")).encode())
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("{"):
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(event, dict) and event.get("event") == "result":
+                    decoded = raw.decode("utf-8", errors="replace")
+                    log.write(redact(decoded).encode())
+                    event = _parse_json_line(decoded)
+                    if event is not None and event.get("event") == "result":
                         result_payload = event.get("result") or event
                 exit_code = await process.wait()
         finally:
@@ -2512,7 +2529,7 @@ class Antigravity:
             usage = result_payload.get("usage")
             if isinstance(usage, dict):
                 self.runner.record_token_usage(
-                    "worker", repo, chosen,
+                    "worker", repo, model,
                     input_tokens=usage.get("input_tokens"),
                     output_tokens=usage.get("output_tokens"),
                     total_tokens=usage.get("total_tokens"),
@@ -2524,11 +2541,11 @@ class Antigravity:
         if exit_code or last_error:
             msg = last_error or f"Antigravity escalation exited {exit_code}."
             if is_usage_error(msg):
-                self.record_usage_error(msg, repo=repo, model=chosen, account_id=account_id)
+                self.record_usage_error(msg, repo=repo, model=model, account_id=account_id)
                 raise UsageLimitError(msg[:1000], (result_payload or {}).get("conversation_id") or conv_id)
             raise RuntimeError(redact(msg)[:1000] + " See worker.log.")
         self.status_wake.set()
-        return chosen
+        return model
 
     async def hard_stop_all(self):
         """Stop all active coordinator and escalation subprocesses cleanly."""
@@ -2565,9 +2582,7 @@ class Antigravity:
             async with asyncio.timeout(8):
                 await asyncio.gather(*(active[-1] for _, active in requests), return_exceptions=True)
         await self.cancel_login()
-        for process in list(self.active_procs.values()):
-            await stop_process(process)
-        self.active_procs.clear()
-        for process in list(self.escalation_procs.values()):
-            await stop_process(process)
-        self.escalation_procs.clear()
+        for procs in (self.active_procs, self.escalation_procs):
+            for process in list(procs.values()):
+                await stop_process(process)
+            procs.clear()

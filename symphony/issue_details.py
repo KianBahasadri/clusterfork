@@ -118,31 +118,38 @@ class IssueMarkdown(mistune.HTMLRenderer):
     def image(self, text, url, title=None):
         return super().image(text, asset_url(url), title)
 
+    def _repo_file_link(self, text, url, title):
+        try:
+            parsed = urlsplit(url)
+            if parsed.netloc or parsed.query:
+                return None
+            path = Path(unquote(parsed.path, errors="strict"))
+        except ValueError:
+            return None
+        repo, root = next((item for item in self.repo_roots.items() if path.is_relative_to(item[1])), (None, None))
+        if repo is None:
+            return None
+        try:
+            relative = safe_repo_path(path.relative_to(root).as_posix())
+        except ValueError:
+            return None
+        lines = ""
+        if parsed.fragment:
+            anchor = LINE_ANCHOR.fullmatch(parsed.fragment)
+            if not anchor:
+                return None
+            first, last = anchor.groups()
+            if last and int(last) < int(first):
+                return None
+            lines = f' data-line-start="{first}" data-line-end="{last or first}"'
+        label = f' title="{escape(title, quote=True)}"' if title else ""
+        return (f'<a href="#" data-repo-file="{escape(str(relative), quote=True)}" '
+                f'data-file-repo="{escape(repo, quote=True)}"{lines}{label}>{text}</a>')
+
     def link(self, text, url, title=None):
         if self.repo_roots and url.lower().startswith("file:"):
-            try:
-                parsed = urlsplit(url)
-                if parsed.netloc or parsed.query:
-                    raise ValueError("Expected a local checkout path.")
-                path = Path(unquote(parsed.path, errors="strict"))
-                repo, root = next((item for item in self.repo_roots.items() if path.is_relative_to(item[1])), (None, None))
-                if repo is None:
-                    raise ValueError("Expected an enrolled checkout path.")
-                relative = safe_repo_path(path.relative_to(root).as_posix())
-                anchor = LINE_ANCHOR.fullmatch(parsed.fragment)
-                if parsed.fragment and not anchor:
-                    raise ValueError("Invalid line anchor.")
-                lines = ""
-                if anchor:
-                    first, last = anchor.groups()
-                    if last and int(last) < int(first):
-                        raise ValueError("Invalid line range.")
-                    lines = f' data-line-start="{first}" data-line-end="{last or first}"'
-                label = f' title="{escape(title, quote=True)}"' if title else ""
-                return (f'<a href="#" data-repo-file="{escape(str(relative), quote=True)}" '
-                        f'data-file-repo="{escape(repo, quote=True)}"{lines}{label}>{text}</a>')
-            except ValueError:
-                pass
+            if (rendered := self._repo_file_link(text, url, title)) is not None:
+                return rendered
         return super().link(text, asset_url(url), title)
 
     def heading(self, text, level, **attrs):
@@ -217,15 +224,37 @@ def read_repo_file(repo_root, raw_path, *, data_root):
     result = {"path": str(relative), "text": text, "language": language, "outline": outline, "kind": "code"}
     if language in {"md", "markdown"}:
         result.update(kind="markdown", html=markdown_renderer(outline=outline)(text))
-    else:
-        if (markup := highlighted_code(source, language)) is not None:
-            colored_lines = markup.removesuffix("\n").split("\n")
-            if len(colored_lines) == len(lines):
-                result["codeHtml"] = colored_lines
-        for number, line in enumerate(lines, 1):
-            if match := FILE_SYMBOL.match(line):
-                outline.append({"label": match[1], "line": number})
+        return result
+    if (markup := highlighted_code(source, language)) is not None:
+        colored_lines = markup.removesuffix("\n").split("\n")
+        if len(colored_lines) == len(lines):
+            result["codeHtml"] = colored_lines
+    for number, line in enumerate(lines, 1):
+        if match := FILE_SYMBOL.match(line):
+            outline.append({"label": match[1], "line": number})
     return result
+
+
+def _team_states(raw):
+    raw_states = raw.get("nodes") if isinstance(raw, dict) else raw
+    if not isinstance(raw_states, list):
+        return []
+    states = []
+    for node in raw_states:
+        if not isinstance(node, dict) or node.get("archivedAt"):
+            continue
+        if not (isinstance(node.get("id"), str) and isinstance(node.get("name"), str)):
+            continue
+        position = node.get("position")
+        states.append({
+            "id": node["id"],
+            "name": node["name"],
+            "type": node.get("type") or "",
+            "color": node.get("color") or "",
+            "position": position if isinstance(position, (int, float)) else 0,
+        })
+    states.sort(key=lambda item: (STATE_TYPE_ORDER.get(item["type"], 99), item["position"], item["name"]))
+    return states
 
 
 async def issue_details(linear, identifier):
@@ -269,22 +298,7 @@ async def issue_details(linear, identifier):
         issue["project"]["icon"] = glyph if is_emoji(glyph) else ""
     team = issue.get("team")
     if isinstance(team, dict):
-        raw_states = (team.get("states") or {}).get("nodes") if isinstance(team.get("states"), dict) else team.get("states")
-        states = []
-        if isinstance(raw_states, list):
-            for node in raw_states:
-                if not isinstance(node, dict) or node.get("archivedAt"):
-                    continue
-                if isinstance(node.get("id"), str) and isinstance(node.get("name"), str):
-                    states.append({
-                        "id": node["id"],
-                        "name": node["name"],
-                        "type": node.get("type") or "",
-                        "color": node.get("color") or "",
-                        "position": node.get("position") if isinstance(node.get("position"), (int, float)) else 0,
-                    })
-            states.sort(key=lambda item: (STATE_TYPE_ORDER.get(item["type"], 99), item["position"], item["name"]))
-        team["states"] = states
+        team["states"] = _team_states(team.get("states"))
     return issue
 
 

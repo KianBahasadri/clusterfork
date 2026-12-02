@@ -12,6 +12,26 @@ let activeIssueTab = "issue";
 let executionTimer = 0;
 let executionRequest = 0;
 
+const HISTORY_FIELDS = {
+  Title: "title", Assignee: "assignee", Delegate: "agent", Priority: "priority",
+  Estimate: "estimate", Team: "team", Parent: "parent", State: "status", Cycle: "cycle",
+  Project: "project", ProjectMilestone: "milestone", DueDate: "due date",
+  SlaStartedAt: "SLA start", SlaBreachesAt: "SLA deadline", SlaType: "SLA type",
+};
+const ISSUE_TIMESTAMPS = {
+  createdAt: "Created", updatedAt: "Updated", startedAt: "Started",
+  completedAt: "Completed", canceledAt: "Canceled", archivedAt: "Archived",
+  snoozedUntilAt: "Snoozed until", slaStartedAt: "SLA started", slaBreachesAt: "SLA deadline",
+};
+const EXECUTION_KIND_LABELS = {
+  attempt: "Worker attempt", startup: "Worker startup", worker: "Worker run",
+  verification: "Verification", review: "Review", coordinator: "Coordinator",
+  publication: "Publication", ci_workflow: "CI workflow", ci_wait: "CI waiting",
+  ci_discovery: "CI discovery", ci_run: "CI run", ci_error: "CI detail failure",
+  approval: "Approval", failure: "Failure", completion: "Completion",
+  interruption: "Restart", gap: "Unobserved outage",
+};
+
 function issueContextPath(identifier) {
   const params = new URLSearchParams({id: identifier});
   const issue = issueCache.get("")?.find((row) => row.identifier === identifier);
@@ -66,8 +86,10 @@ function issueMarkdown(html) {
     link.rel = "noreferrer";
     if (!URL.canParse(link.href)) continue;
     const target = new URL(link.href);
-    const identifier = target.hostname === "linear.app" && target.pathname.match(/\/issue\/([A-Z][A-Z0-9]*-[0-9]+)(?:\/|$)/)?.[1];
-    if (identifier) link.addEventListener("click", (event) => {
+    if (target.hostname !== "linear.app") continue;
+    const identifier = target.pathname.match(/\/issue\/([A-Z][A-Z0-9]*-[0-9]+)(?:\/|$)/)?.[1];
+    if (!identifier) continue;
+    link.addEventListener("click", (event) => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       openIssue(identifier);
@@ -138,11 +160,7 @@ function historyValue(value, field) {
 
 function historyDescription(entry) {
   const changes = [];
-  const fields = {Title: "title", Assignee: "assignee", Delegate: "agent", Priority: "priority",
-    Estimate: "estimate", Team: "team", Parent: "parent", State: "status", Cycle: "cycle",
-    Project: "project", ProjectMilestone: "milestone", DueDate: "due date",
-    SlaStartedAt: "SLA start", SlaBreachesAt: "SLA deadline", SlaType: "SLA type"};
-  for (const [field, label] of Object.entries(fields)) {
+  for (const [field, label] of Object.entries(HISTORY_FIELDS)) {
     const from = entry["from" + field];
     const to = entry["to" + field];
     if (from != null || to != null) {
@@ -191,6 +209,12 @@ function issueStatusControl(issue) {
   err.hidden = true;
 
   let saving = false;
+  const options = [];
+  const setDisabled = (disabled) => {
+    trigger.disabled = disabled;
+    for (const btn of options) btn.disabled = disabled;
+  };
+  const sameState = (a, b) => Boolean((a.id && a.id === b.id) || a.name === b.name);
   const closeMenu = (restoreFocus = false) => {
     if (typeof cancelElementMotion === "function") cancelElementMotion(menu, ["transform", "opacity"]);
     menu.hidden = true;
@@ -198,22 +222,21 @@ function issueStatusControl(issue) {
     if (restoreFocus) trigger.focus({preventScroll: true});
   };
   const syncSelected = (state) => {
-    for (const btn of menu.querySelectorAll('[role="option"]')) {
-      const selected = (state.id && btn.dataset.stateId === state.id) || btn.dataset.stateName === state.name;
-      btn.setAttribute("aria-selected", String(Boolean(selected)));
+    for (const btn of options) {
+      const selected = sameState(state, {id: btn.dataset.stateId, name: btn.dataset.stateName});
+      btn.setAttribute("aria-selected", String(selected));
     }
   };
   const selectState = async (targetState) => {
     if (saving) return;
-    if ((issue.state.id && issue.state.id === targetState.id) || issue.state.name === targetState.name) {
+    if (sameState(issue.state, targetState)) {
       closeMenu(true);
       return;
     }
     saving = true;
     err.textContent = "";
     err.hidden = true;
-    trigger.disabled = true;
-    for (const btn of menu.querySelectorAll('[role="option"]')) btn.disabled = true;
+    setDisabled(true);
     try {
       const result = await api("/api/issue-status", {
         method: "POST",
@@ -235,8 +258,7 @@ function issueStatusControl(issue) {
       err.hidden = false;
     } finally {
       saving = false;
-      trigger.disabled = false;
-      for (const btn of menu.querySelectorAll('[role="option"]')) btn.disabled = false;
+      setDisabled(false);
     }
   };
   for (const state of states) {
@@ -248,6 +270,7 @@ function issueStatusControl(issue) {
     option.dataset.stateName = state.name;
     option.append(stateIcon(state), element("span", state.name));
     option.addEventListener("click", () => selectState(state));
+    options.push(option);
     item.append(option);
     menu.append(item);
   }
@@ -265,7 +288,7 @@ function issueStatusControl(issue) {
           {opacity: 1, transform: "none"},
         ], {duration: 220}, null, ["transform", "opacity"]);
       }
-      const current = menu.querySelector('[aria-selected="true"]') || menu.querySelector('[role="option"]');
+      const current = options.find((btn) => btn.getAttribute("aria-selected") === "true") || options[0];
       current?.focus?.({preventScroll: true});
     } else if (typeof cancelElementMotion === "function") {
       cancelElementMotion(menu, ["transform", "opacity"]);
@@ -349,10 +372,7 @@ function issueLayout(issue) {
   }
   const dates = detailSection(properties, "Issue information");
   dates.append(element("p", "Created by " + personName(issue.creator), "muted"));
-  const timestamps = {createdAt: "Created", updatedAt: "Updated", startedAt: "Started",
-    completedAt: "Completed", canceledAt: "Canceled", archivedAt: "Archived",
-    snoozedUntilAt: "Snoozed until", slaStartedAt: "SLA started", slaBreachesAt: "SLA deadline"};
-  for (const [key, label] of Object.entries(timestamps)) {
+  for (const [key, label] of Object.entries(ISSUE_TIMESTAMPS)) {
     if (!issue[key]) continue;
     const row = element("p", label + " ", "muted");
     row.append(issueTime(issue[key]));
@@ -378,27 +398,27 @@ function issueLayout(issue) {
   }
   if (issue.documents.length) {
     const documents = detailSection(body, "Documents");
-    for (const document of issue.documents) {
+    for (const doc of issue.documents) {
       const entry = element("details");
-      entry.append(element("summary", document.title), issueMarkdown(document.contentHtml),
-        issueLink("Open document in Linear", document.url));
+      entry.append(element("summary", doc.title), issueMarkdown(doc.contentHtml),
+        issueLink("Open document in Linear", doc.url));
       if (typeof bindBouncyDetails === "function") bindBouncyDetails(entry);
       documents.append(entry);
     }
   }
   const comments = detailSection(body, "Comments");
   if (!issue.comments.length) comments.append(element("p", "No comments yet.", "muted"));
+  const commentAuthor = (item) => item?.user || item?.externalUser || item?.botActor;
   const orderedComments = issue.comments.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
   for (const comment of orderedComments) {
     const entry = element("article", "", "issue-comment");
     const heading = element("div", "", "issue-comment-heading");
-    heading.append(issuePerson(comment.user || comment.externalUser || comment.botActor),
-      issueLink("", comment.url));
+    heading.append(issuePerson(commentAuthor(comment)), issueLink("", comment.url));
     heading.lastChild.append(issueTime(comment.createdAt));
     entry.append(heading);
     if (comment.parentId) {
       const parent = issue.comments.find((item) => item.id === comment.parentId);
-      entry.append(element("p", "Reply to " + personName(parent?.user || parent?.externalUser || parent?.botActor), "muted"));
+      entry.append(element("p", "Reply to " + personName(commentAuthor(parent)), "muted"));
     }
     if (comment.quotedText) entry.append(element("blockquote", comment.quotedText));
     entry.append(issueMarkdown(comment.bodyHtml));
@@ -430,18 +450,23 @@ function stopExecutionRefresh() {
 function selectIssueTab(name, focus = false, showPreview = false, animate = true) {
   const prevTab = activeIssueTab;
   activeIssueTab = name;
+  let selectedTab = null;
   for (const tab of issueContent.querySelectorAll(".issue-tab")) {
     const active = tab.dataset.tab === name;
     tab.setAttribute("aria-selected", active);
     tab.tabIndex = active ? 0 : -1;
-    if (active && focus) tab.focus();
+    if (active) {
+      selectedTab = tab;
+      if (focus) tab.focus();
+    }
   }
+  let selectedPanel = null;
   for (const panel of issueContent.querySelectorAll(".issue-tab-panel")) {
-    panel.hidden = panel.dataset.panel !== name;
+    const active = panel.dataset.panel === name;
+    panel.hidden = !active;
+    if (active) selectedPanel = panel;
   }
   if (animate && prevTab !== name) {
-    const selectedTab = [...issueContent.querySelectorAll(".issue-tab")].find((t) => t.dataset.tab === name);
-    const selectedPanel = [...issueContent.querySelectorAll(".issue-tab-panel")].find((p) => p.dataset.panel === name);
     if (selectedTab && typeof springPop === "function") springPop(selectedTab, {scale: 1.04, duration: 220});
     if (selectedPanel && typeof springEnter === "function") springEnter(selectedPanel, {distance: 5, duration: 240});
   }
@@ -463,24 +488,29 @@ function renderIssueContext(issue, showPreview = false) {
   source.href = issue.url;
   source.hidden = false;
 
+  const makeTab = (name, label) => {
+    const tab = element("button", label, "issue-tab");
+    tab.type = "button";
+    tab.id = "issue-tab-" + name;
+    tab.dataset.tab = name;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", "issue-panel-" + name);
+    tab.addEventListener("click", () => selectIssueTab(name));
+    return tab;
+  };
+  const makePanel = (name) => {
+    const panel = element("div", "", "issue-tab-panel");
+    panel.id = "issue-panel-" + name;
+    panel.dataset.panel = name;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", "issue-tab-" + name);
+    return panel;
+  };
+
   const tabs = element("div", "", "issue-tabs");
   tabs.setAttribute("role", "tablist");
   tabs.setAttribute("aria-label", "Issue details");
-  const issueTab = element("button", "Issue", "issue-tab");
-  issueTab.type = "button";
-  issueTab.id = "issue-tab-issue";
-  issueTab.dataset.tab = "issue";
-  issueTab.setAttribute("role", "tab");
-  issueTab.setAttribute("aria-controls", "issue-panel-issue");
-  issueTab.addEventListener("click", () => selectIssueTab("issue"));
-  const executionTab = element("button", "Execution", "issue-tab");
-  executionTab.type = "button";
-  executionTab.id = "issue-tab-execution";
-  executionTab.dataset.tab = "execution";
-  executionTab.setAttribute("role", "tab");
-  executionTab.setAttribute("aria-controls", "issue-panel-execution");
-  executionTab.addEventListener("click", () => selectIssueTab("execution"));
-  tabs.append(issueTab, executionTab);
+  tabs.append(makeTab("issue", "Issue"), makeTab("execution", "Execution"));
   tabs.addEventListener("keydown", (event) => {
     const items = [...tabs.querySelectorAll('[role="tab"]')];
     const next = nextIssueTab(items.map((item) => item.dataset.tab),
@@ -490,17 +520,9 @@ function renderIssueContext(issue, showPreview = false) {
     selectIssueTab(next, true);
   });
 
-  const issuePanel = element("div", "", "issue-tab-panel");
-  issuePanel.id = "issue-panel-issue";
-  issuePanel.dataset.panel = "issue";
-  issuePanel.setAttribute("role", "tabpanel");
-  issuePanel.setAttribute("aria-labelledby", "issue-tab-issue");
+  const issuePanel = makePanel("issue");
   issuePanel.append(issueLayout(issue));
-  const executionPanel = element("div", "", "issue-tab-panel");
-  executionPanel.id = "issue-panel-execution";
-  executionPanel.dataset.panel = "execution";
-  executionPanel.setAttribute("role", "tabpanel");
-  executionPanel.setAttribute("aria-labelledby", "issue-tab-execution");
+  const executionPanel = makePanel("execution");
   executionPanel.hidden = true;
   issueContent.replaceChildren(issueTitle, tabs, issuePanel, executionPanel);
   selectIssueTab(showPreview ? "execution" : "issue", false, showPreview, false);
@@ -541,26 +563,22 @@ function executionLog(parent, key, text) {
 }
 
 function executionKind(kind) {
-  const labels = {
-    attempt: "Worker attempt", startup: "Worker startup", worker: "Worker run",
-    verification: "Verification", review: "Review", coordinator: "Coordinator",
-    publication: "Publication", ci_workflow: "CI workflow", ci_wait: "CI waiting",
-    ci_discovery: "CI discovery", ci_run: "CI run", ci_error: "CI detail failure",
-    approval: "Approval", failure: "Failure", completion: "Completion",
-    interruption: "Restart", gap: "Unobserved outage",
-  };
-  return labels[kind] || kind.replaceAll("_", " ");
+  return EXECUTION_KIND_LABELS[kind] || kind.replaceAll("_", " ");
 }
 
 function renderExecutionStages(panel, stages) {
   const section = executionSection(panel, "Linear stages");
   section.append(executionCoverage(stages.coverage, stages.reason));
   const grid = element("div", "", "execution-metrics");
+  const complete = stages.coverage === "complete";
   for (const stage of stages.stages) {
-    const detail = stages.coverage === "complete" ? stage.visits + " visit" + (stage.visits === 1 ? "" : "s")
-      + (stage.open ? " · open" : "") : "History incomplete";
+    let detail = "History incomplete";
+    if (complete) {
+      const visits = stage.visits === 1 ? "1 visit" : stage.visits + " visits";
+      detail = stage.open ? visits + " · open" : visits;
+    }
     grid.append(executionMetric(stage.name,
-      stages.coverage === "complete" ? formatSeconds(stage.seconds) : "Unavailable", detail));
+      complete ? formatSeconds(stage.seconds) : "Unavailable", detail));
   }
   section.append(grid);
   if (stages.current) {
@@ -580,7 +598,6 @@ function renderExecutionStages(panel, stages) {
       list.append(item);
     }
     transitions.append(list);
-    section.append(transitions);
   }
 }
 
@@ -588,28 +605,29 @@ function renderExecutionBreakdown(panel, execution) {
   const section = executionSection(panel, "In Progress breakdown");
   section.append(executionCoverage(execution.coverage, execution.reason));
   const unavailable = execution.coverage === "unavailable";
+  const formatValue = (seconds) => (unavailable ? "Unavailable" : formatSeconds(seconds));
+  const lowerBoundNote = "Lower bound; some categories were not recorded";
   const grid = element("div", "", "execution-metrics");
   const order = ["startup", "worker", "verification", "coordinator", "publication",
     "ci_workflow", "ci_wait", "ci_discovery"];
   for (const kind of order) {
     const value = execution.breakdown[kind];
-    grid.append(executionMetric(executionKind(kind),
-      unavailable ? "Unavailable" : formatSeconds(value),
-      value == null ? "Not recorded"
-        : kind === "ci_workflow" ? "Sum of workflow runs; may overlap"
-          : kind === "ci_wait" ? "Waiting while CI ran" : "Recorded interval"));
+    let detail = "Recorded interval";
+    if (value == null) detail = "Not recorded";
+    else if (kind === "ci_workflow") detail = "Sum of workflow runs; may overlap";
+    else if (kind === "ci_wait") detail = "Waiting while CI ran";
+    grid.append(executionMetric(executionKind(kind), formatValue(value), detail));
   }
   const attemptTotal = executionAttemptTotal(execution.worker, unavailable);
-  grid.append(executionMetric("Worker attempts", attemptTotal.value, attemptTotal.detail));
-  grid.append(executionMetric("Measured total",
-    unavailable ? "Unavailable" : formatSeconds(execution.measuredSeconds),
-    execution.lowerBound ? "Lower bound; some categories were not recorded" : "Sum of recorded intervals"));
-  grid.append(executionMetric("Concurrent wall time",
-    unavailable ? "Unavailable" : formatSeconds(execution.wallSeconds),
-    execution.lowerBound ? "Lower bound; some categories were not recorded" : "Union of recorded intervals"));
-  grid.append(executionMetric("Overlap",
-    unavailable ? "Unavailable" : formatSeconds(execution.overlapSeconds),
-    execution.lowerBound ? "Lower bound; some categories were not recorded" : "Measured minus wall time"));
+  grid.append(
+    executionMetric("Worker attempts", attemptTotal.value, attemptTotal.detail),
+    executionMetric("Measured total", formatValue(execution.measuredSeconds),
+      execution.lowerBound ? lowerBoundNote : "Sum of recorded intervals"),
+    executionMetric("Concurrent wall time", formatValue(execution.wallSeconds),
+      execution.lowerBound ? lowerBoundNote : "Union of recorded intervals"),
+    executionMetric("Overlap", formatValue(execution.overlapSeconds),
+      execution.lowerBound ? lowerBoundNote : "Measured minus wall time"),
+  );
   section.append(grid);
 }
 
@@ -617,22 +635,24 @@ function renderExecutionCi(panel, ci) {
   const section = executionSection(panel, "GitHub CI");
   section.append(executionCoverage(ci.coverage, ci.reason));
   const unavailable = ci.coverage === "unavailable";
+  const formatValue = (seconds) => (unavailable ? "Unavailable" : formatSeconds(seconds));
+  const formatCount = (count) => (unavailable ? "Unavailable" : String(count));
+  const runBoundNote = "Lower bound; some boundaries were not observed";
+  const jobBoundNote = "Lower bound; job details incomplete";
   const grid = element("div", "", "execution-metrics");
   grid.append(
-    executionMetric("Workflow total", unavailable ? "Unavailable" : formatSeconds(ci.workflowSeconds),
-      ci.lowerBound ? "Lower bound; some boundaries were not observed" : "Sum of retained run durations"),
-    executionMetric("Concurrent wall", unavailable ? "Unavailable" : formatSeconds(ci.wallSeconds),
-      ci.lowerBound ? "Lower bound; some boundaries were not observed" : "Union of retained run durations"),
+    executionMetric("Workflow total", formatValue(ci.workflowSeconds),
+      ci.lowerBound ? runBoundNote : "Sum of retained run durations"),
+    executionMetric("Concurrent wall", formatValue(ci.wallSeconds),
+      ci.lowerBound ? runBoundNote : "Union of retained run durations"),
     executionMetric("Job total", formatSeconds(ci.jobSeconds),
-      ci.jobLowerBound ? "Lower bound; job details incomplete" : "Sum of retained job durations"),
+      ci.jobLowerBound ? jobBoundNote : "Sum of retained job durations"),
     executionMetric("Job wall", formatSeconds(ci.jobWallSeconds),
-      ci.jobLowerBound ? "Lower bound; job details incomplete" : "Union of retained job durations"),
-    executionMetric("Waiting", unavailable ? "Unavailable" : formatSeconds(ci.waitingSeconds),
-      "CI watcher waiting"),
-    executionMetric("Attempts", unavailable ? "Unavailable" : String(ci.attemptCount), "Retained run attempts"),
-    executionMetric("Failures", unavailable ? "Unavailable" : String(ci.failureCount),
-      "Retained non-success conclusions"),
-    executionMetric("Jobs", unavailable ? "Unavailable" : String(ci.jobCount), "Recorded job identities"),
+      ci.jobLowerBound ? jobBoundNote : "Union of retained job durations"),
+    executionMetric("Waiting", formatValue(ci.waitingSeconds), "CI watcher waiting"),
+    executionMetric("Attempts", formatCount(ci.attemptCount), "Retained run attempts"),
+    executionMetric("Failures", formatCount(ci.failureCount), "Retained non-success conclusions"),
+    executionMetric("Jobs", formatCount(ci.jobCount), "Recorded job identities"),
   );
   section.append(grid);
   for (const run of ci.runs) {
@@ -680,9 +700,13 @@ function renderExecutionNotes(panel, worker) {
       "notes.md" + (notes.truncated ? " · truncated" : ""));
     if (notes.available) executionLog(
       notesBody, "attempt:" + attempt.id + ":notes:log", notes.text);
-    notesBody.append(element("p", notes.detail || (notes.available
-      ? "Notes snapshot retained for inspection."
-      : "No notes.md snapshot was retained for this attempt."), "muted"));
+    let detail = notes.detail;
+    if (!detail) {
+      detail = notes.available
+        ? "Notes snapshot retained for inspection."
+        : "No notes.md snapshot was retained for this attempt.";
+    }
+    notesBody.append(element("p", detail, "muted"));
     section.append(item);
   }
 }
@@ -701,14 +725,10 @@ function renderExecutionTimeline(panel, events) {
     heading.append(element("strong", executionKind(event.kind)), issueTime(event.startedAt));
     item.append(heading);
     if (event.detail) item.append(element("p", event.detail));
-    if (event.endedAt && !event.open) {
-      const ended = element("p", "Ended ", "muted");
-      ended.append(issueTime(event.endedAt));
-      item.append(ended);
-    } else if (event.endedAt) {
-      const observed = element("p", "Last observed ", "muted");
-      observed.append(issueTime(event.endedAt));
-      item.append(observed);
+    if (event.endedAt) {
+      const stamp = element("p", event.open ? "Last observed " : "Ended ", "muted");
+      stamp.append(issueTime(event.endedAt));
+      item.append(stamp);
     }
     if (event.open) item.append(element("p", "Ongoing or boundary unavailable.", "muted"));
     if (event.data?.unknown) item.append(element("p", "Duration unavailable.", "muted"));
@@ -721,9 +741,13 @@ function renderExecutionTimeline(panel, events) {
 function renderExecutionDiagnostics(panel, diagnostics) {
   const section = executionSection(panel, "Diagnostics");
   const verification = diagnostics.verification;
-  section.append(element("p", verification.available
-    ? "Verification exited " + verification.exit + (verification.detail ? " · " + verification.detail : "")
-    : "Verification outcome unavailable.", verification.available ? "" : "muted"));
+  if (verification.available) {
+    const text = "Verification exited " + verification.exit
+      + (verification.detail ? " · " + verification.detail : "");
+    section.append(element("p", text));
+  } else {
+    section.append(element("p", "Verification outcome unavailable.", "muted"));
+  }
   if (diagnostics.checks.available) {
     const checks = executionDetails(section, "diagnostics:checks", "Verification command");
     executionLog(checks, "diagnostics:checks:log", diagnostics.checks.command);
@@ -737,7 +761,6 @@ function renderExecutionDiagnostics(panel, diagnostics) {
   } else {
     log.append(element("p", diagnostics.workerLog.detail, "muted"));
   }
-  section.append(log);
 }
 
 function renderExecution(data, panel) {
@@ -778,15 +801,28 @@ function renderExecution(data, panel) {
   renderExecutionDiagnostics(content, data.execution.diagnostics);
 }
 
+function issueStatusNotice(text) {
+  const notice = element("p", text, "muted");
+  notice.setAttribute("role", "status");
+  return notice;
+}
+
+function issueRetryNodes(error, onRetry) {
+  const message = element("p", error.message, "detail");
+  message.setAttribute("role", "alert");
+  const retry = element("button", "Try again");
+  retry.type = "button";
+  retry.addEventListener("click", onRetry);
+  return [message, retry];
+}
+
 async function loadExecutionPanel(identifier, showPreview = false) {
   const panel = byId("issue-panel-execution");
   if (!panel) return;
   const request = ++executionRequest;
   if (!panel.dataset.loaded) {
     panel.setAttribute("aria-busy", "true");
-    const loading = element("p", "Loading execution details…", "muted");
-    loading.setAttribute("role", "status");
-    panel.replaceChildren(loading);
+    panel.replaceChildren(issueStatusNotice("Loading execution details…"));
   }
   try {
     const data = await api("/api/execution?id=" + encodeURIComponent(identifier));
@@ -807,17 +843,11 @@ async function loadExecutionPanel(identifier, showPreview = false) {
   } catch (error) {
     if (!executionRequestCurrent(request, executionRequest, activeIssueTab, issueDialog.open,
       identifier, currentIssue?.identifier)) return;
-    const message = element("p", error.message, "detail");
-    message.setAttribute("role", "alert");
-    const retry = element("button", "Try again");
-    retry.type = "button";
-    retry.addEventListener("click", () => loadExecutionPanel(identifier, showPreview));
-    panel.replaceChildren(message, retry);
+    panel.replaceChildren(...issueRetryNodes(error, () => loadExecutionPanel(identifier, showPreview)));
   } finally {
     if (request === executionRequest) panel.setAttribute("aria-busy", "false");
   }
 }
-
 
 async function openIssue(identifier, showPreview = false) {
   const request = ++detailRequest;
@@ -837,20 +867,13 @@ async function openIssue(identifier, showPreview = false) {
   byId("issue-source").hidden = true;
   issueContent.scrollTop = 0;
   issueContent.setAttribute("aria-busy", "true");
-  const loading = element("p", "Loading issue details…", "muted");
-  loading.setAttribute("role", "status");
-  issueContent.replaceChildren(issueTitle, loading);
+  issueContent.replaceChildren(issueTitle, issueStatusNotice("Loading issue details…"));
   try {
     const issue = await loadIssueDetails(identifier);
     if (request === detailRequest) renderIssueContext(issue, showPreview);
   } catch (error) {
     if (request !== detailRequest) return;
-    const message = element("p", error.message, "detail");
-    message.setAttribute("role", "alert");
-    const retry = element("button", "Try again");
-    retry.type = "button";
-    retry.addEventListener("click", () => openIssue(identifier, showPreview));
-    issueContent.replaceChildren(issueTitle, message, retry);
+    issueContent.replaceChildren(issueTitle, ...issueRetryNodes(error, () => openIssue(identifier, showPreview)));
   } finally {
     if (request === detailRequest) issueContent.setAttribute("aria-busy", "false");
   }

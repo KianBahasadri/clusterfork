@@ -51,16 +51,27 @@ def ghcr_digest(token, reference):
     return digest
 
 
+def _fetch_json_object(url, headers, label):
+    with urlopen(Request(url, headers=headers), timeout=TIMEOUT) as response:
+        payload = json.loads(response.read())
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{label} returned a non-object JSON payload.")
+    return payload
+
+
+def _github_json(path, label):
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return _fetch_json_object(f"https://api.github.com/repos/{GITHUB_REPO}/{path}", headers, label)
+
+
 def ghcr_json(token, url, accept=ACCEPT):
     headers = {"Authorization": f"Bearer {token}"}
     if accept:
         headers["Accept"] = accept
-    request = Request(url, headers=headers)
-    with urlopen(request, timeout=TIMEOUT) as response:
-        payload = json.loads(response.read())
-    if not isinstance(payload, dict):
-        raise RuntimeError("GHCR returned a non-object JSON payload.")
-    return payload
+    return _fetch_json_object(url, headers, "GHCR")
 
 
 def ghcr_commit_for_digest(token, digest):
@@ -105,16 +116,7 @@ def ghcr_commit_for_digest(token, digest):
 
 
 def github_compare(running_commit, available_commit):
-    headers = {"Accept": "application/vnd.github+json"}
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/compare/{running_commit}...{available_commit}"
-    request = Request(url, headers=headers)
-    with urlopen(request, timeout=TIMEOUT) as response:
-        payload = json.loads(response.read())
-    if not isinstance(payload, dict):
-        raise RuntimeError("GitHub compare returned a non-object JSON payload.")
+    payload = _github_json(f"compare/{running_commit}...{available_commit}", "GitHub compare")
     raw_commits = payload.get("commits")
     subjects = []
     if isinstance(raw_commits, list):
@@ -138,16 +140,7 @@ BUILD_WORKFLOWS = {".github/workflows/test.yml", ".github/workflows/image.yml", 
 
 
 def github_building_commit(running_commit):
-    headers = {"Accept": "application/vnd.github+json"}
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/actions/runs?branch={MAIN_TAG}&per_page=10"
-    request = Request(url, headers=headers)
-    with urlopen(request, timeout=TIMEOUT) as response:
-        payload = json.loads(response.read())
-    if not isinstance(payload, dict):
-        raise RuntimeError("GitHub Actions runs returned a non-object JSON payload.")
+    payload = _github_json(f"actions/runs?branch={MAIN_TAG}&per_page=10", "GitHub Actions runs")
     runs = payload.get("workflow_runs")
     if not isinstance(runs, list):
         return ""
@@ -247,19 +240,19 @@ class UpdateChecker:
             if main_digest != self.main_digest:
                 self.main_digest = main_digest
                 self._resolve_release(token, tag, main_digest)
-        else:
-            self.main_digest = main_digest
-            try:
-                building_sha = github_building_commit(tag)
-            except (OSError, RuntimeError, TimeoutError, ValueError):
-                building_sha = ""
-            if building_sha:
-                self.building = True
-                if building_sha != self.building_commit or self.release is None:
-                    self.building_commit = building_sha
-                    self.release = self._build_release(tag, building_sha)
-            else:
-                self.building = False
-                self.building_commit = ""
-                self.release = None
-        return self.available
+            return True
+        self.main_digest = main_digest
+        try:
+            building_sha = github_building_commit(tag)
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            building_sha = ""
+        if not building_sha:
+            self.building = False
+            self.building_commit = ""
+            self.release = None
+            return False
+        self.building = True
+        if building_sha != self.building_commit or self.release is None:
+            self.building_commit = building_sha
+            self.release = self._build_release(tag, building_sha)
+        return False

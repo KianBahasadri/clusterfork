@@ -96,11 +96,7 @@ def render_metrics(app):
     _emit_family(lines, "symphony_coordinator_signed_in", "gauge",
                  "Whether the Antigravity coordinator is currently signed in (1) or signed out (0).",
                  [((), int(bool(getattr(coordinator, "account", ""))))])
-    busy = bool(
-        (app.any_busy() or app.any_queued()) if hasattr(app, "any_busy")
-        else (getattr(app, "busy", False) or getattr(app, "messages", False))
-        or (coordinator.any_turn() if hasattr(coordinator, "any_turn") else False)
-    )
+    busy = bool(app.any_busy() or app.any_queued())
     _emit_family(lines, "symphony_coordinator_busy", "gauge",
                  "Whether a coordinator turn or queued coordinator message is active (1) or idle (0).",
                  [((), int(busy))])
@@ -305,25 +301,13 @@ def render_metrics(app):
         _emit_family(lines, "symphony_pvc_bytes_used", "gauge",
                      "Used bytes on the Symphony PVC filesystem.", [((), used_bytes)])
 
+    token_sources = {row["source"] for row in token_rows if row["inp_n"] or row["out_n"] or row["tot_n"]}
+    cost_sources = {row["source"] for row in cost_rows}
     availability = {
-        "coordinator_tokens": bool(runner.rows(
-            """SELECT 1 FROM token_usage
-               WHERE source = 'coordinator'
-                 AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR total_tokens IS NOT NULL)
-               LIMIT 1"""
-        )),
-        "coordinator_cost_usd": bool(runner.rows(
-            "SELECT 1 FROM token_usage WHERE source = 'coordinator' AND cost_usd IS NOT NULL LIMIT 1"
-        )),
-        "worker_tokens": bool(runner.rows(
-            """SELECT 1 FROM token_usage
-               WHERE source = 'worker'
-                 AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR total_tokens IS NOT NULL)
-               LIMIT 1"""
-        )),
-        "worker_cost_usd": bool(runner.rows(
-            "SELECT 1 FROM token_usage WHERE source = 'worker' AND cost_usd IS NOT NULL LIMIT 1"
-        )),
+        "coordinator_tokens": "coordinator" in token_sources,
+        "coordinator_cost_usd": "coordinator" in cost_sources,
+        "worker_tokens": "worker" in token_sources,
+        "worker_cost_usd": "worker" in cost_sources,
         "coordinator_rate_limits": bool(limit_samples),
         "deployments": bool(deploy_counts),
         "pvc_disk": pvc is not None,

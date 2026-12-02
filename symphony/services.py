@@ -195,6 +195,27 @@ def request_json(url, headers, payload=None):
         raise RuntimeError(f"Cannot reach {request.host}: {error.reason}") from None
 
 
+def _connection_nodes(connection, plural):
+    if (not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list)
+            or not all(isinstance(node, dict) for node in connection["nodes"])):
+        raise RuntimeError(f"Linear returned malformed {plural}.")
+    return connection["nodes"]
+
+
+def _next_cursor(connection, singular, seen=None):
+    page = connection.get("pageInfo")
+    if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
+        raise RuntimeError(f"Linear returned malformed {singular} pagination.")
+    if not page["hasNextPage"]:
+        return None
+    cursor = page.get("endCursor")
+    if not cursor or (seen is not None and cursor in seen):
+        raise RuntimeError(f"Linear {singular} pagination did not advance.")
+    if seen is not None:
+        seen.add(cursor)
+    return cursor
+
+
 class Linear:
     def __init__(self, token):
         self.token = token
@@ -270,8 +291,8 @@ class Linear:
                     ]"""
             declaration = ", $done: DateTimeOrDuration!"
             variables["done"] = done_since
-        while True:
-            data = await self.query("""query($ids: [ID!]!, $after: String, $closed: [String!]!""" + declaration + """) {
+        query = (
+            """query($ids: [ID!]!, $after: String, $closed: [String!]!""" + declaration + """) {
                 issues(first: 50, after: $after, filter: {
                     """ + where + """
                 }) {
@@ -286,7 +307,10 @@ class Linear:
                     }
                     pageInfo { endCursor hasNextPage }
                 }
-            }""", ids=ids, after=cursor, closed=sorted(CLOSED_STATES), **variables)
+            }"""
+        )
+        while True:
+            data = await self.query(query, ids=ids, after=cursor, closed=sorted(CLOSED_STATES), **variables)
             batch = data["issues"]
             issues.extend(batch["nodes"])
             page = batch["pageInfo"]
@@ -295,12 +319,15 @@ class Linear:
             cursor = page["endCursor"]
 
     async def issue_history(self, issue_id, connection=None):
-        if connection is None:
-            data = await self.query(HISTORY_QUERY, id=issue_id, after=None)
+        async def fetch_history(after, label):
+            data = await self.query(HISTORY_QUERY, id=issue_id, after=after)
             issue = data.get("issue") if isinstance(data, dict) else None
             if not isinstance(issue, dict):
-                raise RuntimeError(f"Linear issue {issue_id} history is unavailable.")
-            connection = issue.get("history")
+                raise RuntimeError(f"Linear issue {issue_id} {label} is unavailable.")
+            return issue.get("history")
+
+        if connection is None:
+            connection = await fetch_history(None, "history")
         entries = []
         seen = set()
         pages = 0
@@ -322,11 +349,7 @@ class Linear:
                 return {"entries": entries, "complete": False,
                         "error": f"History exceeds {HISTORY_PAGES} pages."}
             pages += 1
-            data = await self.query(HISTORY_QUERY, id=issue_id, after=cursor)
-            issue = data.get("issue") if isinstance(data, dict) else None
-            if not isinstance(issue, dict):
-                raise RuntimeError(f"Linear issue {issue_id} history page is unavailable.")
-            connection = issue.get("history")
+            connection = await fetch_history(cursor, "history page")
 
     async def issue(self, identifier):
         if not ISSUE_ID.fullmatch(identifier):
@@ -365,19 +388,11 @@ class Linear:
             if not isinstance(project, dict):
                 raise ValueError(f"Linear project {project_id} is unavailable.")
             connection = project.get("teams")
-            if (not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list)
-                    or not all(isinstance(team, dict) for team in connection["nodes"])):
-                raise RuntimeError("Linear returned malformed project teams.")
-            teams.extend(connection["nodes"])
-            page = connection.get("pageInfo")
-            if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
-                raise RuntimeError("Linear returned malformed project team pagination.")
-            if not page["hasNextPage"]:
+            teams.extend(_connection_nodes(connection, "project teams"))
+            cursor = _next_cursor(connection, "project team")
+            if cursor is None:
                 return {"id": project.get("id"), "name": project.get("name"),
                         "archivedAt": project.get("archivedAt"), "teams": teams}
-            cursor = page.get("endCursor")
-            if not cursor:
-                raise RuntimeError("Linear project team pagination did not advance.")
 
     async def team_context(self, team_id):
         states = []
@@ -397,18 +412,10 @@ class Linear:
             if not isinstance(team, dict):
                 raise ValueError(f"Linear team {team_id} is unavailable.")
             connection = team.get("states")
-            if (not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list)
-                    or not all(isinstance(state, dict) for state in connection["nodes"])):
-                raise RuntimeError("Linear returned malformed team states.")
-            states.extend(connection["nodes"])
-            page = connection.get("pageInfo")
-            if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
-                raise RuntimeError("Linear returned malformed team state pagination.")
-            if not page["hasNextPage"]:
+            states.extend(_connection_nodes(connection, "team states"))
+            cursor = _next_cursor(connection, "team state")
+            if cursor is None:
                 return {**team, "states": states}
-            cursor = page.get("endCursor")
-            if not cursor:
-                raise RuntimeError("Linear team state pagination did not advance.")
 
     async def team_labels(self, team_id):
         labels = []
@@ -428,24 +435,15 @@ class Linear:
                 }
             }""", team=team_id, after=cursor)
             connection = data.get("issueLabels") if isinstance(data, dict) else None
-            if (not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list)
-                    or not all(isinstance(node, dict) for node in connection["nodes"])):
-                raise RuntimeError("Linear returned malformed labels.")
-            for node in connection["nodes"]:
+            for node in _connection_nodes(connection, "labels"):
                 if node.get("archivedAt"):
                     continue
                 if not isinstance(node.get("id"), str) or not node["id"] or not isinstance(node.get("name"), str):
                     raise RuntimeError("Linear returned malformed labels.")
                 labels.append(node)
-            page = connection.get("pageInfo")
-            if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
-                raise RuntimeError("Linear returned malformed label pagination.")
-            if not page["hasNextPage"]:
+            cursor = _next_cursor(connection, "label", seen)
+            if cursor is None:
                 return labels
-            cursor = page.get("endCursor")
-            if not cursor or cursor in seen:
-                raise RuntimeError("Linear label pagination did not advance.")
-            seen.add(cursor)
             pages += 1
             if pages >= 20:
                 raise RuntimeError("Linear labels exceed 20 pages.")
@@ -672,11 +670,19 @@ async def ci_workflows(repo, base, commit):
     return workflows
 
 
+async def _github_get(path, **params):
+    query = urlencode(params)
+    headers = {
+        "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+        "Accept": "application/vnd.github+json",
+    }
+    return await asyncio.to_thread(request_json, f"https://api.github.com/{path}?{query}", headers)
+
+
 async def ci_runs(repo, commit):
-    query = urlencode({"head_sha": commit, "branch": "main", "event": "push", "per_page": 100})
-    response = await asyncio.to_thread(
-        request_json, f"https://api.github.com/repos/{repo}/actions/runs?{query}",
-        {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"},
+    response = await _github_get(
+        f"repos/{repo}/actions/runs",
+        head_sha=commit, branch="main", event="push", per_page=100,
     )
     return response["workflow_runs"]
 
@@ -684,21 +690,18 @@ async def ci_runs(repo, commit):
 async def ci_jobs(repo, run_id, attempt):
     jobs = []
     for page in range(1, 6):
-        query = urlencode({"per_page": 100, "page": page})
-        response = await asyncio.to_thread(
-            request_json,
-            f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?{query}",
-            {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"},
+        response = await _github_get(
+            f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+            per_page=100, page=page,
         )
         batch = response.get("jobs")
         if not isinstance(batch, list):
             raise RuntimeError("GitHub returned a malformed job list.")
         jobs.extend(batch)
         total = response.get("total_count")
-        if isinstance(total, int) and len(jobs) >= total:
+        if isinstance(total, int):
+            if len(jobs) >= total:
+                return jobs
+        elif len(batch) < 100:
             return jobs
-        if not isinstance(total, int) and len(batch) < 100:
-            return jobs
-        if page == 5:
-            raise RuntimeError("GitHub job list exceeds the 500-job recording limit.")
-    return jobs
+    raise RuntimeError("GitHub job list exceeds the 500-job recording limit.")
