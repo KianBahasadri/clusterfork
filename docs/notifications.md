@@ -28,7 +28,11 @@ replaces its entry.
 
 ## Event gates
 
-- Antigravity requires `fullyIdle: true`, excluding tool/subagent yields; project
+- Antigravity requires `fullyIdle: true`, excluding tool/subagent yields, and
+  suppresses orchestrated child/subagent/workflow conversations (via hook
+  payload metadata or a bounded loopback `ConversationService/GetConversation`
+  check when `ANTIGRAVITY_LS_ADDRESS` is set, verifying no
+  `parentConversationId` and `rootConversationId == conversationId`); project
   comes from `workspacePaths[0]` because hooks run in the config directory.
 - Grok rejects explicit reasons other than `end_turn`, including shutdown.
   Empty/malformed payloads or a missing reason remain accepted.
