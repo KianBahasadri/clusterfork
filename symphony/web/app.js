@@ -14,8 +14,6 @@ let queueCollapsed = false;
 const messages = byId("messages");
 const queuedMessagesEl = byId("queued-messages");
 const pendingPlanActionsEl = byId("pending-plan-actions");
-const adhocPreviewsEl = byId("adhoc-previews");
-let renderedAdhocPreviewsKey = "";
 const chatLog = byId("chat-log");
 const composer = byId("composer");
 const messageField = byId("message");
@@ -1732,8 +1730,7 @@ function postPreviewAction(issue, revision, action, feedback) {
 }
 
 function confirmPreviewDiscard(issue) {
-  const branches = /^ADHOC-\d+$/.test(issue) ? "preview and parked branches" : "preview branch";
-  return window.confirm(`Discard the preview for ${issue}? This deletes its recording and ${branches}.`);
+  return window.confirm(`Discard the preview for ${issue}? This deletes its recording and preview branch.`);
 }
 
 function previewCard(issue, revision, refresh = wakePoll) {
@@ -1791,61 +1788,13 @@ function previewCard(issue, revision, refresh = wakePoll) {
 }
 
 function syncChatPreviews() {
-  const ready = new Map();
   for (const box of messages.querySelectorAll?.(".message-preview") || []) {
     const {issue, revision} = box.dataset;
     const active = tasks.some((task) => task.issue === issue && task.phase === "preview"
       && task.preview_revision === revision);
     if (active && !box.firstChild) box.append(previewCard(issue, revision));
     else if (!active && box.firstChild) box.replaceChildren();
-    if (active) ready.set(issue, box);
   }
-  renderAdhocPreviews(ready);
-}
-
-function renderAdhocPreviews(ready) {
-  if (!adhocPreviewsEl) return;
-  const previews = tasks.filter((task) => selectedRepo && task.repo === selectedRepo && task.preview
-    && /^ADHOC-\d+$/.test(task.issue) && (task.phase === "parked" || ready.has(task.issue)));
-  const key = JSON.stringify(previews.map(({issue, phase, preview_revision, title}) => [issue, phase, preview_revision, title]));
-  if (key === renderedAdhocPreviewsKey) return;
-  renderedAdhocPreviewsKey = key;
-  adhocPreviewsEl.hidden = !previews.length;
-  adhocPreviewsEl.replaceChildren(...previews.map(({issue, phase, preview_revision: revision, title}) => {
-    const row = element("div", "", "adhoc-preview");
-    const label = `${issue} · ${title}`;
-    row.append(element("span", label));
-    if (phase === "preview") {
-      const open = element("button", "Open preview");
-      open.type = "button";
-      open.addEventListener("click", () => {
-        const card = ready.get(issue);
-        const session = card.closest(".session-collapse");
-        if (session) session.open = true;
-        card.focus({preventScroll: true});
-        chatLog.scrollTop += card.getBoundingClientRect().top - chatLog.getBoundingClientRect().top - 12;
-      });
-      row.append(open);
-    } else {
-      const discard = element("button", "Discard preview", "button-danger");
-      discard.type = "button";
-      const status = element("p", "", "muted walkthrough-status");
-      status.setAttribute("role", "status");
-      discard.addEventListener("click", async () => {
-        if (!confirmPreviewDiscard(issue)) return;
-        discard.disabled = true;
-        try {
-          await postPreviewAction(issue, revision, "discard");
-          wakePoll();
-        } catch (error) {
-          status.textContent = error.message;
-          discard.disabled = false;
-        }
-      });
-      row.append(discard, status);
-    }
-    return row;
-  }));
 }
 
 async function proposePlan(issue, button) {
@@ -2380,7 +2329,6 @@ function resetChatView(repo) {
   clearDiagramPanel(false);
   messages.replaceChildren();
   renderKubectlApprovals([]);
-  renderAdhocPreviews(new Map());
   queuedMessagesEl?.replaceChildren?.();
   if (pendingPlanActionsEl) {
     pendingPlanActionsEl.replaceChildren?.();
@@ -4549,8 +4497,8 @@ repos.addEventListener("keydown", (event) => {
   tabs[index].focus({preventScroll: true});
 });
 const commands = [
-  ["/run ", "Queue an ad-hoc Flash worker task"],
-  ["/preview ", "Queue a walkthrough for review before merging"],
+  ["/run ", "Create a Linear Todo issue and queue a Flash worker"],
+  ["/preview ", "Create a Linear Todo issue with Preview walkthrough"],
   ["/stats", "Show Flash vs. Hydrogen escalation stats"],
   ["/model ", "Choose the Antigravity model"],
   ["/new", "Start a fresh session for this repository"],

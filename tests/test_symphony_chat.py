@@ -269,23 +269,16 @@ class ChatBrowserTests(unittest.TestCase):
         self.page.get_by_role("tab", name="Issue").wait_for()
         self.assertEqual(self.page.get_by_role("tab", name="Issue").get_attribute("aria-selected"), "true")
 
-    def test_preview_actions_reach_collapsed_adhoc_preview_and_confirm_discard(self):
+    def test_chat_preview_card_confirms_discard_and_omits_adhoc_region(self):
         self.page.set_default_timeout(5000)
         self.page.evaluate("""() => {
           selectedRepo = "owner/project";
           insertMessage({id: 12, role: "worker", text: "Preview ready", meta: {
-            kind: "preview", issue: "ADHOC-1", revision: "reviewed",
-          }});
-          insertMessage({id: 13, role: "system", text: "Coordinator session reset", meta: {
-            kind: "new_session", reason: "tools_updated",
+            kind: "preview", issue: "KIAN-1227", revision: "reviewed",
           }});
           tasks = [
-            {issue: "ADHOC-1", title: "Widen the menu", repo: selectedRepo, phase: "preview",
+            {issue: "KIAN-1227", title: "Widen the menu", repo: selectedRepo, phase: "preview",
               preview: 1, preview_revision: "reviewed"},
-            {issue: "ADHOC-2", title: "Move the toolbar", repo: selectedRepo, phase: "parked",
-              preview: 1, preview_revision: ""},
-            {issue: "ADHOC-3", title: "Other project", repo: "owner/other", phase: "parked",
-              preview: 1, preview_revision: "old"},
           ];
           window.previewRequests = [];
           window.fetch = async (path, options) => {
@@ -298,24 +291,22 @@ class ChatBrowserTests(unittest.TestCase):
           };
           syncChatPreviews();
         }""")
-        region = self.page.get_by_role("region", name="Ad hoc previews")
-        self.assertNotIn("ADHOC-3", region.inner_text())
+        self.assertEqual(self.page.locator("#adhoc-previews").count(), 0)
         walkthrough = self.page.locator(".message-preview")
-        self.assertFalse(walkthrough.locator("video").is_visible())
-        region.get_by_role("button", name="Open preview").click()
         self.assertTrue(walkthrough.locator("video").is_visible())
-        self.assertTrue(walkthrough.evaluate("node => document.activeElement === node"))
 
         discard = walkthrough.get_by_role("button", name="Discard", exact=True)
         self.assertIn("button-danger", discard.get_attribute("class"))
-        self.page.once("dialog", lambda dialog: dialog.dismiss())
+        prompts = []
+        self.page.once("dialog", lambda dialog: (prompts.append(dialog.message), dialog.dismiss()))
         discard.click()
         self.assertEqual(self.page.evaluate("window.previewRequests"), [])
+        self.assertEqual(prompts, ["Discard the preview for KIAN-1227? This deletes its recording and preview branch."])
         self.page.once("dialog", lambda dialog: dialog.accept())
-        region.get_by_role("button", name="Discard preview").click()
-        region.get_by_role("button", name="Discard preview").wait_for(state="hidden")
+        discard.click()
+        walkthrough.locator("video").wait_for(state="hidden")
         self.assertEqual(self.page.evaluate("window.previewRequests"), [
-            {"issue": "ADHOC-2", "revision": "", "action": "discard"},
+            {"issue": "KIAN-1227", "revision": "reviewed", "action": "discard"},
         ])
 
     def hold_chat_requests(self):

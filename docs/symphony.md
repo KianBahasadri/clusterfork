@@ -60,7 +60,7 @@ same browser. Narrow screens stack the same panes.
 Tasks enter the worker queue with unlimited concurrent coordinators (across
 repositories) and unlimited concurrent workers across repositories—strictly
 sequential (one active worker at a time) per repository, each in its own Git
-worktree with publication auto-rebase—through three doors:
+worktree with publication auto-rebase—through one unified Linear issue pipeline:
 
 1. **Linear `Todo` (zero-ceremony auto-queue):** Any unblocked Linear issue in
    `Todo` is automatically queued (`sync_todo_issues`) and dispatched to a Flash
@@ -71,13 +71,16 @@ worktree with publication auto-rebase—through three doors:
    an unstarted issue out of `Todo` removes it from the queue; reopening a
    `Done` issue into `Todo` re-queues it. Completed, Canceled, and Duplicate
    remain terminal states across issue lists and state transitions.
-2. **Ad-hoc via Antigravity chat (`enqueue_task`):** Ask the coordinator to
-   discuss tradeoffs, verify files, or kick off ad-hoc work; it calls
-   `enqueue_task(repo, prompt, title)` over MCP to queue an `ADHOC-N` task
-   directly onto the repository's Flash queue without requiring a Linear issue.
-3. **Direct `/run <prompt>` and `/preview <prompt>` slash commands:** Queue an
-   `ADHOC-N` task on the active repository's Flash queue with `0` Antigravity
-   tokens. `/preview` waits for walkthrough review before merging.
+2. **Immediate tasks via Antigravity chat (`create_issue` with `state="Todo"`):**
+   Ask the coordinator to discuss tradeoffs, verify files, or kick off immediate
+   work; it calls `create_issue(..., state="Todo")` over MCP (passing
+   `labels=["Preview"]` when a walkthrough is requested), which creates the
+   Linear issue and queues it onto the repository's Flash worker immediately.
+3. **Direct `/run <prompt>` and `/preview <prompt>` slash commands:** Instantly
+   create a Linear `Todo` issue in the active project (Normal priority, lowest
+   positive estimate on the team's scale; `/preview` also applies the `Preview`
+   label) and queue it on the Flash worker with `0` Antigravity tokens so every
+   task appears as a normal Queue card.
 
 For work that genuinely spans repositories or belongs in the Backlog, use
 `create_issue` to create one issue per repository and link them with
@@ -89,8 +92,9 @@ Optional `project_id` selects among several projects mapped to the repository,
 while `parent_id`, `blocked_by`, and `labels` reuse existing issues and labels.
 It rejects unmapped or archived projects, ambiguous teams, labels, or states,
 invalid metadata, and related issues outside enrolled projects. Creation
-defaults to `Backlog` and never dispatches a worker, but creating explicitly in
-`Todo` queues the issue on the next refresh. If
+defaults to `Backlog` and never dispatches a worker, while creating explicitly in
+`Todo` queues the issue immediately (when blocking links succeed) and refreshes
+the board. If
 blocking links partly fail, the created issue's ID, identifier, and URL are
 still returned with the failed links; reconcile them in Linear instead of
 recreating the issue.
@@ -188,7 +192,7 @@ literal bearer header from `$LINEAR_API_KEY` and is removed when the key is
 unset. The bridge forwards Antigravity tool calls to loopback
 `POST http://127.0.0.1:8080/internal/tool` authenticated by a per-process bearer
 token (`SYMPHONY_INTERNAL_TOKEN`). Exposed `symphony` MCP tools are
-`enqueue_task`, `list_repos`, `set_plan`, `worker_status`, `retry_task`,
+`list_repos`, `set_plan`, `worker_status`, `retry_task`,
 `request_preview_changes`, `create_issue`, `set_issue_state`, `list_repo_buttons`,
 `set_repo_button`, `delete_repo_button`, `render_diagram`, and `kubectl`.
 The coordinator uses `linear` for reading and searching issues, projects,
@@ -387,7 +391,7 @@ shorter than four characters are excluded from masking.
 
 ## 2-tier workers, auto-escalation, and shipping
 
-1. **Tier 1 (Flash):** Queued Linear `Todo` and `ADHOC-N` tasks default to
+1. **Tier 1 (Flash):** Queued Linear `Todo` tasks default to
    OpenCode Go (`opencode-go/deepseek-v4.1-flash#max`) in a fresh Git worktree
    reset to `origin/main`. Both worker tiers have 30 minutes by default,
    45 minutes for 3-point issues, and 60 minutes for issues estimated at
@@ -421,7 +425,7 @@ shorter than four characters are excluded from masking.
    auto-rebases onto `origin/main` and re-runs optional `checks.sh` before
    pushing directly to `main`. It then waits for the exact revision's matching
    push-triggered GitHub Actions workflows (or finishes immediately if none
-   match), marks Linear `Done` (skipped for `ADHOC-N`), and cleans up the
+   match), marks Linear `Done`, and cleans up the
    worktree.
 4. **Non-blocking `parked` branches:** If both tiers fail, auto-rebase hits a
    merge conflict, git push fails, or CI fails, Symphony pushes any unpushed WIP
@@ -465,7 +469,7 @@ issue. If the label arrives during a run, Symphony records a walkthrough of
 the verified worktree before publishing a preview. It checks Linear again
 just before a direct push. To use a pasted screenshot, ask the coordinator
 to make the change and show you a walkthrough before merging. The coordinator
-can pass `preview: true` to `enqueue_task`. Symphony runs targeted `checks.sh`
+creates a `Todo` issue with `labels=["Preview"]` via `create_issue`. Symphony runs targeted `checks.sh`
 with a 60-second timeout when present and asks the worker to record a 5–15 second
 headless Playwright WebM against local files, fixtures, or a loopback-only
 server. Projects without a locally runnable or mockable UI park with an
@@ -477,8 +481,7 @@ Each successful round pushes one commit with GitHub Actions' `[skip ci]` marker
 to `symphony/preview-<id>`, removes its worktree, and waits in `preview`. The
 repository lock is free, and the preview survives restarts without holding
 up auto-updates. Watch in chat or use **Open preview** on the issue card to jump
-to the walkthrough in the issue modal's Execution tab. Ad hoc previews have an
-**Open preview** shortcut above the composer that also opens collapsed sessions.
+to the walkthrough in the issue modal's Execution tab.
 **Request changes** queues a fresh worker turn and checks that the remote
 preview branch still matches the reviewed revision before starting. The new
 walkthrough replaces the previous recording. You can also give the coordinator

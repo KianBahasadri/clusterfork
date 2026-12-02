@@ -115,7 +115,7 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         finished = asyncio.Event()
 
-        async def handle(*_args):
+        async def handle(*_args, **_kwargs):
             finished.set()
 
         with patch.object(self.app, "handle", side_effect=handle) as mocked, \
@@ -124,7 +124,7 @@ class IdleEndpointTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.wait_for(finished.wait(), 2)
                 self.assertTrue(await self.app.idle())
-                mocked.assert_awaited_once_with("", "Existing queued message", "Existing queued message", [])
+                mocked.assert_awaited_once_with("", "Existing queued message", "Existing queued message", [], project="")
                 dispatch.assert_not_called()
             finally:
                 pump.cancel()

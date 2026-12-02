@@ -32,7 +32,7 @@ from .metrics import render_metrics
 from .preview import TASK_ID_RE, byte_range, open_video
 from .runner import (
     BusyError, DISPATCH_TIER_PREFIX, LAST_STOP_OUTCOME_KEY, PREVIEW_CLOSE_PHASES, Runner, STOPPED_PHASES,
-    is_linear_task, open_blockers, rules_state, shared_agents,
+    open_blockers, rules_state, shared_agents,
 )
 from .services import (
     CLOSED_STATES, ISSUE_ID, CreatedIssueError, Linear, estimate_scale, has_preview_label, proposed_plan, with_plan,
@@ -405,7 +405,7 @@ class Symphony:
                     OR (phase='queued' AND preview=1 AND attempts>0)""",
                 PREVIEW_CLOSE_PHASES,
             )
-            if is_linear_task(row) and row["issue"] not in snapshot_issues
+            if row["issue"] not in snapshot_issues
         ]
         closed_issues = set()
         for row in stopped:
@@ -530,8 +530,32 @@ class Symphony:
         return path.read_bytes(), content_type
 
     async def create_issue(self, args):
-        required = {"repo", "title", "description", "priority", "estimate"}
-        optional = {"project_id", "parent_id", "blocked_by", "labels", "state"}
+        return await self._create_issue(args)
+
+    async def create_and_queue_task(self, repo, prompt, *, preview=False, project_id=""):
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt or len(clean_prompt) > ISSUE_DESCRIPTION_LIMIT:
+            raise ValueError("The task prompt must contain between 1 and "
+                             f"{ISSUE_DESCRIPTION_LIMIT:,} characters.")
+        title = clean_prompt.splitlines()[0].strip()[:ISSUE_TITLE_LIMIT]
+        args = {
+            "repo": repo,
+            "title": title,
+            "description": clean_prompt,
+            "priority": 3,
+            "state": "Todo",
+        }
+        if project_id:
+            args["project_id"] = project_id
+        if preview:
+            args["labels"] = ["Preview"]
+        return await self._create_issue(args, default_estimate=True)
+
+    async def _create_issue(self, args, *, default_estimate=False):
+        required = {"repo", "title", "description", "priority"}
+        if not default_estimate:
+            required.add("estimate")
+        optional = {"estimate", "project_id", "parent_id", "blocked_by", "labels", "state"}
         if not isinstance(args, dict) or not required <= set(args) <= required | optional:
             raise ValueError("Invalid create_issue arguments.")
         for key in ("repo", "title", "description"):
@@ -550,8 +574,8 @@ class Symphony:
         priority = args["priority"]
         if isinstance(priority, bool) or not isinstance(priority, int) or not 1 <= priority <= 4:
             raise ValueError("The priority must be an integer from 1 to 4.")
-        estimate = args["estimate"]
-        if isinstance(estimate, bool) or not isinstance(estimate, int):
+        estimate = args.get("estimate")
+        if estimate is not None and (isinstance(estimate, bool) or not isinstance(estimate, int)):
             raise ValueError("The estimate must be an integer from the target team's scale.")
         state_name = args.get("state", "Backlog")
         if not isinstance(state_name, str) or not state_name.strip():
@@ -611,6 +635,8 @@ class Symphony:
             raise ValueError(f"Linear team {team.get('name') or teams[0]['name']} is archived.")
 
         scale = estimate_scale(team)
+        if estimate is None and default_estimate:
+            estimate = next((value for value in scale if value > 0), scale[0])
         if estimate not in scale:
             options = ", ".join(str(value) for value in scale)
             raise ValueError(f"The estimate must be one of {options} for the "
@@ -654,6 +680,11 @@ class Symphony:
                                         "error": str(error) or "Blocking link failed."})
             else:
                 links["succeeded"].append(identifier)
+        if not links["failed"] and state["name"] == "Todo" and state.get("type") == "unstarted":
+            self.runner.enqueue_linear(
+                issue["identifier"], project["id"], repo, title, description,
+                priority=priority, estimate=estimate, preview="Preview" in labels,
+            )
         self.request_issue_refresh()
         actual_state = (issue.get("state") or {}).get("name") or state["name"]
         message = f"Created {issue['identifier']} in {actual_state} for {repo}."
@@ -673,15 +704,6 @@ class Symphony:
             return await self.coordinator.request_kubectl(args, turn_id)
         if name == "create_issue":
             return await self.create_issue(args)
-        if name == "enqueue_task":
-            if (not isinstance(args, dict) or not {"repo", "prompt"} <= set(args) <= set(TOOL_SPECS[name][1])
-                    or not isinstance(args.get("preview", False), bool)):
-                raise ValueError("Invalid enqueue_task arguments.")
-            repo = str(args["repo"]).strip().lower().removesuffix(".git")
-            if repo not in await self.refresh_projects():
-                raise ValueError(f"Unknown repository {repo}.")
-            return self.runner.enqueue_adhoc(repo, str(args["prompt"]), str(args.get("title") or ""),
-                                             preview=args.get("preview", False))
         keys = set(TOOL_SPECS[name][1])
         required = keys - {"batch_issues", "dispatch_target", "preview", "tier", "direction"}
         if (not isinstance(args, dict) or not required <= set(args) <= keys
@@ -1538,6 +1560,7 @@ class Symphony:
             queue.append({
                 "id": queued_id,
                 "repo": repo,
+                "project": project,
                 "text": text,
                 "message": message,
                 "images": attachments,
@@ -1559,6 +1582,7 @@ class Symphony:
         queue.append({
             "id": None,
             "repo": repo,
+            "project": project,
             "text": text,
             "message": message,
             "images": attachments,
@@ -1699,7 +1723,7 @@ class Symphony:
             for _, execution_id in open_turns:
                 self.runner.close_execution(execution_id, ended=ended, detail=detail)
 
-    async def handle(self, repo, text, message, attachments=()):
+    async def handle(self, repo, text, message, attachments=(), project=""):
         command, _, argument = text.partition(" ")
         if attachments and command.startswith("/"):
             raise ValueError("Images cannot be sent with slash commands.")
@@ -1707,13 +1731,12 @@ class Symphony:
             await self.start_antigravity_login()
         elif command in {"/run", "/preview"}:
             if not repo:
-                raise ValueError("Select a project before running an ad-hoc task.")
+                raise ValueError("Select a project before running a task.")
             if not argument.strip():
                 raise ValueError(f"Enter a task after {command}.")
-            if command == "/preview":
-                self.runner.enqueue_adhoc(repo, argument.strip(), preview=True)
-            else:
-                self.runner.enqueue_adhoc(repo, argument.strip())
+            await self.create_and_queue_task(
+                repo, argument.strip(), preview=(command == "/preview"), project_id=project,
+            )
         elif command == "/stats":
             self.runner.chat("system", self.runner.stats(), repo=repo)
         elif command == "/new":
@@ -1784,7 +1807,8 @@ class Symphony:
                     if entry.get("issue"):
                         await self.respond(repo, entry["text"], (entry["issue"],))
                     else:
-                        await self.handle(entry["repo"], entry["text"], entry["message"], entry["images"])
+                        await self.handle(entry["repo"], entry["text"], entry["message"],
+                                          entry["images"], project=entry.get("project") or "")
                 except (ValueError, RuntimeError, OSError, TimeoutError) as error:
                     if is_usage_error(error):
                         posted = self.coordinator.record_usage_error(str(error), repo=entry["repo"])

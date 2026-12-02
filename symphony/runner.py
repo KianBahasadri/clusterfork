@@ -468,10 +468,6 @@ def serialize_repo_env(entries):
     return values, text
 
 
-def is_linear_task(row):
-    return bool(row.get("project")) and bool(ISSUE_ID.fullmatch(row.get("issue") or ""))
-
-
 def open_blockers(live):
     """Return sorted identifiers of open Linear blockers."""
     inverse = (live or {}).get("inverseRelations")
@@ -1561,32 +1557,38 @@ class Runner:
                 register_secrets(values.values())
                 return values
 
-    def enqueue_adhoc(self, repo, prompt, title="", *, preview=False):
+    def enqueue_linear(self, issue, project, repo, title, plan, *, priority=3, estimate=None, preview=False):
+        clean_issue = (issue or "").strip().upper()
+        clean_project = (project or "").strip()
         clean_repo = (repo or "").strip().lower()
-        clean_prompt = (prompt or "").strip()
-        if not clean_repo:
-            raise ValueError("Repository is required.")
-        if not clean_prompt or len(clean_prompt) > 24000:
-            raise ValueError("Task prompt must contain between 1 and 24,000 characters.")
-        clean_title = (title or clean_prompt.splitlines()[0]).strip()[:120]
+        clean_plan = (plan or "").strip()
+        if not ISSUE_ID.fullmatch(clean_issue):
+            raise ValueError("Use an uppercase Linear issue identifier.")
+        if not clean_project or not clean_repo:
+            raise ValueError("Linear project and repository are required.")
+        if not clean_plan:
+            raise ValueError("Task description is required.")
+        clean_title = (title or clean_plan.splitlines()[0]).strip()[:255]
+        now = time.time()
         with self.db:
-            existing = [
-                int(row["issue"].split("-", 1)[1])
-                for row in self.db.execute("SELECT issue FROM tasks WHERE issue LIKE 'ADHOC-%'")
-                if row["issue"].split("-", 1)[1].isdigit()
-            ]
-            task_id = f"ADHOC-{(max(existing) + 1) if existing else 1}"
             self.db.execute(
-                """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, updated, preview)
-                   VALUES (?,?,?,?,?,'queued',2,?,?)""",
-                (task_id, "", clean_repo, clean_title, clean_prompt, time.time(), preview),
+                """INSERT INTO tasks(issue, project, repo, title, plan, phase, priority, estimate, preview, updated)
+                   VALUES (?,?,?,?,?,'queued',?,?,?,?)
+                   ON CONFLICT(issue) DO UPDATE SET
+                       project=excluded.project, repo=excluded.repo, title=excluded.title,
+                       plan=excluded.plan, phase='queued', tier='', escalated=0, trigger='',
+                       branch='', detail=NULL, preview=excluded.preview, preview_revision='',
+                       preview_feedback=NULL, priority=excluded.priority, estimate=excluded.estimate,
+                       updated=excluded.updated""",
+                (clean_issue, clean_project, clean_repo, clean_title, clean_plan,
+                 priority, estimate, bool(preview), now),
             )
             self.db.execute(
                 "INSERT INTO chat(role,text,repo) VALUES ('worker',?,?)",
-                (f"{task_id} · Queued for Flash worker: {clean_title}", clean_repo),
+                (f"{clean_issue} · Queued for Flash worker: {clean_title}", clean_repo),
             )
         self.wake.set()
-        return {"issue": task_id, "repo": clean_repo, "title": clean_title, "phase": "queued"}
+        return {"issue": clean_issue, "repo": clean_repo, "title": clean_title, "phase": "queued"}
 
     def clear_closed_tasks(self, closed_issues):
         """Retire stopped tasks whose Linear issues are closed without posting chat."""
@@ -1602,7 +1604,7 @@ class Runner:
                 PREVIEW_CLOSE_PHASES,
             )
             for row in rows:
-                if row["issue"] not in closed_issues or not is_linear_task(row):
+                if row["issue"] not in closed_issues:
                     continue
                 if row["preview"]:
                     self.db.execute("UPDATE tasks SET phase='preview_cleanup', detail=?, updated=? WHERE issue=?",
@@ -1714,11 +1716,9 @@ class Runner:
 
     def preview_action(self, issue, revision, action, feedback=None):
         if not isinstance(issue, str) or not TASK_ID_RE.fullmatch(issue):
-            raise ValueError("Enter a valid task ID.")
+            raise ValueError("Enter a valid Linear issue ID.")
         row = self.task(issue)
-        discard_parked = action == "discard" and row["phase"] == "parked" and not is_linear_task(row)
-        if (not row["preview"] or revision != row["preview_revision"]
-                or (row["phase"] != "preview" and not discard_parked)):
+        if not row["preview"] or revision != row["preview_revision"] or row["phase"] != "preview":
             raise BusyError("This preview changed. Open the latest preview and try again.")
         if action == "feedback":
             if not isinstance(feedback, str) or not 0 < len(feedback.strip()) <= PREVIEW_FEEDBACK_LIMIT:
@@ -1741,7 +1741,7 @@ class Runner:
     def retry(self, issue, tier="tier1", direction=""):
         task_id = (issue or "").strip().upper()
         if not TASK_ID_RE.fullmatch(task_id):
-            raise ValueError("Enter a valid task ID (e.g. KIAN-123 or ADHOC-1).")
+            raise ValueError("Enter a valid Linear issue ID (e.g. KIAN-123).")
         if tier not in {"tier1", "tier2"} or len(direction.strip()) > 12_000:
             raise ValueError("Choose tier1 or tier2 and supply at most 12,000 characters of direction.")
         row = self.task(task_id)
@@ -1803,45 +1803,44 @@ class Runner:
             title = row["title"]
             preview = row["preview"]
             estimate = row["estimate"]
-            if is_linear_task(row):
+            try:
+                live = await self.linear.issue(issue)
+            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                self.change(issue, detail=f"Could not read Linear: {error}")
+                continue
+            live_state = live.get("state") or {}
+            todo = live_state.get("name") == "Todo" and live_state.get("type") == "unstarted"
+            started = row["attempts"] > 0 and live_state.get("type") == "started"
+            closed = live_state.get("type") in CLOSED_STATES
+            same_project = (live.get("project") or {}).get("id") == row["project"]
+            if follow_up and preview and closed:
+                self.change(issue, phase="preview_cleanup", detail=CLOSED_IN_LINEAR_DETAIL, supersede=True)
+                continue
+            if not follow_up and (not same_project or not (todo or started)):
+                with self.db:
+                    self.drop_queued_linear_task(row, closed=closed)
+                continue
+            blockers = open_blockers(live)
+            if blockers:
+                waiting = f"Waiting on blockers: {', '.join(blockers)}"
+                if row.get("detail") != waiting:
+                    self.change(issue, detail=waiting, notify=False)
+                continue
+            if repo in claimed_repos or self._repo_busy(repo):
+                continue
+            if not follow_up:
+                desc = (live.get("description") or "").strip()
+                title = (live.get("title") or title).strip()
+                full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
+                preview = bool(row["preview_revision"] or (row["attempts"] and row["preview"])) or has_preview_label(live)
+            estimate = live.get("estimate", estimate)
+            if not follow_up and todo:
                 try:
-                    live = await self.linear.issue(issue)
+                    await self.linear.set_state(issue, "In Progress", "started")
+                    self.request_issue_refresh()
                 except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                    self.change(issue, detail=f"Could not read Linear: {error}")
+                    self.change(issue, detail=f"Could not move {issue} to In Progress: {error}")
                     continue
-                live_state = live.get("state") or {}
-                todo = live_state.get("name") == "Todo" and live_state.get("type") == "unstarted"
-                started = row["attempts"] > 0 and live_state.get("type") == "started"
-                closed = live_state.get("type") in CLOSED_STATES
-                same_project = (live.get("project") or {}).get("id") == row["project"]
-                if follow_up and preview and closed:
-                    self.change(issue, phase="preview_cleanup", detail=CLOSED_IN_LINEAR_DETAIL, supersede=True)
-                    continue
-                if not follow_up and (not same_project or not (todo or started)):
-                    with self.db:
-                        self.drop_queued_linear_task(row, closed=closed)
-                    continue
-                blockers = open_blockers(live)
-                if blockers:
-                    waiting = f"Waiting on blockers: {', '.join(blockers)}"
-                    if row.get("detail") != waiting:
-                        self.change(issue, detail=waiting, notify=False)
-                    continue
-                if repo in claimed_repos or self._repo_busy(repo):
-                    continue
-                if not follow_up:
-                    desc = (live.get("description") or "").strip()
-                    title = (live.get("title") or title).strip()
-                    full_plan = proposed_plan(desc) or f"{title}\n\n{desc}".strip()
-                    preview = bool(row["preview_revision"] or (row["attempts"] and row["preview"])) or has_preview_label(live)
-                estimate = live.get("estimate", estimate)
-                if not follow_up and todo:
-                    try:
-                        await self.linear.set_state(issue, "In Progress", "started")
-                        self.request_issue_refresh()
-                    except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                        self.change(issue, detail=f"Could not move {issue} to In Progress: {error}")
-                        continue
             async with self.config_lock:
                 current = self.rows("SELECT phase, attempts FROM tasks WHERE issue=?", (issue,))
                 if (not current or current[0]["phase"] != row["phase"]
@@ -2275,8 +2274,7 @@ class Runner:
                     meta={"kind": "preview", "issue": issue, "revision": revision},
                     pid=None, detail=None, preview_feedback=None, supersede=True)
         prune_videos(self.directory)
-        if is_linear_task(row):
-            self.request_issue_refresh()
+        self.request_issue_refresh()
 
     async def publish_approved_preview(self, issue):
         row = self.task(issue)
@@ -2337,8 +2335,7 @@ class Runner:
         row = self.task(issue)
         try:
             async with asyncio.timeout(180):
-                kinds = ("preview",) if is_linear_task(row) else ("preview", "parked")
-                await self.delete_task_branches(row, *kinds)
+                await self.delete_task_branches(row, "preview")
                 await self.cleanup(issue)
                 for name in (VIDEO_NAME, PENDING_VIDEO):
                     (self.artifacts(issue) / name).unlink(missing_ok=True)
@@ -2417,7 +2414,7 @@ class Runner:
                     cwd, "commit-tree", tree, "-p", base, "-m", f"{issue} {row['title']}",
                 )
                 workflows = await ci_workflows(cwd, base, revision)
-                if not approved_preview and is_linear_task(row):
+                if not approved_preview:
                     live = await self.linear.issue(issue)
                     if self.task(issue)["preview"] or has_preview_label(live):
                         self.change(issue, preview=1, event="Preview label added. Recording the verified changes.")
@@ -2581,16 +2578,15 @@ class Runner:
                 self.close_open_execution(issue)
                 self.change(issue, phase="finish_failed", detail=detail, event=detail, supersede=True)
                 return
-        if is_linear_task(row):
-            try:
-                await self.linear.set_state(issue, "Done", "completed")
-                self.request_issue_refresh()
-            except (RuntimeError, ValueError) as error:
-                detail = f"Publication verified. Cannot mark Linear Done: {error}"
-                self.close_open_execution(issue)
-                self.record_execution(issue, "failure", started=time.time(), ended=time.time(), detail=detail)
-                self.change(issue, phase="finish_failed", detail=detail, event=detail, supersede=True)
-                return
+        try:
+            await self.linear.set_state(issue, "Done", "completed")
+            self.request_issue_refresh()
+        except (RuntimeError, ValueError) as error:
+            detail = f"Publication verified. Cannot mark Linear Done: {error}"
+            self.close_open_execution(issue)
+            self.record_execution(issue, "failure", started=time.time(), ended=time.time(), detail=detail)
+            self.change(issue, phase="finish_failed", detail=detail, event=detail, supersede=True)
+            return
         tier_label = "Hydrogen" if row.get("escalated") else "Flash"
         detail = f"Done ({tier_label})."
         try:
