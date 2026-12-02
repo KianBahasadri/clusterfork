@@ -353,14 +353,12 @@ class NotifierTests(NotifyFixture):
         self.assertEqual(self.curl_stdin.read_text(), "")
 
     def test_antigravity_silences_subagents_and_orchestrated_workflow_children(self):
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        import threading
-
         project = self.root / "secret-project"
         project.mkdir()
 
-        # Direct payload metadata silences subagents and child conversations without HTTP.
+        # Direct payload metadata and USER_CANCELED silence without reading transcripts.
         for extra in (
+            {"terminationReason": "USER_CANCELED"},
             {"isSubagent": True, "conversationId": "conv-sub"},
             {"conversationId": "conv-sub", "parentConversationId": "conv-root"},
             {"conversationId": "conv-wf", "rootConversationId": "conv-root"},
@@ -373,67 +371,100 @@ class NotifierTests(NotifyFixture):
             self.assertEqual(res.returncode, 0, extra)
             self.assertFalse(self.mpv_log.exists(), extra)
 
-        # Local ConversationService metadata silences workflow/subagent children and allows root.
-        records = {
-            "conv-workflow": {"id": "conv-workflow", "metadata": {"rootConversationId": "conv-root"}},
-            "conv-subagent": {"id": "conv-subagent", "metadata": {"parentConversationId": "conv-root", "rootConversationId": "conv-root"}},
-            "conv-root": {"id": "conv-root", "metadata": {"rootConversationId": "conv-root"}},
-        }
-        seen = []
+        # Subagent transcript starts with SYSTEM_MESSAGE (non-USER_INPUT).
+        sub_transcript = self.root / "subagent.jsonl"
+        sub_transcript.write_text(
+            "\n".join(
+                json.dumps(step)
+                for step in (
+                    {"step_index": 0, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "subagent brief"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "content": "OK"},
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.mpv_log.unlink(missing_ok=True)
+        res = self.run_notifier(
+            "antigravity",
+            stdin=json.dumps({
+                "fullyIdle": True,
+                "conversationId": "conv-sub",
+                "transcriptPath": str(sub_transcript),
+                "workspacePaths": [str(project)],
+            }),
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertFalse(self.mpv_log.exists())
 
-        class LSHandler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length) or b"{}")
-                seen.append((self.path, self.headers.get("x-antigravity-csrf-token"), body))
-                conv = records.get(body.get("conversationId"))
-                status = 200 if conv else 404
-                payload = json.dumps(conv or {}).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+        # Workflow agent transcript starts with USER_INPUT but ends via the workflow `finish` tool,
+        # even after >64 KiB of earlier transcript steps.
+        wf_transcript = self.root / "workflow.jsonl"
+        filler = json.dumps({"step_index": 1, "type": "GENERIC", "source": "MODEL", "content": "x" * 1000})
+        wf_lines = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "do slice"}),
+            *[filler for _ in range(80)],
+            json.dumps({
+                "step_index": 81,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "tool_calls": [{"name": "finish", "args": {"result": "done"}}],
+            }),
+            json.dumps({
+                "step_index": 82,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "content": "Task is complete. Summarize what you did and do not call any more tools.",
+            }),
+        ]
+        wf_transcript.write_text("\n".join(wf_lines) + "\n", encoding="utf-8")
+        self.mpv_log.unlink(missing_ok=True)
+        res = self.run_notifier(
+            "antigravity",
+            stdin=json.dumps({
+                "fullyIdle": True,
+                "conversationId": "conv-wf",
+                "transcriptPath": str(wf_transcript),
+                "workspacePaths": [str(project)],
+            }),
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertFalse(self.mpv_log.exists())
 
-            def log_message(self, *_args):
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), LSHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-
-        ls_env = {
-            "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{server.server_port}",
-            "ANTIGRAVITY_CSRF_TOKEN": "fixture-csrf",
-        }
-        for child_id in ("conv-workflow", "conv-subagent"):
+        # Root interactive transcript (USER_INPUT + normal tools/reply, even mentioning "finish" in text) notifies.
+        root_transcript = self.root / "root.jsonl"
+        root_transcript.write_text(
+            "\n".join(
+                json.dumps(step)
+                for step in (
+                    {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "help"},
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo finish"}}],
+                    },
+                    {"step_index": 2, "type": "GENERIC", "source": "MODEL", "content": "finish"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "content": "All done!"},
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        for transcript_path in (str(root_transcript), str(self.root / "missing.jsonl")):
             self.mpv_log.unlink(missing_ok=True)
             res = self.run_notifier(
                 "antigravity",
-                stdin=json.dumps({"fullyIdle": True, "conversationId": child_id, "workspacePaths": [str(project)]}),
-                extra_env=ls_env,
+                stdin=json.dumps({
+                    "fullyIdle": True,
+                    "conversationId": "conv-root",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": transcript_path,
+                    "workspacePaths": [str(project)],
+                }),
             )
-            self.assertEqual(res.returncode, 0, child_id)
-            self.assertFalse(self.mpv_log.exists(), child_id)
-
-        self.mpv_log.unlink(missing_ok=True)
-        root_res = self.run_notifier(
-            "antigravity",
-            stdin=json.dumps({"fullyIdle": True, "conversationId": "conv-root", "workspacePaths": [str(project)]}),
-            extra_env=ls_env,
-        )
-        self.assertEqual(root_res.returncode, 0)
-        self.assertTrue(self.mpv_log.exists())
-        self.assertEqual(
-            [(p, tok, b["conversationId"]) for p, tok, b in seen],
-            [
-                ("/product.v1.ConversationService/GetConversation", "fixture-csrf", "conv-workflow"),
-                ("/product.v1.ConversationService/GetConversation", "fixture-csrf", "conv-subagent"),
-                ("/product.v1.ConversationService/GetConversation", "fixture-csrf", "conv-root"),
-            ],
-        )
+            self.assertEqual(res.returncode, 0, transcript_path)
+            self.assertTrue(self.mpv_log.exists(), transcript_path)
 
     def test_grok_notifies_only_on_end_turn(self):
         project = self.root / "secret-project"

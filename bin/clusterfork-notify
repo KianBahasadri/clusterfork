@@ -48,14 +48,15 @@ case "$agent" in
 esac
 
 # Antigravity Stop fires on tool yields, subagent cycles, and orchestrated
-# workflow agents. Gate on fullyIdle, suppress child/subagent/workflow
-# conversations (from payload metadata or the local ConversationService), and
-# take the workspace from workspacePaths because the hook cwd is the hooks.json
-# directory. Stdin is inspected locally, never forwarded.
+# workflow agents. Gate on fullyIdle, skip user-canceled stops, suppress
+# subagent/workflow child conversations (from payload metadata or a bounded
+# inspection of transcriptPath: non-user step 0 for subagents, trailing finish
+# tool call for workflow agents), and take the workspace from workspacePaths
+# because the hook cwd is the hooks.json directory. Stdin and transcripts are
+# inspected locally, never forwarded.
 antigravity_gate() {
   timeout 2s python3 -S -c '
-import http.client, ipaddress, json, os, sys
-from urllib.parse import urlsplit
+import json, os, stat, sys
 
 raw = sys.stdin.read(65537).strip()
 if not raw.startswith("{"):
@@ -66,6 +67,8 @@ except ValueError:
     sys.exit(1)
 if not isinstance(data, dict) or data.get("fullyIdle") is not True:
     sys.exit(1)
+if data.get("terminationReason") == "USER_CANCELED":
+    sys.exit(1)
 if data.get("isSubagent") is True:
     sys.exit(1)
 
@@ -75,43 +78,42 @@ root_id = data.get("rootConversationId") if isinstance(data.get("rootConversatio
 if parent_id or (root_id and conv_id and root_id != conv_id):
     sys.exit(1)
 
-ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
-if conv_id and ls_addr:
+transcript = data.get("transcriptPath")
+if isinstance(transcript, str) and transcript:
     try:
-        parsed = urlsplit(ls_addr if "://" in ls_addr else f"http://{ls_addr}")
-        host = parsed.hostname or ""
-        port = parsed.port
-        is_loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-        if parsed.scheme == "http" and is_loopback and port:
-            headers = {
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-            }
-            csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or ""
-            if csrf:
-                headers["x-antigravity-csrf-token"] = csrf
-            conn = http.client.HTTPConnection(host, port, timeout=0.5)
-            try:
-                conn.request(
-                    "POST",
-                    "/product.v1.ConversationService/GetConversation",
-                    body=json.dumps({"conversationId": conv_id}).encode("utf-8"),
-                    headers=headers,
-                )
-                resp = conn.getresponse()
-                body = resp.read(65536)
-            finally:
-                conn.close()
-            if resp.status == 200:
-                meta = (json.loads(body) or {}).get("metadata")
-                if isinstance(meta, dict):
-                    meta_parent = meta.get("parentConversationId")
-                    meta_root = meta.get("rootConversationId")
-                    if (isinstance(meta_parent, str) and meta_parent) or (
-                        isinstance(meta_root, str) and meta_root and meta_root != conv_id
-                    ):
-                        sys.exit(1)
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        if stat.S_ISREG(os.stat(transcript).st_mode):
+            with open(transcript, "rb") as f:
+                first_raw = f.readline(65536).decode("utf-8", "replace").strip()
+                if first_raw.startswith("{"):
+                    try:
+                        first = json.loads(first_raw)
+                    except ValueError:
+                        first = None
+                    if isinstance(first, dict):
+                        first_type = first.get("type")
+                        if (isinstance(first_type, str) and first_type != "USER_INPUT") or first.get("source") == "SYSTEM":
+                            sys.exit(1)
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                tail_start = max(0, size - 65536)
+                f.seek(tail_start)
+                tail_lines = f.read(65536).decode("utf-8", "replace").splitlines()
+            if tail_start > 0 and tail_lines:
+                tail_lines = tail_lines[1:]
+            recent = [line.strip() for line in tail_lines if line.strip()][-4:]
+            for line in reversed(recent):
+                try:
+                    step = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(step, dict) or step.get("type") != "PLANNER_RESPONSE":
+                    continue
+                calls = step.get("tool_calls")
+                if isinstance(calls, list) and any(
+                    isinstance(tc, dict) and tc.get("name") == "finish" for tc in calls
+                ):
+                    sys.exit(1)
+    except OSError:
         pass
 
 paths = data.get("workspacePaths") or []
