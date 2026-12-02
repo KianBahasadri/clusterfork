@@ -328,12 +328,16 @@ in the personal Guaranine repository reference.
 `hex/rewrite.json` selects Claude Haiku 5.5 on OpenCode Go, variant `medium`,
 with a 30-second deadline. The helper reads these values from the saved Global
 profile. Dictations shorter than **50 words** bypass rewriting and return the
-raw transcript immediately without calling OpenCode; dictations of **50 words
-or more** (and explicit `typed-text` transforms) run the contextual rewrite
-using the saved `medium` reasoning profile. Only the current text counts toward
-the threshold, not history, vocabulary, or instructions. `LONG_DICTATION_WORDS`
-in the helper owns the threshold. The helper logs skipped short dictations or
-the current word count and selected variant. Built-in post-processing stays
+raw transcript immediately; dictations of **50–499 words** (and short explicit
+`typed-text` transforms) run the contextual rewrite on OpenCode Go with the
+saved `medium` reasoning profile and a 27-second helper deadline; dictations of
+**500 words or more** route to headless Antigravity (`agy --print`,
+`gemini-4-hydrogen-medium`, effort `medium`) in a temporary working directory
+with a 57-second helper deadline inside Hex's 60-second transformation timeout.
+Only the current text counts toward the thresholds, not history, vocabulary, or
+instructions. `LONG_DICTATION_WORDS` and `ULTRA_LONG_DICTATION_WORDS` in the
+helper own the thresholds. The helper logs skipped short dictations or the
+current word count, selected model, and variant. Built-in post-processing stays
 disabled because the `conversation-context` transformation performs the rewrite
 once.
 

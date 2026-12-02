@@ -144,6 +144,8 @@ class HexInstallerTests(unittest.TestCase):
         config = (self.config / "hex.config.ts").read_text()
         argument = config.split('execFile("/usr/bin/python3", [', 1)[1].split("], {", 1)[0]
         self.assertEqual(json.loads(argument), str(self.config / "contextual_rewrite.py"))
+        self.assertIn("timeout: 60000,", config)
+        self.assertIn("timeout: 58000,", config)
         self.assertFalse((self.config / "hex.config.ts").is_symlink())
         workspace = self.config / "linear"
         self.assertTrue((workspace / ".opencode/agents/linear-issue.md").is_file())

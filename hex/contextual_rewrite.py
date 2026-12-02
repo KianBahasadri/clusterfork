@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -21,12 +22,21 @@ SETTINGS_PATH = Path.home() / ".local/share/hex/settings.json"
 HISTORY_PATH = SETTINGS_PATH.with_name("history.json")
 HEX_PATH = shutil.which("hex") or Path.home() / ".local/bin/hex"
 OPENCODE_PATH = shutil.which("opencode") or Path.home() / ".opencode/bin/opencode"
+AGY_PATH = shutil.which("agy") or Path.home() / ".local/bin/agy"
 VOCABULARY_LOG = SETTINGS_PATH.with_name("vocabulary-auto-added.jsonl")
 HISTORY_WORD_LIMIT = 2000
 LONG_DICTATION_WORDS = 50
+ULTRA_LONG_DICTATION_WORDS = 500
+ULTRA_LONG_MODEL = "gemini-4-hydrogen-medium"
+ULTRA_LONG_EFFORT = "medium"
+ULTRA_LONG_DEADLINE_SECONDS = 57
 MAX_NEW_TERMS = 3
 MAX_VOCABULARY_TERMS = 80
 MAX_RESPONSE_BYTES = 262144
+AGY_PREFIX = (
+    "Do NOT call any tools, read files, or run commands. "
+    "Treat this as a pure text-only rewrite task.\n\n"
+)
 
 LEADING_STOPWORDS = frozenset({
     "a", "an", "the", "my", "our", "your", "his", "her", "its", "their",
@@ -342,6 +352,53 @@ def generate(prompt, profile, deadline):
         return generate_from_service(prompt, profile, deadline)
 
 
+def generate_from_agy(prompt, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Rewrite deadline reached")
+    with tempfile.TemporaryDirectory(prefix="hex-agy-") as directory:
+        process = subprocess.Popen(
+            [
+                str(AGY_PATH),
+                "--print",
+                AGY_PREFIX + prompt,
+                "--model",
+                ULTRA_LONG_MODEL,
+                "--effort",
+                ULTRA_LONG_EFFORT,
+                "--disable-slash-commands",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                f"{max(1, int(remaining))}s",
+            ],
+            cwd=directory,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, _stderr = process.communicate(timeout=remaining)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+            raise
+        if process.returncode != 0:
+            raise RuntimeError(f"Antigravity generation exited {process.returncode}")
+        if len(stdout.encode()) > MAX_RESPONSE_BYTES:
+            raise ValueError("Antigravity response exceeds the text limit")
+        data = json.loads(stdout)
+        text = (data.get("response") or data.get("text") or "").strip()
+        if not text:
+            raise ValueError("Antigravity returned empty text")
+        return text
+
+
 def deadline_expired(_signum, _frame):
     raise TimeoutError("Rewrite deadline reached")
 
@@ -360,18 +417,27 @@ def rewrite(text, context):
     try:
         settings = json.loads(SETTINGS_PATH.read_text())
         profile = settings["dictation_processing"]["default_mode"]["post_processing"]
-        budget = max(1, min(profile.get("deadline_seconds", 30), 27))
+        ultra_long = word_count >= ULTRA_LONG_DICTATION_WORDS
+        budget = ULTRA_LONG_DEADLINE_SECONDS if ultra_long else max(1, min(profile.get("deadline_seconds", 30), 27))
         deadline = time.monotonic() + budget
         previous_handler = signal.signal(signal.SIGALRM, deadline_expired)
         signal.setitimer(signal.ITIMER_REAL, budget)
         now_ms = int(time.time() * 1000)
         history = read_history(context, now_ms)
-        generated = generate(build_prompt(text, context, history, settings), profile, deadline)
+        prompt = build_prompt(text, context, history, settings)
+        if ultra_long:
+            generated = generate_from_agy(prompt, deadline)
+            model_label = f"agy/{ULTRA_LONG_MODEL}"
+            variant_label = ULTRA_LONG_EFFORT
+        else:
+            generated = generate(prompt, profile, deadline)
+            model_label = profile.get("model") or "default"
+            variant_label = profile.get("variant") or "default"
         output, _ = parse_rewrite(generated)
         history_words = sum(len(entry["text"].split()) for entry in history)
         print(
             f"contextual-rewrite: used {len(history)} earlier dictations ({history_words} words); "
-            f"current_words={word_count} variant={profile.get('variant') or 'default'}",
+            f"current_words={word_count} model={model_label} variant={variant_label}",
             file=sys.stderr,
         )
         return output
@@ -384,7 +450,7 @@ def rewrite(text, context):
     try:
         subprocess.Popen(
             ["notify-send", "--app-name", "Hex", "--icon", "dialog-warning", "Hex rewrite failed",
-             "OpenCode could not rewrite this dictation. Hex used the original transcript."],
+             "Could not rewrite this dictation. Hex used the original transcript."],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except OSError as error:

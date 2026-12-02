@@ -6,11 +6,11 @@ export default defineHexConfig({
     "conversation-context": {
       name: "Rewrite with recent dictations",
       description: "Use recent dictations as background for Luna, within a total word limit.",
-      timeout: 30000,
+      timeout: 60000,
       transform: (text, context) => new Promise<string>((resolve, reject) => {
         execFile("/usr/bin/python3", [@REWRITE_HELPER@], {
           input: JSON.stringify({ text, context }),
-          timeout: 28000,
+          timeout: 58000,
           maxBuffer: 262144,
         }, (error, stdout, stderr) => {
           if (stderr.trim()) console.log(stderr.trim())

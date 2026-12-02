@@ -305,6 +305,82 @@ class ShortDictationPassthroughTests(unittest.TestCase):
                 self.assertEqual(start.call_count, attempts - 1)
                 notify.assert_called_once()
 
+    def test_ultra_long_dictations_route_to_antigravity_with_extended_deadline(self):
+        boundary = rewrite.ULTRA_LONG_DICTATION_WORDS
+        below = " ".join(["word"] * (boundary - 1))
+        at_threshold = " ".join(["word"] * boundary)
+        with (
+            patch.object(rewrite, "read_history", return_value=[]),
+            patch.object(rewrite, "generate", return_value="Haiku.") as oc_gen,
+            patch.object(rewrite, "generate_from_agy", return_value="Hydrogen.") as agy_gen,
+            patch.object(rewrite.signal, "setitimer") as setitimer,
+        ):
+            self.assertEqual(rewrite.rewrite(below, {}), "Haiku.")
+            self.assertEqual(oc_gen.call_count, 1)
+            self.assertEqual(agy_gen.call_count, 0)
+            self.assertEqual(setitimer.call_args_list[0].args[1], 27)
+
+            setitimer.reset_mock()
+            self.assertEqual(rewrite.rewrite(at_threshold, {}), "Hydrogen.")
+            self.assertEqual(oc_gen.call_count, 1)
+            self.assertEqual(agy_gen.call_count, 1)
+            self.assertEqual(setitimer.call_args_list[0].args[1], rewrite.ULTRA_LONG_DEADLINE_SECONDS)
+
+    def test_generate_from_agy_invokes_headless_hydrogen_medium_and_parses_json(self):
+        class FakeProcess:
+            pid = 42424
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                self.timeout = timeout
+                return json.dumps({"response": "Cleaned output.\n"}), ""
+
+            def wait(self, timeout=None):
+                return 0
+
+        fake = FakeProcess()
+        with patch.object(rewrite.subprocess, "Popen", return_value=fake) as popen:
+            result = rewrite.generate_from_agy("prompt body", time.monotonic() + 50)
+        self.assertEqual(result, "Cleaned output.")
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[0], str(rewrite.AGY_PATH))
+        self.assertEqual(argv[1], "--print")
+        self.assertTrue(argv[2].startswith(rewrite.AGY_PREFIX))
+        self.assertIn("prompt body", argv[2])
+        self.assertIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-hydrogen-medium")
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertGreater(fake.timeout, 40)
+
+    def test_generate_from_agy_kills_process_group_on_timeout_and_preserves_input(self):
+        class HungProcess:
+            pid = 51515
+            returncode = None
+            waited = False
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd="agy", timeout=timeout)
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return -9
+
+        hung = HungProcess()
+        text = " ".join(["word"] * rewrite.ULTRA_LONG_DICTATION_WORDS) + "\n"
+        with (
+            patch.object(rewrite, "read_history", return_value=[]),
+            patch.object(rewrite.subprocess, "Popen", side_effect=[hung, None]) as popen,
+            patch.object(rewrite.os, "killpg") as killpg,
+        ):
+            self.assertEqual(rewrite.rewrite(text, {}), text)
+        killpg.assert_called_once_with(51515, rewrite.signal.SIGKILL)
+        self.assertTrue(hung.waited)
+        self.assertEqual(popen.call_args_list[1].args[0][0], "notify-send")
+
 
 class VocabularyLearningTests(unittest.TestCase):
     def setUp(self):
