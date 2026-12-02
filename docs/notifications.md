@@ -28,6 +28,12 @@ replaces its entry.
 
 ## Event gates
 
+- Non-interactive/headless CLI invocations (`agy -p/--print/--prompt/acp`,
+  `claude -p/--print`, `cursor-agent -p/--print`, `codex exec/e/review`,
+  `grok -p/--single/--prompt-file/--prompt-json`, `cmd -p/--print`) are
+  silenced by inspecting the immediate invoking process command line before
+  agent-specific gates run, so background/scripted sessions do not speak or
+  push alerts.
 - Antigravity requires `fullyIdle: true`, excludes `USER_CANCELED` stops, and
   suppresses orchestrated subagent and workflow child conversations (via hook
   payload metadata or a bounded local read of `transcriptPath` checking for a

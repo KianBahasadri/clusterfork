@@ -259,7 +259,122 @@ print(os.path.basename(cwd.rstrip("/")) or "workspace")
 '
 }
 
+# Non-interactive/background CLI runs (--print, codex exec, etc.) return output
+# to their caller instead of waiting on a person at a terminal.
+headless_invoker_gate() {
+  timeout 1s python3 -S -c '
+import os, sys
+
+agent = sys.argv[1]
+wrappers = {"sh", "bash", "dash", "zsh", "timeout", "env", "clusterfork-notify"}
+
+def read_proc(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        ppid = 0
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("PPid:"):
+                    ppid = int(line.split(":", 1)[1].strip())
+                    break
+        return argv, ppid
+    except (OSError, ValueError):
+        return [], 0
+
+def cli_args(argv):
+    args = argv[1:]
+    base = os.path.basename(argv[0]) if argv else ""
+    if base in ("node", "nodejs", "bun", "cursor-agent", "agent"):
+        for i, tok in enumerate(args):
+            if tok == "--":
+                break
+            if tok.endswith((".js", ".mjs", ".cjs")) and not tok.startswith("-"):
+                return args[i + 1:]
+    return args
+
+def before_dashdash(args):
+    return args[:args.index("--")] if "--" in args else args
+
+def has_flag(args, flags):
+    for tok in before_dashdash(args):
+        if tok in flags or any(tok.startswith(flag + "=") for flag in flags):
+            return True
+    return False
+
+def is_headless(argv):
+    if not argv:
+        return False
+    base = os.path.basename(argv[0])
+    args = cli_args(argv)
+    if agent == "antigravity" and base == "agy":
+        if has_flag(args, ("-p", "--print", "--prompt")):
+            return True
+        val_opts = {
+            "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort",
+            "--input-format", "--json-schema", "--log-file", "--mode", "--model",
+            "--output-format", "--print-timeout", "--project", "--settings",
+            "-i", "--prompt-interactive",
+        }
+        trimmed = before_dashdash(args)
+        i = 0
+        while i < len(trimmed):
+            tok = trimmed[i]
+            if tok in val_opts:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return tok == "acp"
+        return False
+    if agent == "claude" and (base == "claude" or "/claude/" in argv[0]):
+        return has_flag(args, ("-p", "--print"))
+    if agent == "cursor" and (base in ("cursor-agent", "agent", "cursor") or any("cursor-agent" in a for a in argv[:4])):
+        return has_flag(args, ("-p", "--print"))
+    if agent == "grok" and (base in ("grok", "agent") or base.startswith("grok-")):
+        return has_flag(args, ("-p", "--single", "--prompt-file", "--prompt-json"))
+    if agent == "command-code" and (base in ("cmd", "command-code") or any("command-code" in a for a in argv[:4])):
+        return has_flag(args, ("-p", "--print"))
+    if agent == "codex" and base == "codex":
+        val_opts = {
+            "-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox",
+            "-a", "--ask-for-approval", "-C", "--cd", "-i", "--image",
+            "--enable", "--disable", "--local-provider", "--add-dir",
+        }
+        trimmed = before_dashdash(args)
+        i = 0
+        while i < len(trimmed):
+            tok = trimmed[i]
+            if tok in val_opts:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return tok in ("exec", "e", "review")
+    return False
+
+pid = os.getppid()
+for _ in range(8):
+    if pid <= 1:
+        break
+    argv, ppid = read_proc(pid)
+    if not argv:
+        break
+    base = os.path.basename(argv[0])
+    if is_headless(argv):
+        sys.exit(1)
+    if base not in wrappers:
+        break
+    pid = ppid
+' "$agent"
+}
+
 spoken_name=""
+if (( ! relayed )) && [[ "$agent" != test ]]; then
+  headless_invoker_gate "$agent" </dev/null >/dev/null 2>&1 || exit 0
+fi
 if (( relayed )); then
   project="${2:-workspace}"
   spoken_name="${4:-}"

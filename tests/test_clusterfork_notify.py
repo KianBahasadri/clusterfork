@@ -466,6 +466,78 @@ class NotifierTests(NotifyFixture):
             self.assertEqual(res.returncode, 0, transcript_path)
             self.assertTrue(self.mpv_log.exists(), transcript_path)
 
+    def test_headless_cli_invocations_stay_silent(self):
+        project = self.root / "secret-project"
+        project.mkdir()
+
+        def invoke_as(argv0: str, cli_args: list[str], agent: str, stdin_text: str) -> None:
+            self.mpv_log.unlink(missing_ok=True)
+            runner = (
+                "import os, subprocess, sys\n"
+                "r = subprocess.run(['sh', '-c', os.environ['HOOK_CMD']], "
+                "input=os.environ['HOOK_STDIN'], text=True, capture_output=True, timeout=15)\n"
+                "sys.exit(r.returncode)\n"
+            )
+            env = self.env({
+                "HOOK_CMD": f"{NOTIFIER} {agent}",
+                "HOOK_STDIN": stdin_text,
+            })
+            cmd = [
+                "bash",
+                "-c",
+                'exec -a "$1" "$2" - "${@:3}"',
+                "_",
+                argv0,
+                shutil.which("python3") or "python3",
+                *cli_args,
+            ]
+            res = subprocess.run(
+                cmd,
+                cwd=self.repo,
+                input=runner,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, (argv0, cli_args, res.stderr))
+
+        agy_payload = json.dumps({"fullyIdle": True, "workspacePaths": [str(project)]})
+        cursor_payload = json.dumps({"status": "completed", "workspace_roots": [str(project)]})
+        grok_payload = json.dumps({"reason": "end_turn"})
+
+        silent_cases = [
+            ("agy", ["--print", "hello"], "antigravity", agy_payload),
+            ("agy", ["-p", "hello"], "antigravity", agy_payload),
+            ("agy", ["--prompt=hello"], "antigravity", agy_payload),
+            ("agy", ["acp"], "antigravity", agy_payload),
+            ("claude", ["-p", "hello"], "claude", ""),
+            ("claude", ["--print", "hello"], "claude", ""),
+            ("cursor-agent", ["--disable-sigusr1", "/opt/cursor-agent/index.js", "--print", "hi"], "cursor", cursor_payload),
+            ("codex", ["exec", "check"], "codex", ""),
+            ("codex", ["-m", "gpt-6.1-sol", "-c", "approval_policy=never", "exec", "check"], "codex", ""),
+            ("codex", ["e", "check"], "codex", ""),
+            ("codex", ["review"], "codex", ""),
+            ("grok", ["-p", "hello"], "grok", grok_payload),
+            ("grok", ["--single"], "grok", grok_payload),
+            ("node", ["/opt/command-code/dist/index.mjs", "-p", "hi"], "command-code", ""),
+        ]
+        for argv0, cli_args, agent, stdin_text in silent_cases:
+            invoke_as(argv0, cli_args, agent, stdin_text)
+            self.assertFalse(self.mpv_log.exists(), (argv0, cli_args, agent))
+
+        interactive_cases = [
+            ("agy", ["--dangerously-skip-permissions", "--settings", "{}"], "antigravity", agy_payload),
+            ("claude", ["--dangerously-skip-permissions"], "claude", ""),
+            ("cursor-agent", ["--disable-sigusr1", "/opt/cursor-agent/index.js", "--yolo"], "cursor", cursor_payload),
+            ("codex", ["-p", "work", "resume", "--yolo"], "codex", ""),
+            ("grok", [], "grok", grok_payload),
+            ("node", ["/opt/command-code/dist/index.mjs", "--trust"], "command-code", ""),
+        ]
+        for argv0, cli_args, agent, stdin_text in interactive_cases:
+            invoke_as(argv0, cli_args, agent, stdin_text)
+            self.assertTrue(self.mpv_log.exists(), (argv0, cli_args, agent))
+
     def test_grok_notifies_only_on_end_turn(self):
         project = self.root / "secret-project"
         project.mkdir()
