@@ -76,6 +76,17 @@ every agent. Add a server there and reinstall.
 | context7 | on | `https://mcp.context7.com/mcp` |
 | ElevenLabs | on | `bin/elevenlabs-mcp` |
 | Linear | on | `https://mcp.linear.app/mcp` |
+| google-notebook | on | `https://notebook.googleapis.com/mcp` |
+| google-gmail | on | `https://gmailmcp.googleapis.com/mcp/v1` |
+| google-drive | on | `https://drivemcp.googleapis.com/mcp/v1` |
+| google-docs | on | `https://docsmcp.googleapis.com/mcp/v1` |
+| google-sheets | on | `https://sheetsmcp.googleapis.com/mcp/v1` |
+| google-slides | on | `https://slidesmcp.googleapis.com/mcp/v1` |
+| google-chat | on | `https://chatmcp.googleapis.com/mcp/v1` |
+| google-workspace | on | `https://workspacemcp.googleapis.com/mcp/v1` |
+| google-dev-docs | on | `https://developerknowledge.googleapis.com/mcp` |
+| google-maps | on | `https://mapstools.googleapis.com/mcp` |
+| google-stitch | on | `https://stitch.googleapis.com/mcp` |
 | Chrome DevTools | off | `pnpm dlx chrome-devtools-mcp@latest` on port 9222 |
 | PixelLab | off | `https://api.pixellab.ai/mcp` |
 

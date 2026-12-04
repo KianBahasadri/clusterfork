@@ -163,7 +163,24 @@ class HexInstallerTests(unittest.TestCase):
         self.assertEqual(servers["linear"]["url"], "https://mcp.linear.app/mcp")
         self.assertFalse(servers["linear"]["disabled"])
         self.assertEqual(servers["linear"]["headers"], {"Authorization": "Bearer {env:LINEAR_API_KEY}"})
-        for name in ("context7", "ElevenLabs", "chrome-devtools", "pixellab", "opencode_console"):
+        for name in (
+            "context7",
+            "ElevenLabs",
+            "chrome-devtools",
+            "pixellab",
+            "google-notebook",
+            "google-gmail",
+            "google-drive",
+            "google-docs",
+            "google-sheets",
+            "google-slides",
+            "google-chat",
+            "google-workspace",
+            "google-dev-docs",
+            "google-maps",
+            "google-stitch",
+            "opencode_console",
+        ):
             self.assertTrue(servers[name]["disabled"], name)
         preview = (workspace / ".opencode/agents/linear-issue-preview.md").read_text()
         self.assertIn('action: linear_list_*', preview)

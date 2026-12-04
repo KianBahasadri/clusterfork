@@ -31,6 +31,61 @@
         "url": "https://api.pixellab.ai/mcp",
         "disabled": true
       },
+      "google-notebook": {
+        "type": "remote",
+        "url": "https://notebook.googleapis.com/mcp",
+        "disabled": true
+      },
+      "google-gmail": {
+        "type": "remote",
+        "url": "https://gmailmcp.googleapis.com/mcp/v1",
+        "disabled": true
+      },
+      "google-drive": {
+        "type": "remote",
+        "url": "https://drivemcp.googleapis.com/mcp/v1",
+        "disabled": true
+      },
+      "google-docs": {
+        "type": "remote",
+        "url": "https://docsmcp.googleapis.com/mcp/v1",
+        "disabled": true
+      },
+      "google-sheets": {
+        "type": "remote",
+        "url": "https://sheetsmcp.googleapis.com/mcp/v1",
+        "disabled": true
+      },
+      "google-slides": {
+        "type": "remote",
+        "url": "https://slidesmcp.googleapis.com/mcp/v1",
+        "disabled": true
+      },
+      "google-chat": {
+        "type": "remote",
+        "url": "https://chatmcp.googleapis.com/mcp/v1",
+        "disabled": true
+      },
+      "google-workspace": {
+        "type": "remote",
+        "url": "https://workspacemcp.googleapis.com/mcp/v1",
+        "disabled": true
+      },
+      "google-dev-docs": {
+        "type": "remote",
+        "url": "https://developerknowledge.googleapis.com/mcp",
+        "disabled": true
+      },
+      "google-maps": {
+        "type": "remote",
+        "url": "https://mapstools.googleapis.com/mcp",
+        "disabled": true
+      },
+      "google-stitch": {
+        "type": "remote",
+        "url": "https://stitch.googleapis.com/mcp",
+        "disabled": true
+      },
       "opencode_console": {
         "type": "remote",
         "url": "https://console.opencode.ai/mcp",
