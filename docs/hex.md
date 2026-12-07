@@ -65,7 +65,11 @@ began. On release, Hex transcribes and runs its Output steps, including the
 contextual rewrite. The finished text is saved in Hex History as a **Printed**
 entry. **Double-tap numpad `9`** to open the shared dialog on Typing, or
 **double-tap numpad `/`** to open it on Linear. Both numpad 9 gestures work
-with Num Lock on or off. Numpad minus runs Hex's regular paste action.
+with Num Lock on or off. **Hold numpad `−`** (handled by
+`hex-linear-issue.service` via `paste-dictation` so holding through `Alt+Tab`
+and other keys never triggers Hex's 1-second repeat timeout) runs Hex's regular
+dictation-and-paste action (`hex dictation start` / `stop`); **double-tap
+numpad `−`** locks recording until pressed again.
 
 The tabs share one draft. Press numpad `9` or double-tap numpad `/` while the
 dialog is open to select the corresponding tab in the same window. In the
