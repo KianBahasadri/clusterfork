@@ -118,6 +118,11 @@ class InstallerConvergenceTests(unittest.TestCase):
         clean = self.snapshot()
         self.assertEqual(clean[".codex/config.toml"][0], 0o600)
         self.assertEqual(clean[".cursor/mcp.json"][0], 0o600)
+        self.assertEqual(clean[".gemini/config/projects/default-cli-project.json"][0], 0o600)
+        self.assertEqual(
+            json.loads(clean[".gemini/config/projects/default-cli-project.json"][1]),
+            {"id": "default-cli-project", "name": "CLI Project", "projectResources": {}},
+        )
         self.assertEqual(clean["profiles/occ/skills"][1], "../../.claude/skills")
         self.assertIn("clusterfork-auth/codex/statusline.config.toml", clean["profiles/codex/clusterfork-statusline.toml"][1])
 
@@ -166,6 +171,12 @@ class InstallerConvergenceTests(unittest.TestCase):
         self.put_json(".commandcode/config.json", {"provider": "anthropic", "model": "drift", "tasteLearning": True})
         self.put_json(".gemini/antigravity-cli/settings.json", {"gcp": {"projectId": "test-auth"},
                                                                 "trustedWorkspaces": ["/old"], "model": "drift"})
+        self.put_json(".gemini/config/projects/default-cli-project.json", {
+            "id": "default-cli-project",
+            "name": "CLI Project",
+            "permissionGrants": {"allow": ["anything"]},
+            "projectResources": {},
+        })
         self.install()
         self.assertEqual(self.snapshot(), clean)
         for path in runtime_files:

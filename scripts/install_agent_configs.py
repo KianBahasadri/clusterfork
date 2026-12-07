@@ -344,8 +344,11 @@ def install(repo):
     mixed(directory / "settings.json", json.loads(template("antigravity.json")), ("gcp",))
     plan_tree(home, directory / "skills", normalized, files, directories, drops)
     directory = gemini / "config"
-    reset(directory, INSTRUCTIONS + " config.json settings.json projects rules agents commands plugins skills workflows "
+    reset(directory, INSTRUCTIONS + " config.json settings.json rules agents commands plugins skills workflows "
           "memory memories rules.json agents.json plugins.json skills.json")
+    default_project = json_bytes({"id": "default-cli-project", "name": "CLI Project", "projectResources": {}})
+    plan_tree(home, directory / "projects", {Path("default-cli-project.json"): (default_project, 0o600)},
+              files, directories, drops)
     write(directory / "hooks.json", template("antigravity-hooks.json"))
     write(directory / "mcp_config.json", render_json("antigravity", roster, dotenv))
 

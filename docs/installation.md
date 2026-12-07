@@ -81,7 +81,7 @@ instruction text. Keep intentional project instructions in the repository.
 | OpenCode | Alternative `opencode.jsonc`, `config.json`, and legacy TUI settings. User agents, commands, modes, tools, plugins, and their installation manifests are reset. The per-user `cli.json` returns to defaults. |
 | Qwen | Global instructions, `trustedFolders.json`, local settings, workflows, extensions, agents, commands, hooks, and memory. |
 | Grok | Global instructions and memory, `trusted_folders.toml`, hook directories and `hooks-paths`, user agents, commands, rules, and installed plugin and marketplace state. |
-| Antigravity CLI | Settings and customizations in `~/.gemini/`, including `trustedWorkspaces`, workspace permission overrides in `config/projects/`, discovery manifests, shared skills, rules, plugins, and global knowledge. |
+| Antigravity CLI | Settings and customizations in `~/.gemini/`, including `trustedWorkspaces`, extra projects and permission overrides in `config/projects/` (`default-cli-project.json` resets to a clean baseline so `--continue` can resume), discovery manifests, shared skills, rules, plugins, and global knowledge. |
 | Command Code | User instructions, agents, commands, hooks, plugins, rules, saved trust, and learned Taste and memory, including their user-level project copies. |
 | Shared discovery | Home-level `AGENTS.md`, `CLAUDE.md`, related global instruction names and `.mcp.json`. Global rules, skills, commands, and plugins in `~/.agents/` and XDG `agents/` are reset so compatibility discovery uses the installed baseline. |
 
