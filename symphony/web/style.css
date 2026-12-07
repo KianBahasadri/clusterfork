@@ -164,16 +164,21 @@ h2 { font-size: .94rem; font-weight: 650; }
   border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
-.page-header-row { display: flex; align-items: flex-start; gap: 8px; }
-.page-header-row #repos { flex: 1 1 auto; min-width: 0; }
-.page-header-actions { display: inline-flex; flex: none; align-items: center; gap: 6px; }
+.page-header-row { display: flow-root; margin-bottom: -6px; }
+.page-header-actions {
+  float: right;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px 8px;
+}
 .spotlight-trigger, .config-button {
   display: inline-flex;
   flex: none;
   align-items: center;
   gap: 6px;
   min-height: 28px;
-  padding: 4px 10px;
+  padding: 3px 10px;
   font-size: 12px;
   line-height: 18px;
 }
@@ -251,15 +256,17 @@ main[data-backlog-collapsed] .backlog-pane .sidebar-heading,
 main[data-queue-collapsed] .status-pane .sidebar-heading { display: none; }
 main[data-backlog-collapsed] #backlog-toggle .icon { transform: rotate(180deg); }
 main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
-#repos { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#repos { display: block; line-height: 28px; }
 #repos .project-chip {
   position: relative;
   display: inline-flex;
   align-items: center;
+  vertical-align: middle;
   gap: 8px;
   min-width: 0;
   max-width: 100%;
   min-height: 28px;
+  margin: 0 8px 6px 0;
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 9999px;
@@ -374,12 +381,14 @@ main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
   0%, 100% { background: color-mix(in srgb, var(--chip-attention) 26%, var(--surface-raised)); }
   50% { background: var(--surface); }
 }
-.project-group-section { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: 100%; }
+.project-group-section { display: inline; }
 .project-group-toggle {
   display: inline-flex;
   align-items: center;
+  vertical-align: middle;
   gap: 4px;
   min-height: 28px;
+  margin: 0 8px 6px 0;
   padding: 4px 8px;
   border: 1px dashed var(--line);
   border-radius: 9999px;
@@ -395,7 +404,7 @@ main[data-queue-collapsed] #queue-toggle .icon { transform: rotate(0); }
 }
 .project-group-toggle .icon { width: 14px; height: 14px; transform: rotate(180deg); transition: transform .22s cubic-bezier(.34, 1.56, .64, 1); }
 .project-group-toggle[aria-expanded="true"] .icon { transform: rotate(0); }
-.project-group-list { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.project-group-list { display: inline; }
 #backlog, #status-issues { display: grid; gap: 8px; }
 .issue-group > summary {
   margin: 0;
@@ -1772,9 +1781,11 @@ summary { cursor: pointer; color: var(--ink-strong); font-size: .85rem; margin-t
     --backlog-row: minmax(0, 20dvh);
     --queue-row: minmax(0, 20dvh);
   }
-  #repos { flex-wrap: nowrap; overflow-x: auto; padding-block: 4px; }
-  #repos .project-chip, .project-group-section, .project-group-list, .project-group-toggle { flex-shrink: 0; }
-  .project-group-section, .project-group-list { flex-wrap: nowrap; }
+  .page-header-row { display: flex; align-items: center; gap: 8px; margin-bottom: 0; }
+  .page-header-actions { float: none; order: 1; margin: 0; }
+  #repos { display: flex; flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; align-items: center; gap: 8px; overflow-x: auto; padding-block: 4px; line-height: normal; }
+  #repos .project-chip, .project-group-toggle { margin: 0; flex-shrink: 0; }
+  .project-group-section, .project-group-list { display: inline-flex; align-items: center; gap: 8px; flex-wrap: nowrap; flex-shrink: 0; }
   .chat-log { padding-top: 12px; }
   #message { font-size: 16px; }
   #config-dialog {

@@ -2472,7 +2472,17 @@ function previewChipOrder(drag, index) {
   for (const tab of drag.tabs) {
     if (tab !== drag.source) cancelElementMotion(tab, ["transform"]);
   }
-  orderWithChipAt(drag.tabs, drag.source, index).forEach((tab, i) => { tab.style.order = i + 1; });
+  const ordered = orderWithChipAt(drag.tabs, drag.source, index);
+  ordered.forEach((tab, i) => { tab.style.order = i + 1; });
+  const parent = drag.source.parentNode;
+  if (parent?.insertBefore) {
+    for (let i = 0; i < index; i++) parent.insertBefore(ordered[i], drag.source);
+    let anchor = drag.source;
+    for (let i = index + 1; i < ordered.length; i++) {
+      if (ordered[i].previousSibling !== anchor) parent.insertBefore(ordered[i], anchor.nextSibling);
+      anchor = ordered[i];
+    }
+  }
   const prevTransform = drag.source.style.transform;
   drag.source.style.transform = "";
   drag.layoutRects = drag.tabs.map((tab) => tab.getBoundingClientRect());

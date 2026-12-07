@@ -2959,6 +2959,41 @@ class ChatBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator("#repos .project-group-toggle").last.get_attribute("id"),
                          "paused-projects-toggle")
 
+    def test_project_header_chevrons_stay_inline_and_chips_span_under_actions(self):
+        self.page.evaluate("""() => {
+          const projects = [
+            ...Array.from({length: 8}, (_, i) => ({
+              id: `sleep-${i}`, name: `sleeping-project-${i}`, repo: `owner/s${i}`, issues: [],
+            })),
+            ...Array.from({length: 3}, (_, i) => ({
+              id: `paused-${i}`, name: `paused-project-${i}`, repo: `owner/p${i}`, issues: [],
+              status: {name: "Paused", type: "backlog"},
+            })),
+          ];
+          updateProjects(projects, true);
+        }""")
+        page = self.page
+        page.locator("#sleeping-projects-toggle").click(timeout=3000)
+        page.locator("#paused-projects-toggle").click(timeout=3000)
+        layout = page.evaluate("""() => {
+          const rect = sel => {
+            const r = document.querySelector(sel).getBoundingClientRect();
+            return {left: r.left, right: r.right, top: r.top, bottom: r.bottom};
+          };
+          const allRepos = rect('[data-project=""]');
+          const sleepToggle = rect('#sleeping-projects-toggle');
+          const firstSleep = rect('[data-project="sleep-0"]');
+          const actions = rect('.page-header-actions');
+          const row2MaxRight = Math.max(...[...document.querySelectorAll('#repos .project-chip, #repos .project-group-toggle')]
+            .map(el => el.getBoundingClientRect())
+            .filter(r => r.top > actions.bottom - 2)
+            .map(r => r.right));
+          return {allRepos, sleepToggle, firstSleep, actions, row2MaxRight};
+        }""")
+        self.assertLess(abs(layout["sleepToggle"]["top"] - layout["allRepos"]["top"]), 2)
+        self.assertLess(abs(layout["firstSleep"]["top"] - layout["sleepToggle"]["top"]), 2)
+        self.assertGreater(layout["row2MaxRight"], layout["actions"]["left"])
+
     def test_project_chip_drag_moves_neighbors_before_drop_and_cancels_cleanly(self):
         self.page.evaluate("""() => {
           const storage = new Map();
