@@ -110,6 +110,26 @@ def state_dir():
     return base / "hex" / "linear"
 
 
+def load_toast_monitors():
+    """Return None for the default primary monitor, or a deduplicated connector list ([] disables toasts)."""
+    path = state_dir() / "toast_monitors.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    monitors = payload.get("monitors") if isinstance(payload, dict) else None
+    if not isinstance(monitors, list):
+        return None
+    return list(dict.fromkeys(item.strip() for item in monitors if isinstance(item, str) and item.strip()))
+
+
+def save_toast_monitors(monitors):
+    """Persist selected progress-toast monitor connectors ([] disables toasts)."""
+    cleaned = list(dict.fromkeys(item.strip() for item in monitors if isinstance(item, str) and item.strip()))
+    _write_private_json(state_dir() / "toast_monitors.json", {"monitors": cleaned})
+    return cleaned
+
+
 def _write_private_json(path, payload):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile("w", encoding="utf-8", prefix=f".{path.name}-",

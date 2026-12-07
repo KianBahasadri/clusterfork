@@ -75,6 +75,12 @@ def _focus_notice(method, signature, *args):
         print(f"Hex progress {method} failed: {error.__cause__ or error}")
 
 
+def progress_monitors(monitors):
+    use_default = monitors is None
+    connectors = [] if use_default else list(monitors)
+    _focus_notice("ProgressMonitors", "(bas)", use_default, connectors)
+
+
 def progress_update(request_id, step, total, label, state="active", *, results=()):
     links = [(item["title"], item["message"], item["url"]) for item in results]
     _focus_notice("Progress", "(suussa(sss))", request_id, step, total, label, state, links)

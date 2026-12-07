@@ -107,9 +107,39 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     assert [widget.get_tooltip_text() for widget in widgets if isinstance(widget, Gtk.DrawingArea)] == [
         "Backlog", "Medium", "Estimate 3", "Bug"]
     assert sum(widget.has_css_class("hex-history-pill") for widget in widgets) == 4
+
+monitors = [
+    {"connector": "eDP-1", "label": "Built-in display (eDP-1) · Primary", "primary": True},
+    {"connector": "DP-1", "label": "External 43\" (DP-1)", "primary": False},
+]
+pushed_monitors = []
+with patch.object(reply, "load_cached_projects", return_value=projects), \
+     patch.object(reply, "fetch_linear_projects", return_value=projects), \
+     patch.object(reply, "available_monitors", return_value=monitors), \
+     patch.object(reply, "progress_monitors", side_effect=pushed_monitors.append):
+    reply.open_request("linear", None, lambda *args: None, lambda: None)
+    win2 = Gtk.Window.list_toplevels()[-1]
+    toast_btn = next(widget for widget in walk(win2) if widget.get_name() == "hex-toast-monitors")
+    assert toast_btn.get_label() == "Toast: eDP-1", toast_btn.get_label()
+    popover = toast_btn.get_popover()
+    checks = {w.get_name(): w for w in walk(popover.get_child()) if isinstance(w, Gtk.CheckButton)}
+    assert checks["hex-toast-monitor-eDP-1"].get_active()
+    assert not checks["hex-toast-monitor-DP-1"].get_active()
+    # Select a second monitor -> multi-monitor selection.
+    checks["hex-toast-monitor-DP-1"].set_active(True)
+    assert toast_btn.get_label() == "Toast: 2 monitors", toast_btn.get_label()
+    assert pushed_monitors[-1] == ["eDP-1", "DP-1"]
+    assert reply.load_toast_monitors() == ["eDP-1", "DP-1"]
+    # Uncheck all -> no monitor at all.
+    checks["hex-toast-monitor-eDP-1"].set_active(False)
+    checks["hex-toast-monitor-DP-1"].set_active(False)
+    assert toast_btn.get_label() == "Toast: Off", toast_btn.get_label()
+    assert pushed_monitors[-1] == []
+    assert reply.load_toast_monitors() == []
+    win2.close()
 '''
         with TemporaryDirectory() as directory:
-            env = {**os.environ, "XDG_RUNTIME_DIR": directory, "GDK_BACKEND": "broadway",
+            env = {**os.environ, "XDG_RUNTIME_DIR": directory, "XDG_STATE_HOME": directory, "GDK_BACKEND": "broadway",
                    "BROADWAY_DISPLAY": ":31", "GTK_A11Y": "none", "PYTHONPATH": str(ROOT / "hex")}
             with subprocess.Popen(["gtk4-broadwayd", ":31"], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as display:

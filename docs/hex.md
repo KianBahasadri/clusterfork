@@ -96,7 +96,10 @@ The shared dialog and training work as soon as the worker starts. The Typing
 tab explains when the destination is unavailable and keeps the draft editable.
 The extension identifies and restores the destination window and guards key
 delivery inside Mutter. Once Hex transcribes a Linear request, the extension
-shows its progress in the bottom-right corner of the primary display. Each
+shows its progress in the bottom-right corner of the selected display(s)
+(defaulting to the primary display, configurable to any subset—including
+multiple displays or none—from the **Toast** monitor chooser in the Linear tab
+and saved under `~/.local/state/hex/linear/toast_monitors.json`). Each
 title starts as a one-line excerpt of the request and, for requests longer than
 six words, updates asynchronously to a 5–6 word summary from local OpenCode
 `claude-haiku-5-5` (`variant: "none"`, bounded timeout, failing open to the
@@ -110,7 +113,7 @@ stay visible for about twenty seconds.
 The panel hides on the
 lock screen and clears when the worker exits. All extension D-Bus methods
 (`Get`, `Activate`, `Ready`, `Key`, `End`,
-`Progress`, `ProgressTitle`, `ProgressClear`) accept calls only from the main process of
+`ProgressMonitors`, `Progress`, `ProgressTitle`, `ProgressClear`) accept calls only from the main process of
 `hex-linear-issue.service`. The panel renders messages as plain text. Key events travel over the local session
 bus and are visible to processes with bus monitoring access. Field-level
 focus tracking uses AT-SPI when the target exposes its editor. The worker

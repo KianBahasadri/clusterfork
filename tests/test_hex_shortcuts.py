@@ -352,6 +352,37 @@ class TypedDictationTests(unittest.TestCase):
             shortcut.capture(released, Event(), playback)
         playback.type.assert_not_called()
 
+    def test_hex_command_restarts_hex_service_once_on_control_version_mismatch(self):
+        mismatch = Mock(returncode=1, stdout=json.dumps({
+            "status": "error",
+            "message": "this hex speaks control version 6, but the running Hex speaks 4; restart Hex",
+        }))
+        ready = Mock(returncode=0, stdout=json.dumps({"capture": {"state": "idle"}}))
+        restarted = Mock(returncode=0, stdout="", stderr="")
+        with patch.object(shortcut.subprocess, "run", side_effect=[mismatch, restarted, ready]) as run:
+            status = shortcut.hex_command("status")
+        self.assertEqual(status, {"capture": {"state": "idle"}})
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["hex", "status", "--json"],
+            ["systemctl", "--user", "restart", "hex.service"],
+            ["hex", "status", "--json"],
+        ])
+
+    def test_hex_command_surfaces_mismatch_when_restart_fails_or_persists(self):
+        mismatch = Mock(returncode=1, stdout=json.dumps({
+            "status": "error",
+            "message": "this hex speaks control version 6, but the running Hex speaks 4; restart Hex",
+        }))
+        failed_restart = Mock(returncode=1, stdout="", stderr="failed")
+        with patch.object(shortcut.subprocess, "run", side_effect=[mismatch, failed_restart]):
+            with self.assertRaisesRegex(shortcut.FilingError, "speaks control version 6"):
+                shortcut.hex_command("status")
+        ok_restart = Mock(returncode=0, stdout="", stderr="")
+        with patch.object(shortcut.subprocess, "run", side_effect=[mismatch, ok_restart, mismatch]) as run:
+            with self.assertRaisesRegex(shortcut.FilingError, "speaks control version 6"):
+                shortcut.hex_command("status")
+        self.assertEqual(run.call_count, 3)
+
 
 class TypedRequestTests(unittest.TestCase):
     def test_progress_excerpt_compacts_whitespace_and_uses_one_ellipsis(self):

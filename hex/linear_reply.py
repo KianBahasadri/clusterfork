@@ -19,8 +19,12 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from linear_images import MAX_IMAGES, MAX_IMAGE_BYTES, MAX_PIXELS, MAX_SIDE, MAX_TOTAL_BYTES, ImageContextError, validate_image
-from linear_issue import fetch_linear_projects, load_cached_projects, load_history
+from linear_issue import (
+    fetch_linear_projects, load_cached_projects, load_history,
+    load_toast_monitors, save_toast_monitors,
+)
 from typing_profiles import PROFILES, load_profiles, save_profiles
+from typing_replay import progress_monitors
 from typing_training import open_training
 
 
@@ -173,6 +177,77 @@ def best_project(names, value):
         return None
     return min((name for name in names if name.casefold().startswith(prefix)),
                key=lambda name: (len(name), name.casefold()), default=None)
+
+
+def _format_monitor_label(connector, display_name="", *, primary=False):
+    name = display_name.strip() if isinstance(display_name, str) else ""
+    base = f"{name} ({connector})" if name and connector not in name else (name or connector)
+    return f"{base} · Primary" if primary else base
+
+
+def available_monitors(display=None):
+    """Return active monitors ordered left-to-right from Mutter DisplayConfig, falling back to GDK."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        _serial, physical, logical, _props = bus.call_sync(
+            "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig", "GetCurrentState", None, None,
+            Gio.DBusCallFlags.NO_AUTO_START, 200, None,
+        ).unpack()
+        names = {
+            spec[0]: (props.get("display-name") or "").strip()
+            for spec, _modes, props in physical
+            if spec and isinstance(spec[0], str)
+        }
+        items = []
+        for x, y, _scale, _transform, primary, specs, _props in logical:
+            for spec in specs:
+                connector = spec[0] if spec and isinstance(spec[0], str) else ""
+                if connector:
+                    items.append((x, y, connector, bool(primary), names.get(connector, "")))
+        items.sort(key=lambda item: (item[0], item[1], item[2]))
+        if items:
+            return [
+                {"connector": conn, "label": _format_monitor_label(conn, name, primary=primary), "primary": primary}
+                for _x, _y, conn, primary, name in items
+            ]
+    except GLib.Error:
+        pass
+
+    target = display or Gdk.Display.get_default()
+    if target is None:
+        return []
+    monitors = target.get_monitors()
+    found = []
+    for index in range(monitors.get_n_items()):
+        monitor = monitors.get_item(index)
+        connector = (monitor.get_connector() or "").strip() or f"monitor-{index + 1}"
+        desc = (monitor.get_description() or monitor.get_model() or "").strip()
+        geom = monitor.get_geometry()
+        found.append((geom.x, geom.y, connector, index == 0, desc))
+    found.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [
+        {"connector": conn, "label": _format_monitor_label(conn, desc, primary=primary), "primary": primary}
+        for _x, _y, conn, primary, desc in found
+    ]
+
+
+def _default_toast_connectors(monitors):
+    for item in monitors:
+        if item.get("primary"):
+            return [item["connector"]]
+    return [monitors[0]["connector"]] if monitors else []
+
+
+def _toast_monitors_button_label(selected, monitors):
+    if selected is None:
+        connectors = _default_toast_connectors(monitors)
+        return f"Toast: {connectors[0]}" if connectors else "Toast: Primary"
+    if not selected:
+        return "Toast: Off"
+    if len(selected) == 1:
+        return f"Toast: {selected[0]}"
+    return f"Toast: {len(selected)} monitors"
 
 
 def history_icon(kind, tooltip, tint=""):
@@ -449,10 +524,23 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
     footer = Gtk.Box(spacing=8)
     paste = Gtk.Button(label="Paste image", halign=Gtk.Align.START)
     footer.append(paste)
-    history_btn = None
+    history_btn = toast_btn = None
     if tabs is not None:
         history_btn = Gtk.Button(label="History", halign=Gtk.Align.START)
         footer.append(history_btn)
+        toast_popover = Gtk.Popover()
+        toast_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                            margin_top=10, margin_bottom=10, margin_start=12, margin_end=12)
+        toast_heading = Gtk.Label(xalign=0)
+        toast_heading.set_markup("<b>Progress toast monitors</b>")
+        toast_box.append(toast_heading)
+        toast_checks = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        toast_box.append(toast_checks)
+        toast_popover.set_child(toast_box)
+        toast_btn = Gtk.MenuButton(name="hex-toast-monitors", popover=toast_popover,
+                                   halign=Gtk.Align.START,
+                                   tooltip_text="Choose which monitors show the Linear progress toast")
+        footer.append(toast_btn)
     draft_hint = Gtk.Label(label="Enter a draft to enable Type text.", visible=False,
                            xalign=0, wrap=True)
     draft_hint.add_css_class("dim-label")
@@ -533,6 +621,60 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         apply_projects(load_cached_projects())
         Thread(target=load_projects, daemon=True).start()
 
+    if toast_btn is not None:
+        toast_monitor_state = {"monitors": [], "selected": load_toast_monitors(), "syncing": False}
+
+        def refresh_toast_monitors(*_args):
+            monitors = available_monitors(window.get_display())
+            saved = load_toast_monitors()
+            toast_monitor_state["monitors"] = monitors
+            toast_monitor_state["selected"] = saved
+            active_set = set(_default_toast_connectors(monitors) if saved is None else saved)
+            known = {item["connector"] for item in monitors}
+            entries = [*monitors, *(
+                {"connector": conn, "label": f"{conn} (disconnected)", "primary": False}
+                for conn in (saved or ()) if conn not in known
+            )]
+            toast_monitor_state["syncing"] = True
+            try:
+                _clear_children(toast_checks)
+                if not entries:
+                    empty = Gtk.Label(label="No monitors detected.", xalign=0)
+                    empty.add_css_class("dim-label")
+                    toast_checks.append(empty)
+                else:
+                    for item in entries:
+                        check = Gtk.CheckButton(label=item["label"], active=item["connector"] in active_set)
+                        check.set_name(f"hex-toast-monitor-{item['connector']}")
+                        check.connect("toggled", on_toast_monitor_toggled)
+                        toast_checks.append(check)
+                toast_btn.set_label(_toast_monitors_button_label(saved, monitors))
+            finally:
+                toast_monitor_state["syncing"] = False
+
+        def on_toast_monitor_toggled(_button):
+            if toast_monitor_state["syncing"]:
+                return
+            checked = []
+            child = toast_checks.get_first_child()
+            while child is not None:
+                if isinstance(child, Gtk.CheckButton) and child.get_active():
+                    name = child.get_name() or ""
+                    if name.startswith("hex-toast-monitor-"):
+                        checked.append(name.removeprefix("hex-toast-monitor-"))
+                child = child.get_next_sibling()
+            try:
+                saved = save_toast_monitors(checked)
+            except OSError:
+                show_error("Could not save progress toast monitor selection.")
+                return
+            toast_monitor_state["selected"] = saved
+            toast_btn.set_label(_toast_monitors_button_label(saved, toast_monitor_state["monitors"]))
+            progress_monitors(saved)
+
+        toast_popover.connect("show", refresh_toast_monitors)
+        refresh_toast_monitors()
+
     def open_shortcuts(_button):
         nonlocal help_window
         if help_window is not None:
@@ -575,6 +717,8 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         paste.set_visible(not on_typing)
         if history_btn is not None:
             history_btn.set_visible(not on_typing)
+        if toast_btn is not None:
+            toast_btn.set_visible(not on_typing)
         project_picker.set_visible(not on_typing)
         scroll.set_margin_top(0 if on_typing else 16)
         answer.set_top_margin(8 if on_typing else 26)

@@ -212,7 +212,13 @@ class Variant {
 }
 const timers = new Map();
 let nextTimer = 1;
+const monitorMap = {'eDP-1': 0, 'DP-1': 1};
+const workAreas = {
+    0: {x: 0, y: 0, width: 1920, height: 1080},
+    1: {x: 1920, y: 0, width: 2560, height: 1440},
+};
 const globalObj = {
+    backend: {get_monitor_manager: () => ({get_monitor_for_connector: (conn) => monitorMap[conn] ?? -1})},
     stage: {context: {get_backend: () => ({get_default_seat: () => ({create_virtual_device: () => ({notify_keyval() {}})})})}},
     display: {connect: () => 1, disconnect() {}, focus_window: null, list_all_windows: () => []},
     get_pointer: () => [0, 0, 0],
@@ -282,7 +288,7 @@ const Main = {
     sessionMode: {isLocked: false, connect: () => 2, disconnect() {}},
     layoutManager: {
         primaryIndex: 0,
-        getWorkAreaForMonitor: () => ({x: 0, y: 0, width: 1920, height: 1080}),
+        getWorkAreaForMonitor: (index) => workAreas[index] ?? null,
         addChrome: (actor, opts) => chromeCalls.push({actor, opts}),
         removeChrome() {},
         connect: () => 3,
@@ -320,7 +326,7 @@ async function denied(sender, method, params = null) {
     });
     assert.equal(error, 'org.freedesktop.DBus.Error.AccessDenied');
 }
-for (const method of ['Get', 'Activate', 'Ready', 'Key', 'End', 'Progress', 'ProgressTitle', 'ProgressClear'])
+for (const method of ['Get', 'Activate', 'Ready', 'Key', 'End', 'ProgressMonitors', 'Progress', 'ProgressTitle', 'ProgressClear'])
     await denied(':1.41', method);
 let windowInfo;
 await focus._handleCall(connection, ':1.32', 'Get', null, {
@@ -337,19 +343,23 @@ await denied(':1.32', 'Get');
 // Authorized requests share one translucent, scrollable panel and stack newest first.
 worker = 32;
 focus.enable();
+const progressMonitors = (...args) => focus._handleCall(connection, ':1.32', 'ProgressMonitors',
+    new Variant('(bas)', args), {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
 const progress = (...args) => focus._handleCall(connection, ':1.32', 'Progress',
     new Variant('(suussa(sss))', args), {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
 const progressTitle = (...args) => focus._handleCall(connection, ':1.32', 'ProgressTitle',
     new Variant('(ss)', args), {return_value() {}, return_dbus_error(e) { assert.fail(e); }});
 await progress('req-1', 1, 4, '<script>\x07first', 'active', []);
-const mainBox = focus._toastBox;
-const rows = focus._toastList;
+const primaryPanel = focus._toastPanels.get(0);
+const mainBox = primaryPanel.box;
+const rows = primaryPanel.list;
 const first = focus._toasts.get('req-1');
+const firstView = primaryPanel.cards.get('req-1');
 assert.equal(chromeCalls[0].actor, mainBox);
 assert.match(mainBox.style, /background-color: rgba\(21, 29, 33, 0\.72\)/);
 assert.equal(mainBox.children[0], rows);
-assert.equal(first.textLabel.text, '<script> first');
-assert.equal(first.textLabel.clutter_text.ellipsize, Pango.EllipsizeMode.END);
+assert.equal(firstView.textLabel.text, '<script> first');
+assert.equal(firstView.textLabel.clutter_text.ellipsize, Pango.EllipsizeMode.END);
 assert.equal(first.total, 4);
 assert.ok(timers.has(first.progressId));
 
@@ -364,8 +374,8 @@ const afterStage2 = first.fraction;
 await progress('req-1', 3, 4, 'Agents processing request', 'active', []);
 const stage3TimerId = first.progressId;
 await progressTitle('req-1', 'Fix Symphony hard refresh tab');
-assert.equal(first.textLabel.text, 'Fix Symphony hard refresh tab');
-assert.equal(first.statusLabel.text, 'Agents processing request');
+assert.equal(firstView.textLabel.text, 'Fix Symphony hard refresh tab');
+assert.equal(firstView.statusLabel.text, 'Agents processing request');
 assert.equal(first.progressId, stage3TimerId);
 const stage3Tick = timers.get(stage3TimerId);
 const stage3Target = (3 - 0.12) / 4;
@@ -384,18 +394,36 @@ assert.equal(first.progressId, 0);
 await progress('req-2', 2, 4, 'Connecting', 'active', []);
 assert.equal(chromeCalls.length, 1);
 assert.equal(rows.children.length, 2);
-assert.equal(rows.children[0], focus._toasts.get('req-2').card);
-assert.equal(rows.children[1], first.card);
-assert.doesNotMatch(first.card.style, /background-color/);
+assert.equal(rows.children[0], primaryPanel.cards.get('req-2').card);
+assert.equal(rows.children[1], firstView.card);
+assert.doesNotMatch(firstView.card.style, /background-color/);
 assert.deepEqual(mainBox.pos, [1920 - 320 - 24, 1080 - 96 - 24]);
+
+// ProgressMonitors supports multiple monitors, switching monitors live, and disabling all monitors.
+await progressMonitors(false, ['eDP-1', 'DP-1']);
+assert.equal(focus._toastPanels.size, 2);
+const secondPanel = focus._toastPanels.get(1);
+assert.equal(secondPanel.list.children.length, 2);
+assert.equal(secondPanel.cards.get('req-1').textLabel.text, 'Fix Symphony hard refresh tab');
+assert.deepEqual(secondPanel.box.pos, [1920 + 2560 - 320 - 24, 1440 - 96 - 24]);
+await progressMonitors(false, []);
+assert.equal(focus._toastPanels.size, 0);
+assert.equal(secondPanel.box.destroyed, true);
+assert.equal(mainBox.destroyed, true);
+await progressMonitors(true, []);
+assert.equal(focus._toastPanels.size, 1);
+const restoredPanel = focus._toastPanels.get(0);
+const restoredBox = restoredPanel.box;
+const restoredRows = restoredPanel.list;
+const restoredFirstView = restoredPanel.cards.get('req-1');
 
 // Lock screen hides toast container; unlock restores it.
 Main.sessionMode.isLocked = true;
 focus._syncToastVisibility();
-assert.equal(mainBox.visible, false);
+assert.equal(restoredBox.visible, false);
 Main.sessionMode.isLocked = false;
 focus._syncToastVisibility();
-assert.equal(mainBox.visible, true);
+assert.equal(restoredBox.visible, true);
 
 const url = 'https://linear.app/fixture/issue/KIAN-1';
 await progress('req-1', 4, 4, '', 'done', [
@@ -403,26 +431,26 @@ await progress('req-1', 4, 4, '', 'done', [
 ]);
 assert.equal(first.progressId, 0);
 assert.ok(timers.has(first.ttlId));
-assert.equal(first.bar.visible, false);
-assert.equal(first.statusLabel.visible, false);
-assert.equal(first.links.children.length, 1);
-assert.equal(first.links.children[0].label, 'Open KIAN-1');
-first.links.children[0].signals.clicked[0]();
+assert.equal(restoredFirstView.bar.visible, false);
+assert.equal(restoredFirstView.statusLabel.visible, false);
+assert.equal(restoredFirstView.links.children.length, 1);
+assert.equal(restoredFirstView.links.children[0].label, 'Open KIAN-1');
+restoredFirstView.links.children[0].signals.clicked[0]();
 await Promise.resolve();
 assert.deepEqual(launchedUrls, [url]);
 const fade = timers.get(first.ttlId);
 timers.delete(first.ttlId);
 assert.equal(fade(), GLib.SOURCE_REMOVE);
 assert.equal(focus._toasts.has('req-1'), false);
-assert.equal(rows.children.length, 1);
+assert.equal(restoredRows.children.length, 1);
 
 await progress('req-2', 4, 4, 'Linear request failed', 'error', [
     ['Partial result', 'One issue still needs attention', 'https://linear.app/fixture/project/example'],
 ]);
-const error = focus._toasts.get('req-2');
-assert.equal(error.statusLabel.text, 'Linear request failed');
-assert.equal(error.links.children[0].text, 'One issue still needs attention');
-assert.equal(error.links.children[1].label, 'Open in Linear');
+const errorView = restoredPanel.cards.get('req-2');
+assert.equal(errorView.statusLabel.text, 'Linear request failed');
+assert.equal(errorView.links.children[0].text, 'One issue still needs attention');
+assert.equal(errorView.links.children[1].label, 'Open in Linear');
 
 // Extra entries remain available in the scroll view. Disabling clears timers.
 for (let i = 0; i < 10; i++) {
@@ -431,7 +459,7 @@ for (let i = 0; i < 10; i++) {
 assert.equal(focus._toasts.size, 11);
 focus.disable();
 assert.equal(focus._toasts.size, 0);
-assert.equal(focus._toastBox, null);
+assert.equal(focus._toastPanels.size, 0);
 assert.equal(timers.size, 0);
 """
         extension = Path(__file__).resolve().parents[1] / "hex/gnome/hex-focus@clusterfork/extension.js"

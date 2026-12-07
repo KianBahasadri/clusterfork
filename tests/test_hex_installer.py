@@ -27,7 +27,8 @@ class HexProgressExtensionTests(unittest.TestCase):
         self.assertIn("Pango.EllipsizeMode.END", source)
         self.assertIn("new St.DrawingArea", source)
         self.assertIn("GLib.Source.remove(entry.progressId)", source)
-        self.assertIn("onComplete: () => this._removeToast(id)", source)
+        self.assertIn("this._removeToast(id)", source)
+        self.assertIn("ProgressMonitors", source)
         self.assertNotIn("'Dismiss'", source)
 
 

@@ -21,10 +21,10 @@ from uuid import uuid4
 
 from linear_images import MAX_IMAGES, MAX_TOTAL_BYTES, ImageContextError, validate_image
 
-from linear_issue import Dictation, FilingError, ReplyNeeded, file_dictation, record_history
+from linear_issue import Dictation, FilingError, ReplyNeeded, file_dictation, load_toast_monitors, record_history
 from typing_replay import (
     Playback, TypingError, capture_destination, on_main_thread,
-    progress_clear, progress_title, progress_update,
+    progress_clear, progress_monitors, progress_title, progress_update,
 )
 
 
@@ -53,13 +53,30 @@ TITLE_SUMMARY_PROMPT = (
 )
 
 
-def hex_command(*arguments, timeout=15):
+def _is_control_version_mismatch(message):
+    return isinstance(message, str) and "speaks control version" in message.lower()
+
+
+def _restart_hex_service():
+    try:
+        restarted = subprocess.run(["systemctl", "--user", "restart", "hex.service"],
+                                   capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return restarted.returncode == 0
+
+
+def hex_command(*arguments, timeout=15, _restarted=False):
     result = subprocess.run(["hex", *arguments, "--json"], capture_output=True, text=True, timeout=timeout)
     response = json.loads(result.stdout)
     if result.returncode == 4 and response.get("code") == "no-speech":
         return {"status": "transcript", "text": ""}
     if result.returncode or response.get("status") == "error":
-        raise FilingError(response.get("message") or "Hex could not record or transcribe this dictation.")
+        message = response.get("message") or "Hex could not record or transcribe this dictation."
+        if not _restarted and arguments == ("status",) and _is_control_version_mismatch(message) and _restart_hex_service():
+            print("Hex CLI and running hex.service control versions diverged; restarted hex.service.")
+            return hex_command(*arguments, timeout=timeout, _restarted=True)
+        raise FilingError(message)
     return response
 
 
@@ -245,6 +262,7 @@ def request_from_text(transcript, title, request_id, images=(), suggested_projec
 
 
 def _queue_linear(jobs, request, stopping=None):
+    progress_monitors(load_toast_monitors())
     progress_update(request.issue_id, 1, 4, progress_excerpt(request.transcript), "active")
     jobs.put(request)
     start_title_summary(request.issue_id, request.transcript, stopping)
@@ -557,6 +575,7 @@ def listen(dry_run):
         for signum in (signal.SIGTERM, signal.SIGINT):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, stop)
         Thread(target=process_jobs, args=(jobs, dry_run, stopping), daemon=True).start()
+        progress_monitors(load_toast_monitors())
         for name, label in ((SHORTCUT, "Linear dictation"), (TYPING_SHORTCUT, "Typed dictation")):
             print(f"{label} shortcut ready: {triggers.get(name) or 'unbound'}.")
         loop.run()
