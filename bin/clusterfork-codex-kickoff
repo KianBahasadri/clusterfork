@@ -109,7 +109,7 @@ def run(*, dry_run=False):
         selected.append(name)
     if dry_run or not selected:
         return 0
-    # Reuse rotate-codex --local --kickoff's sequential pings, refresh handling
+    # Reuse rotate-codex --kickoff's sequential pings, refresh handling
     # and restoration of the previous account, including failed requests.
     return backend.kickoff(selected)
 

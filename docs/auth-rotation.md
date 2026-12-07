@@ -136,13 +136,12 @@ has no general interrupted-sweep cleanup guarantee.
 
 `clusterfork-codex-kickoff` checks saved local Codex accounts against the same
 `codex-usage.json` cache and directory overrides as automatic rotation. It sends
-the existing `rotate-codex --local --kickoff` ping only when the five-hour window
+the existing `rotate-codex --kickoff` ping only when the five-hour window
 has exactly 0% used and either no pending reset or the provider's full five-hour
 countdown. Unused accounts report a moving reset five hours from each reading;
 that placeholder is eligible. A running window rounded to 0% with a shorter
 countdown is left alone. Each account gets one ping even when several profile
-names share it. All local profiles participate, including `kian`; cloud-only
-accounts are excluded.
+names share it. All saved local profiles participate, including `kian`.
 
 Readings must be at most 300 seconds old, matching Conky's local cache validity,
 and respect any shorter age limit advertised by the source.
