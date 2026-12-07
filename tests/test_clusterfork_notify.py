@@ -898,6 +898,7 @@ class NotifyCommandTests(NotifyFixture):
             "  notify  ›  on\n"
             "\n"
             "       bell           on  100%\n"
+            "       turn-bell      off\n"
             f"       phone          on  {PHONE_URL}\n"
             "\n"
             "       claude         on\n"
@@ -925,7 +926,7 @@ class NotifyCommandTests(NotifyFixture):
         self.assertEqual(first.stdout, "  ✓  bell  off\n")
         self.assertEqual(
             (self.cf_dir / "notify-prefs").read_text(),
-            "bell=0\nphone=1\nclaude=1\ncodex=1\ncommand-code=1\ngrok=1\nantigravity=1\ncursor=1\nopencode=1\nvolume=100\n",
+            "bell=0\nphone=1\nclaude=1\ncodex=1\ncommand-code=1\ngrok=1\nantigravity=1\ncursor=1\nopencode=1\nvolume=100\nturn-bell=0\n",
         )
 
         silent = self.run_notifier(dotenv=f"CLUSTERFORK_NTFY_URL={PHONE_URL}\n")
@@ -956,7 +957,7 @@ class NotifyCommandTests(NotifyFixture):
         self.assertEqual(off.stdout, "  ✓  all  off\n")
         self.assertEqual(
             (self.cf_dir / "notify-prefs").read_text(),
-            "bell=0\nphone=0\nclaude=0\ncodex=0\ncommand-code=0\ngrok=0\nantigravity=0\ncursor=0\nopencode=0\nvolume=100\n",
+            "bell=0\nphone=0\nclaude=0\ncodex=0\ncommand-code=0\ngrok=0\nantigravity=0\ncursor=0\nopencode=0\nvolume=100\nturn-bell=0\n",
         )
         status = self.run_cli()
         self.assertTrue(status.stdout.startswith("  notify  ›  off\n"))
@@ -1179,6 +1180,31 @@ class NotifyCommandTests(NotifyFixture):
         bad = self.run_cli("volume", "101")
         self.assertEqual(bad.returncode, 1)
         self.assertIn("expected 0-100, not 101", bad.stderr)
+
+    def test_turn_bell_precedes_spoken_name_and_survives_all_off(self):
+        order_log = self.root / "mpv-order.log"
+        self._write_mock(
+            "mpv",
+            'if [[ "${!#}" == - ]]; then cat >/dev/null; fi\n'
+            f'printf "%s\\n" "${{!#}}" >>"{order_log}"\n',
+        )
+        on = self.run_cli("turn-bell", "on")
+        self.assertEqual(on.returncode, 0, on.stderr)
+        self.assertEqual(on.stdout, "  ✓  turn-bell  on\n")
+        self.assertIn("turn-bell=1\n", (self.cf_dir / "notify-prefs").read_text())
+
+        proc = self.run_notifier()
+        self.assertEqual(proc.returncode, 0)
+        targets = order_log.read_text().splitlines()
+        self.assertEqual(len(targets), 2)
+        self.assertTrue(targets[0].endswith("bell.mp3"), targets)
+        self.assertEqual(targets[1], "-")
+
+        self.run_cli("all", "off")
+        self.assertIn("turn-bell=1\n", (self.cf_dir / "notify-prefs").read_text())
+        toggle = self.run_cli("turn-bell")
+        self.assertEqual(toggle.stdout, "  ✓  turn-bell  off\n")
+        self.assertIn("turn-bell=0\n", (self.cf_dir / "notify-prefs").read_text())
 
     def test_colored_status_with_clicolor_force(self):
         proc = self.run_cli(

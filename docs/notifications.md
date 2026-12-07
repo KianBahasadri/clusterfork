@@ -77,6 +77,7 @@ notify all off          # requires on/off; does not change volume
 notify all on
 notify volume 40        # mpv 0–100, default 100; no tty volume control
 notify bell             # toggle channel
+notify turn-bell on     # play bell.mp3 before speaking the repo name (default off)
 notify phone on         # set channel
 notify grok off         # agent's bell and phone
 notify test             # both channels

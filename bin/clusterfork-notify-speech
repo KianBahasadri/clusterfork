@@ -43,7 +43,7 @@ VOICES = (
 )
 PROVIDER = "CPUExecutionProvider"
 INFERENCE_THREADS = 1
-SYNTHESIS_OPTIONS = {"speed": 1.0, "volume": 1.0, "target_rms": 0.28, "peak_ceiling": 0.98}
+SYNTHESIS_OPTIONS = {"speed": 1.0, "volume": 1.0, "target_rms": 0.45, "peak_ceiling": 0.99}
 
 PRONUNCIATIONS = {
     "kian": "key on",
@@ -187,7 +187,9 @@ def model_files(directory: Path) -> tuple[Path, Path]:
     return model, voices
 
 
-def _maximize_loudness(samples, *, target_rms: float, peak_ceiling: float, volume: float):
+def _maximize_loudness(
+    samples, *, target_rms: float, peak_ceiling: float, volume: float, sample_rate: int = 24000
+):
     import numpy as np
 
     audio = np.asarray(samples, dtype=np.float32)
@@ -197,11 +199,17 @@ def _maximize_loudness(samples, *, target_rms: float, peak_ceiling: float, volum
     peak = float(np.max(np.abs(audio)))
     if peak <= 0.0:
         return audio
+    active_idx = np.flatnonzero(np.abs(audio) > 0.015 * peak)
+    if active_idx.size:
+        pad = int(sample_rate * 0.035)
+        start = max(0, int(active_idx[0]) - pad)
+        end = min(audio.size, int(active_idx[-1]) + pad + 1)
+        audio = audio[start:end]
     active = audio[np.abs(audio) > 0.02 * peak]
     rms = float(np.sqrt(np.mean(active * active))) if active.size else peak
-    gain = min(target_rms / rms, 10.0) if rms > 0.0 else 1.0
+    gain = min(target_rms / rms, 12.0) if rms > 0.0 else 1.0
     boosted = audio * gain
-    threshold = min(0.85, peak_ceiling * 0.88)
+    threshold = min(0.72, peak_ceiling * 0.75)
     headroom = max(peak_ceiling - threshold, 1e-4)
     mag = np.abs(boosted)
     excess = np.maximum(mag - threshold, 0.0)
@@ -226,6 +234,7 @@ def synthesize(spoken: str, model: Path, voices_path: Path, voice: str, lang: st
         target_rms=float(SYNTHESIS_OPTIONS["target_rms"]),
         peak_ceiling=float(SYNTHESIS_OPTIONS["peak_ceiling"]),
         volume=float(SYNTHESIS_OPTIONS["volume"]),
+        sample_rate=sample_rate,
     )
     pcm = np.clip(leveled * 32767.0, -32768, 32767).astype(np.int16)
     with BytesIO() as audio:

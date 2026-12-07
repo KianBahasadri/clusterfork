@@ -416,7 +416,7 @@ channels=()
 triggered_at="$(notify_history_timestamp 2>/dev/null || true)"
 if [[ "${NOTIFY_PREF[bell]}" == 1 ]]; then
   if [[ -n "$spoken_name" ]]; then
-    notify_speak "$spoken_name" &
+    notify_speak_alert "$clusterfork_dir" "$spoken_name" &
   else
     notify_play_bell "$clusterfork_dir" &
   fi

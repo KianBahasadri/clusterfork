@@ -131,6 +131,6 @@ class SpeechCacheTests(unittest.TestCase):
         t = np.linspace(0, 0.5, 12000, dtype=np.float32)
         raw = 0.08 * np.sin(2 * np.pi * 220 * t)
         raw[500] = 0.95
-        leveled = speech._maximize_loudness(raw, target_rms=0.28, peak_ceiling=0.98, volume=1.0)
-        self.assertLessEqual(float(np.max(np.abs(leveled))), 0.98 + 1e-5)
-        self.assertGreater(float(np.sqrt(np.mean(leveled * leveled))), 0.22)
+        leveled = speech._maximize_loudness(raw, target_rms=0.45, peak_ceiling=0.99, volume=1.0)
+        self.assertLessEqual(float(np.max(np.abs(leveled))), 0.99 + 1e-5)
+        self.assertGreater(float(np.sqrt(np.mean(leveled * leveled))), 0.35)
