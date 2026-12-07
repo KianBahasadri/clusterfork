@@ -54,7 +54,7 @@ Paths below are relative to the repository unless prefixed with `~`.
 | `hex/hex-vocabulary-review.service` | `~/.config/systemd/user/hex-vocabulary-review.service` |
 | `hex/linear_*`, `hex/linear-agent.md`, `hex/linear-workspace.json`, and the OpenCode plugin | `~/.config/hex/linear/`, including the execution and read-only preview agents and workspace MCP config |
 | `hex/hex-linear-issue.service` and Linear Dictation desktop entry | `~/.config/systemd/user/` and `~/.local/share/applications/` |
-| `hex/browser-extension/` and Native Messaging host manifests | `~/.config/hex/browser-extension/` (`native_host.py` executable `0755`) and `io.github.kianbahasadri.hex_typing.json` in Chromium, Chrome, and Brave `NativeMessagingHosts/` |
+| `hex/browser-extension/` and Firefox Native Messaging host manifest | `~/.config/hex/browser-extension/` (`native_host.py` and `sign.sh` executable `0755`) and `~/.mozilla/native-messaging-hosts/io.github.kianbahasadri.hex_typing.json` |
 | `hex/rewrite.json`, `hex/prompt.md`, `hex/vocabulary.json` | Global rewrite fields and merged vocabulary, applied through the running Hex CLI |
 | `hex/microphones/pcm2902/` (opt-in) | WirePlumber fragment, user service drop-in, and `~/.local/bin/disable-laptop-capture.py`; [profile usage](hex.md#optional-pcm2902-microphone-profile) |
 

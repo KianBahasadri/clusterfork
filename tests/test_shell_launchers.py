@@ -702,6 +702,24 @@ class MockTmuxTests(unittest.TestCase):
         log = self._log()
         self.assertIn("agy --dangerously-skip-permissions --settings", log)
         self.assertIn(f'{{"trustedWorkspaces": ["{REPO_ROOT}"]}}', log)
+        self.assertNotIn("--continue", log)
+
+    def test_ag_bare_resumes_last_directory_session(self):
+        target = self.tmp_path / "proj"
+        target.mkdir()
+        self.log.unlink(missing_ok=True)
+        self._script_run(f"'source bash_profile.sh; cd {target} && ag'")
+        log = self._log()
+        self.assertIn(
+            f'agy --dangerously-skip-permissions --settings {{"trustedWorkspaces": ["{target}"]}} --continue',
+            log,
+        )
+        self.log.unlink(missing_ok=True)
+        self._script_run(f"'source bash_profile.sh; cd {target} && ag models'")
+        log = self._log()
+        self.assertIn("agy --dangerously-skip-permissions --settings", log)
+        self.assertIn("models", log)
+        self.assertNotIn("--continue", log)
 
     def test_tmux_failure_propagates(self):
         self.log.unlink(missing_ok=True)

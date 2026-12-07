@@ -1,263 +1,401 @@
-const DRAFT_KEY = "hex_typing_draft";
+'use strict';
 
-const els = {
-  targetTab: document.getElementById("target-tab"),
-  statusBadge: document.getElementById("status-badge"),
-  errorBanner: document.getElementById("error-banner"),
-  untrainedBanner: document.getElementById("untrained-banner"),
-  profileThoughts: document.getElementById("profile-thoughts"),
-  profileCopy: document.getElementById("profile-copy"),
-  focusBreaks: document.getElementById("focus-breaks"),
-  progressPanel: document.getElementById("progress-panel"),
-  progressLabel: document.getElementById("progress-label"),
-  progressTime: document.getElementById("progress-time"),
-  progressBar: document.getElementById("progress-bar"),
-  progressFill: document.getElementById("progress-fill"),
-  pauseBtn: document.getElementById("pause-btn"),
-  stopBtn: document.getElementById("stop-btn"),
-  draftInput: document.getElementById("draft-input"),
-  clearBtn: document.getElementById("clear-btn"),
-  startBtn: document.getElementById("start-btn"),
-};
+const DRAFT_KEY = 'hexTypingDraft';
+const inSidebar = browser.extension?.getViews?.({ type: 'sidebar' })?.includes(window) === true;
 
-let activeTab = null;
+const stateLabel = document.getElementById('stateLabel');
+const thoughtsButton = document.getElementById('thoughts');
+const copyButton = document.getElementById('copy');
+const breaksButton = document.getElementById('breaks');
+const pinButton = document.getElementById('pin');
+const draftInput = document.getElementById('draft');
+const progressRow = document.getElementById('progressRow');
+const progressBar = document.getElementById('progressBar');
+const progressFill = document.getElementById('progressFill');
+const progressText = document.getElementById('progressText');
+const startButton = document.getElementById('start');
+const pauseButton = document.getElementById('pause');
+const stopButton = document.getElementById('stop');
+const clearButton = document.getElementById('clear');
+const statusElement = document.getElementById('status');
+const repoLink = document.getElementById('repoLink');
+const versionStatus = document.getElementById('versionStatus');
+const versionLabel = document.getElementById('versionLabel');
+const statusIconOk = document.getElementById('statusIconOk');
+const statusIconUpdate = document.getElementById('statusIconUpdate');
+const statusIconUnknown = document.getElementById('statusIconUnknown');
+
+const manifest = browser.runtime.getManifest();
+const extensionVersion = manifest.version;
+const homepageUrl = typeof manifest.homepage_url === 'string' ? manifest.homepage_url : '';
+const frameTargets = new Map();
+
+let activeTabId;
+let activeWindowId;
+let unavailablePage = false;
+let syncId = 0;
+let starting = false;
+let errorMessage = '';
+let currentSession = null;
 let nativeState = {
-  selected: "thoughts",
+  selected: 'thoughts',
   focus_breaks: false,
   trained: { thoughts: false, copy: false },
-  profiles: { thoughts: "Thinking typing", copy: "Copy typing" },
+  profiles: { thoughts: 'Thinking typing', copy: 'Copy typing' },
 };
-let pollTimer = null;
 
-function sendMessage(payload) {
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage(payload, (response) => {
-      if (chrome.runtime.lastError) {
-        resolve({ ok: false, error: chrome.runtime.lastError.message });
-        return;
-      }
-      resolve(response || { ok: false, error: "No response from background worker." });
-    });
-  });
-}
+if (inSidebar) document.body.classList.add('sidebar');
+pinButton.textContent = inSidebar ? 'Unpin' : 'Pin';
+pinButton.title = inSidebar ? 'Close the sidebar' : 'Open in the sidebar';
+versionLabel.textContent = `v${extensionVersion}`;
+if (homepageUrl) repoLink.setAttribute('href', homepageUrl);
+renderUpdateStatus('checking');
 
-function showError(message) {
-  if (!message) {
-    els.errorBanner.hidden = true;
-    els.errorBanner.textContent = "";
-    return;
+function renderUpdateStatus(status, latestVersion) {
+  const latest = typeof latestVersion === 'string' ? latestVersion : '';
+  let message = 'Could not check for updates';
+  let activeIcon = statusIconUnknown;
+  let href = '';
+
+  if (status === 'checking') {
+    message = 'Checking for updates…';
+  } else if (status === 'up-to-date') {
+    message = latest ? `Up to date (v${latest})` : 'Up to date';
+    activeIcon = statusIconOk;
+  } else if (status === 'update-available') {
+    message = latest ? `Update available: v${latest}` : 'Update available';
+    activeIcon = statusIconUpdate;
+    if (homepageUrl) href = `${homepageUrl}/releases/latest`;
   }
-  els.errorBanner.textContent = message;
-  els.errorBanner.hidden = false;
+
+  for (const icon of [statusIconOk, statusIconUpdate, statusIconUnknown]) {
+    icon.hidden = icon !== activeIcon;
+    icon.title = icon === activeIcon ? message : '';
+  }
+  versionStatus.title = message;
+  if (href) versionStatus.setAttribute('href', href);
+  else versionStatus.removeAttribute('href');
 }
 
-function selectedProfile() {
-  return els.profileCopy.checked ? "copy" : "thoughts";
-}
-
-function updateUntrainedBanner() {
-  const profile = selectedProfile();
-  const isTrained = Boolean(nativeState.trained?.[profile]);
-  if (isTrained) {
-    els.untrainedBanner.hidden = true;
-    els.untrainedBanner.textContent = "";
+async function checkForUpdates() {
+  const response = await browser.runtime
+    .sendMessage({ type: 'get-update-status' })
+    .catch(() => null);
+  if (response?.status === 'up-to-date' || response?.status === 'update-available') {
+    renderUpdateStatus(response.status, response.latestVersion);
   } else {
-    const label = nativeState.profiles?.[profile] || profile;
-    els.untrainedBanner.textContent = `${label} is untrained. Using default BioCadence timing.`;
-    els.untrainedBanner.hidden = false;
+    renderUpdateStatus('unknown');
   }
 }
 
-function setBadge(text, variant = "idle") {
-  els.statusBadge.textContent = text;
-  els.statusBadge.className = `badge badge-${variant}`;
+function pickBestTarget() {
+  let best = null;
+  for (const [frameId, info] of frameTargets.entries()) {
+    if (!info || !info.hasTarget) continue;
+    if (
+      !best ||
+      (info.focused && !best.focused) ||
+      (info.focused === best.focused && info.updatedAt > best.updatedAt)
+    ) {
+      best = { frameId, ...info };
+    }
+  }
+  return best;
 }
 
-function formatTabLabel(tab) {
-  if (!tab) return "No active tab detected";
-  try {
-    const host = new URL(tab.url).host;
-    return host ? `${tab.title || host} (${host})` : (tab.title || tab.url);
-  } catch {
-    return tab.title || tab.url || "Active tab";
-  }
+function isSessionActive(session) {
+  return Boolean(session && (session.state === 'running' || session.state === 'paused'));
 }
 
-function renderSession(session) {
-  const running = session && (session.state === "running" || session.state === "paused");
-  if (!session || session.state === "idle") {
-    els.progressPanel.hidden = true;
-    setBadge("Ready", "idle");
-    els.startBtn.disabled = !activeTab || !els.draftInput.value;
-    return;
-  }
+function render() {
+  const running = isSessionActive(currentSession);
+  const selected = nativeState.selected === 'copy' ? 'copy' : 'thoughts';
+  const target = pickBestTarget();
 
-  const pct = Math.round((session.progress || 0) * 100);
-  els.progressBar.setAttribute("aria-valuenow", String(pct));
-  els.progressFill.style.width = `${pct}%`;
-  els.progressTime.textContent = `${session.elapsedSec.toFixed(1)}s / ${session.durationSec.toFixed(1)}s`;
+  thoughtsButton.setAttribute('aria-pressed', String(selected === 'thoughts'));
+  copyButton.setAttribute('aria-pressed', String(selected === 'copy'));
+  breaksButton.setAttribute('aria-pressed', String(Boolean(nativeState.focus_breaks)));
+  thoughtsButton.disabled = running;
+  copyButton.disabled = running;
+  breaksButton.disabled = running;
 
-  if (session.state === "running") {
-    els.progressPanel.hidden = false;
-    els.progressLabel.textContent = `Typing in ${session.tabTitle} (${pct}%)`;
-    els.pauseBtn.textContent = "Pause";
-    els.pauseBtn.disabled = false;
-    els.stopBtn.disabled = false;
-    els.startBtn.disabled = true;
-    setBadge("Typing", "good");
-    showError("");
-  } else if (session.state === "paused") {
-    els.progressPanel.hidden = false;
-    els.progressLabel.textContent = `Paused on ${session.tabTitle} (${pct}%)`;
-    els.pauseBtn.textContent = "Resume";
-    els.pauseBtn.disabled = false;
-    els.stopBtn.disabled = false;
-    els.startBtn.disabled = true;
-    setBadge("Paused", "caution");
-  } else if (session.state === "completed") {
-    els.progressPanel.hidden = false;
-    els.progressLabel.textContent = `Finished typing in ${session.tabTitle}`;
-    els.pauseBtn.disabled = true;
-    els.stopBtn.disabled = true;
-    els.startBtn.disabled = !activeTab || !els.draftInput.value;
-    setBadge("Done", "good");
-    stopPolling();
-  } else if (session.state === "stopped") {
-    els.progressPanel.hidden = true;
-    els.startBtn.disabled = !activeTab || !els.draftInput.value;
-    setBadge("Stopped", "caution");
-    stopPolling();
-  } else if (session.state === "error") {
-    els.progressPanel.hidden = true;
-    els.startBtn.disabled = !activeTab || !els.draftInput.value;
-    setBadge("Error", "danger");
-    showError(session.error || "Background typing stopped with an error.");
-    stopPolling();
-  }
+  draftInput.disabled = running;
+  clearButton.disabled = running || !draftInput.value;
+
+  const canStart =
+    !running &&
+    !starting &&
+    !unavailablePage &&
+    Number.isInteger(activeTabId) &&
+    Boolean(draftInput.value);
+  startButton.disabled = !canStart;
+  startButton.hidden = running;
+  pauseButton.hidden = !running;
+  stopButton.hidden = !running;
 
   if (running) {
-    startPolling();
+    pauseButton.textContent = currentSession.state === 'paused' ? 'Resume' : 'Pause';
+    pauseButton.disabled = false;
+    stopButton.disabled = false;
   }
+
+  const showProgress =
+    currentSession &&
+    (currentSession.state === 'running' ||
+      currentSession.state === 'paused' ||
+      currentSession.state === 'completed');
+  progressRow.hidden = !showProgress;
+  if (showProgress) {
+    const pct = Math.round((currentSession.progress || 0) * 100);
+    progressBar.setAttribute('aria-valuenow', String(pct));
+    progressFill.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+    progressText.value = `${pct}%`;
+  }
+
+  if (currentSession?.state === 'running') {
+    stateLabel.value = 'Typing';
+  } else if (currentSession?.state === 'paused') {
+    stateLabel.value = 'Paused';
+  } else if (currentSession?.state === 'completed') {
+    stateLabel.value = 'Done';
+  } else if (currentSession?.state === 'stopped') {
+    stateLabel.value = 'Stopped';
+  } else if (currentSession?.state === 'error') {
+    stateLabel.value = 'Error';
+  } else {
+    stateLabel.value = 'Ready';
+  }
+
+  renderStatus(target, selected);
 }
 
-function startPolling() {
-  if (pollTimer !== null) return;
-  pollTimer = setInterval(async () => {
-    const res = await sendMessage({ action: "get_session" });
-    if (res.ok) renderSession(res.session);
-  }, 300);
+function renderStatus(target, selected) {
+  let message = '';
+  let isError = false;
+
+  if (errorMessage) {
+    message = errorMessage;
+    isError = true;
+  } else if (currentSession?.state === 'error' && currentSession.error) {
+    message = currentSession.error;
+    isError = true;
+  } else if (currentSession?.state === 'running') {
+    message = `Typing into ${currentSession.targetLabel} (${currentSession.elapsedSec.toFixed(1)}s / ${currentSession.durationSec.toFixed(1)}s).`;
+  } else if (currentSession?.state === 'paused') {
+    message = `Paused on ${currentSession.targetLabel} (${currentSession.elapsedSec.toFixed(1)}s / ${currentSession.durationSec.toFixed(1)}s).`;
+  } else if (currentSession?.state === 'completed') {
+    message = `Finished typing into ${currentSession.targetLabel}.`;
+  } else if (unavailablePage) {
+    message = 'Unavailable on this page.';
+  } else if (!target) {
+    message = 'Click inside a text box on the page before typing.';
+  } else if (!nativeState.trained?.[selected]) {
+    const profileLabel = nativeState.profiles?.[selected] || selected;
+    message = `Target: ${target.label} · ${profileLabel} is untrained (using default BioCadence timing).`;
+  } else {
+    message = `Target: ${target.label}`;
+  }
+
+  statusElement.textContent = message;
+  statusElement.classList.toggle('error', isError);
 }
 
-function stopPolling() {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+async function syncOptions(selected, focusBreaks) {
+  errorMessage = '';
+  nativeState = { ...nativeState, selected, focus_breaks: focusBreaks };
+  render();
+  const response = await browser.runtime
+    .sendMessage({ type: 'set-options', selected, focus_breaks: focusBreaks })
+    .catch((err) => ({ ok: false, error: err?.message || String(err) }));
+  if (response?.ok) {
+    nativeState = response;
+  } else if (response?.error) {
+    errorMessage = response.error;
   }
-}
-
-async function syncOptions() {
-  const res = await sendMessage({
-    action: "set_options",
-    selected: selectedProfile(),
-    focus_breaks: els.focusBreaks.checked,
-  });
-  if (res.ok) {
-    nativeState = res;
-    updateUntrainedBanner();
-    showError("");
-  } else if (res.error) {
-    showError(res.error);
-  }
+  render();
 }
 
 async function startTyping() {
-  const text = els.draftInput.value;
-  if (!text || !activeTab) return;
-  showError("");
-  els.startBtn.disabled = true;
-  const res = await sendMessage({
-    action: "start_typing",
-    tabId: activeTab.id,
-    tabTitle: activeTab.title || "Active tab",
-    tabUrl: activeTab.url || "",
-    text,
-    profile: selectedProfile(),
-    focus_breaks: els.focusBreaks.checked,
-  });
-  if (!res.ok) {
-    showError(res.error || "Could not start background typing.");
-    els.startBtn.disabled = !els.draftInput.value;
+  const text = draftInput.value;
+  if (!text || !Number.isInteger(activeTabId) || unavailablePage || starting) return;
+  errorMessage = '';
+  starting = true;
+  render();
+
+  const target = pickBestTarget();
+  const response = await browser.runtime
+    .sendMessage({
+      type: 'start-typing',
+      tabId: activeTabId,
+      frameId: target ? target.frameId : 0,
+      targetLabel: target ? target.label : 'editor',
+      text,
+      profile: nativeState.selected === 'copy' ? 'copy' : 'thoughts',
+      focus_breaks: Boolean(nativeState.focus_breaks),
+    })
+    .catch((err) => ({ ok: false, error: err?.message || String(err) }));
+
+  starting = false;
+  if (!response?.ok) {
+    errorMessage = response?.error || 'Could not start background typing.';
+    render();
     return;
   }
-  renderSession(res.session);
+  currentSession = response.session;
+  render();
 }
 
-async function init() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  activeTab = tab || null;
-  els.targetTab.textContent = formatTabLabel(activeTab);
+async function syncTab(tabId, focusDraft = false) {
+  const requestId = (syncId += 1);
+  activeTabId = tabId;
+  frameTargets.clear();
 
-  const stored = await chrome.storage.local.get(DRAFT_KEY);
-  if (typeof stored[DRAFT_KEY] === "string") {
-    els.draftInput.value = stored[DRAFT_KEY];
+  try {
+    await browser.tabs.sendMessage(tabId, { type: 'query-target' });
+    if (requestId !== syncId) return;
+    unavailablePage = false;
+  } catch {
+    if (requestId !== syncId) return;
+    unavailablePage = true;
   }
 
-  const stateRes = await sendMessage({ action: "get_native_state" });
-  if (stateRes.ok) {
-    nativeState = stateRes;
-    els.profileCopy.checked = stateRes.selected === "copy";
-    els.profileThoughts.checked = stateRes.selected !== "copy";
-    els.focusBreaks.checked = Boolean(stateRes.focus_breaks);
-    updateUntrainedBanner();
-  } else {
-    showError(stateRes.error || "Could not load Hex typing profiles.");
-  }
-
-  const sessionRes = await sendMessage({ action: "get_session" });
-  if (sessionRes.ok) {
-    renderSession(sessionRes.session);
+  render();
+  if (focusDraft && !draftInput.disabled) {
+    draftInput.focus();
   }
 }
 
-els.draftInput.addEventListener("input", () => {
-  void chrome.storage.local.set({ [DRAFT_KEY]: els.draftInput.value });
-  if (els.progressPanel.hidden || els.pauseBtn.disabled) {
-    els.startBtn.disabled = !activeTab || !els.draftInput.value;
+browser.runtime.onMessage.addListener((message, sender) => {
+  if (!message || typeof message !== 'object') return;
+
+  if (message.type === 'session-changed') {
+    currentSession = message.session || null;
+    if (currentSession?.state === 'running') errorMessage = '';
+    render();
+    return;
+  }
+
+  if (message.type === 'frame-target') {
+    if (sender.tab?.id !== activeTabId) return;
+    frameTargets.set(sender.frameId ?? 0, message);
+    render();
   }
 });
 
-els.draftInput.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !els.startBtn.disabled) {
+thoughtsButton.addEventListener('click', () => {
+  if (isSessionActive(currentSession)) return;
+  void syncOptions('thoughts', Boolean(nativeState.focus_breaks));
+});
+
+copyButton.addEventListener('click', () => {
+  if (isSessionActive(currentSession)) return;
+  void syncOptions('copy', Boolean(nativeState.focus_breaks));
+});
+
+breaksButton.addEventListener('click', () => {
+  if (isSessionActive(currentSession)) return;
+  void syncOptions(nativeState.selected, !nativeState.focus_breaks);
+});
+
+pinButton.addEventListener('click', () => {
+  if (inSidebar) {
+    browser.sidebarAction.close();
+  } else {
+    browser.sidebarAction.open();
+    window.close();
+  }
+});
+
+draftInput.addEventListener('input', () => {
+  browser.storage.local.set({ [DRAFT_KEY]: draftInput.value }).catch(() => {});
+  render();
+});
+
+draftInput.addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !startButton.disabled) {
     event.preventDefault();
     void startTyping();
   }
 });
 
-els.profileThoughts.addEventListener("change", () => void syncOptions());
-els.profileCopy.addEventListener("change", () => void syncOptions());
-els.focusBreaks.addEventListener("change", () => void syncOptions());
+startButton.addEventListener('click', () => void startTyping());
 
-els.clearBtn.addEventListener("click", () => {
-  els.draftInput.value = "";
-  void chrome.storage.local.remove(DRAFT_KEY);
-  els.startBtn.disabled = true;
-  els.draftInput.focus();
+pauseButton.addEventListener('click', async () => {
+  const type = currentSession?.state === 'paused' ? 'resume-typing' : 'pause-typing';
+  const response = await browser.runtime
+    .sendMessage({ type })
+    .catch((err) => ({ ok: false, error: err?.message || String(err) }));
+  if (response?.ok) {
+    currentSession = response.session;
+    errorMessage = '';
+  } else if (response?.error) {
+    errorMessage = response.error;
+  }
+  render();
 });
 
-els.startBtn.addEventListener("click", () => void startTyping());
-
-els.pauseBtn.addEventListener("click", async () => {
-  const action = els.pauseBtn.textContent === "Resume" ? "resume_typing" : "pause_typing";
-  const res = await sendMessage({ action });
-  if (res.ok) renderSession(res.session);
-  else showError(res.error);
+stopButton.addEventListener('click', async () => {
+  const response = await browser.runtime
+    .sendMessage({ type: 'stop-typing' })
+    .catch((err) => ({ ok: false, error: err?.message || String(err) }));
+  if (response?.ok) {
+    currentSession = response.session;
+    errorMessage = '';
+  } else if (response?.error) {
+    errorMessage = response.error;
+  }
+  render();
 });
 
-els.stopBtn.addEventListener("click", async () => {
-  const res = await sendMessage({ action: "stop_typing" });
-  if (res.ok) renderSession(res.session);
-  else showError(res.error);
+clearButton.addEventListener('click', () => {
+  draftInput.value = '';
+  browser.storage.local.remove(DRAFT_KEY).catch(() => {});
+  render();
+  draftInput.focus();
 });
 
-window.addEventListener("unload", stopPolling);
+browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  if (activeWindowId !== undefined && windowId !== undefined && windowId !== activeWindowId) return;
+  void syncTab(tabId);
+});
+
+browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (tabId !== activeTabId) return;
+  if (changeInfo.status !== 'loading' && changeInfo.status !== 'complete') return;
+  void syncTab(tabId);
+});
+
+async function init() {
+  void checkForUpdates();
+
+  const [stored, stateRes, sessionRes, tabs] = await Promise.all([
+    browser.storage.local.get(DRAFT_KEY).catch(() => ({})),
+    browser.runtime.sendMessage({ type: 'get-native-state' }).catch(() => null),
+    browser.runtime.sendMessage({ type: 'get-session' }).catch(() => null),
+    browser.tabs.query({ active: true, currentWindow: true }).catch(() => []),
+  ]);
+
+  if (typeof stored?.[DRAFT_KEY] === 'string') {
+    draftInput.value = stored[DRAFT_KEY];
+  }
+  if (stateRes?.ok) {
+    nativeState = stateRes;
+  } else if (stateRes?.error) {
+    errorMessage = stateRes.error;
+  }
+  if (sessionRes?.ok) {
+    currentSession = sessionRes.session || null;
+  }
+
+  const [tab] = tabs;
+  if (!tab || !Number.isInteger(tab.id)) {
+    unavailablePage = true;
+    render();
+    return;
+  }
+
+  activeWindowId = tab.windowId;
+  await syncTab(tab.id, true);
+}
+
 void init();

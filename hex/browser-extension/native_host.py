@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chrome Native Messaging host bridging Hex's BioCadence planner and profiles."""
+"""Firefox Native Messaging host bridging Hex's BioCadence planner and profiles."""
 
 import json
 from pathlib import Path

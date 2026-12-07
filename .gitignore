@@ -26,3 +26,5 @@ hex/**/transform-trust.json
 hex/**/vocabulary-review-state.json
 hex/**/vocabulary-auto-added.jsonl
 hex/**/typing/profiles.json
+hex/browser-extension/.env
+hex/browser-extension/web-ext-artifacts/

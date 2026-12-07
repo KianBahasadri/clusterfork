@@ -1,187 +1,172 @@
-/**
- * Hex Background Typing MV3 Service Worker.
- *
- * Uses Native Messaging to call Hex's Python BioCadence engine and dispatches
- * trusted CDP Input.dispatchKeyEvent transitions to a target tab in the
- * background with Emulation.setFocusEmulationEnabled.
- */
+'use strict';
 
-export const NATIVE_HOST_NAME = "io.github.kianbahasadri.hex_typing";
-const PROTOCOL_VERSION = "1.3";
-const KEEPALIVE_INTERVAL_MS = 20_000;
-const BLOCKED_URL_PREFIXES = ["chrome://", "edge://", "brave://", "chrome-extension://", "about:", "devtools://"];
+const NATIVE_HOST_NAME = 'io.github.kianbahasadri.hex_typing';
+const updateCacheKey = 'updateStatus';
+const updateSuccessTtlMs = 60 * 60 * 1000;
+const updateFailureTtlMs = 5 * 60 * 1000;
+const updateTimeoutMs = 5000;
+const readyTimeoutMs = 5000;
+const keepaliveIntervalMs = 20_000;
+const progressBroadcastMs = 150;
 
-const PUNCT_MAP = {
-  " ": { code: "Space", vk: 32, shifted: false, unshifted: " " },
-  "`": { code: "Backquote", vk: 192, shifted: false, unshifted: "`" },
-  "~": { code: "Backquote", vk: 192, shifted: true, unshifted: "`" },
-  "!": { code: "Digit1", vk: 49, shifted: true, unshifted: "1" },
-  "@": { code: "Digit2", vk: 50, shifted: true, unshifted: "2" },
-  "#": { code: "Digit3", vk: 51, shifted: true, unshifted: "3" },
-  "$": { code: "Digit4", vk: 52, shifted: true, unshifted: "4" },
-  "%": { code: "Digit5", vk: 53, shifted: true, unshifted: "5" },
-  "^": { code: "Digit6", vk: 54, shifted: true, unshifted: "6" },
-  "&": { code: "Digit7", vk: 55, shifted: true, unshifted: "7" },
-  "*": { code: "Digit8", vk: 56, shifted: true, unshifted: "8" },
-  "(": { code: "Digit9", vk: 57, shifted: true, unshifted: "9" },
-  ")": { code: "Digit0", vk: 48, shifted: true, unshifted: "0" },
-  "-": { code: "Minus", vk: 189, shifted: false, unshifted: "-" },
-  "_": { code: "Minus", vk: 189, shifted: true, unshifted: "-" },
-  "=": { code: "Equal", vk: 187, shifted: false, unshifted: "=" },
-  "+": { code: "Equal", vk: 187, shifted: true, unshifted: "=" },
-  "[": { code: "BracketLeft", vk: 219, shifted: false, unshifted: "[" },
-  "{": { code: "BracketLeft", vk: 219, shifted: true, unshifted: "[" },
-  "]": { code: "BracketRight", vk: 221, shifted: false, unshifted: "]" },
-  "}": { code: "BracketRight", vk: 221, shifted: true, unshifted: "]" },
-  "\\": { code: "Backslash", vk: 220, shifted: false, unshifted: "\\" },
-  "|": { code: "Backslash", vk: 220, shifted: true, unshifted: "\\" },
-  ";": { code: "Semicolon", vk: 186, shifted: false, unshifted: ";" },
-  ":": { code: "Semicolon", vk: 186, shifted: true, unshifted: ";" },
-  "'": { code: "Quote", vk: 222, shifted: false, unshifted: "'" },
-  '"': { code: "Quote", vk: 222, shifted: true, unshifted: "'" },
-  ",": { code: "Comma", vk: 188, shifted: false, unshifted: "," },
-  "<": { code: "Comma", vk: 188, shifted: true, unshifted: "," },
-  ".": { code: "Period", vk: 190, shifted: false, unshifted: "." },
-  ">": { code: "Period", vk: 190, shifted: true, unshifted: "." },
-  "/": { code: "Slash", vk: 191, shifted: false, unshifted: "/" },
-  "?": { code: "Slash", vk: 191, shifted: true, unshifted: "/" },
-};
+let updateCheckPromise = null;
+let activeSession = null;
 
-const SHIFT_DOWN = {
-  type: "rawKeyDown",
-  key: "Shift",
-  code: "ShiftLeft",
-  windowsVirtualKeyCode: 16,
-  nativeVirtualKeyCode: 16,
-  modifiers: 8,
-};
-
-const SHIFT_UP = {
-  type: "keyUp",
-  key: "Shift",
-  code: "ShiftLeft",
-  windowsVirtualKeyCode: 16,
-  nativeVirtualKeyCode: 16,
-  modifiers: 0,
-};
-
-export function isDebuggableUrl(url) {
-  if (typeof url !== "string" || !url) return false;
-  return !BLOCKED_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
+function parseVersion(value) {
+  if (typeof value !== 'string' || !/^\d+(?:\.\d+)*$/.test(value)) return null;
+  return value.split('.').map(Number);
 }
 
-export function keyEventsForTransition(key, pressed) {
-  if (key === "Key.backspace") {
-    return [{
-      type: pressed ? "rawKeyDown" : "keyUp",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-      nativeVirtualKeyCode: 8,
-    }];
+function compareVersions(left, right) {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  if (!a || !b) return 0;
+
+  const length = Math.max(a.length, b.length);
+  for (let i = 0; i < length; i += 1) {
+    const difference = (a[i] ?? 0) - (b[i] ?? 0);
+    if (difference !== 0) return difference < 0 ? -1 : 1;
   }
-  if (key === "Key.left") {
-    return [{
-      type: pressed ? "rawKeyDown" : "keyUp",
-      key: "ArrowLeft",
-      code: "ArrowLeft",
-      windowsVirtualKeyCode: 37,
-      nativeVirtualKeyCode: 37,
-    }];
+  return 0;
+}
+
+function updateStatusResult(version, latestVersion) {
+  if (!parseVersion(latestVersion)) {
+    return { version, status: 'unknown', latestVersion: null };
   }
-  if (key === "Key.right") {
-    return [{
-      type: pressed ? "rawKeyDown" : "keyUp",
-      key: "ArrowRight",
-      code: "ArrowRight",
-      windowsVirtualKeyCode: 39,
-      nativeVirtualKeyCode: 39,
-    }];
+  return {
+    version,
+    status: compareVersions(version, latestVersion) < 0 ? 'update-available' : 'up-to-date',
+    latestVersion,
+  };
+}
+
+async function readUpdateCache() {
+  try {
+    const data = await browser.storage.session.get([updateCacheKey]);
+    const cache = data[updateCacheKey];
+    if (cache && typeof cache === 'object') return cache;
+  } catch {
+    // Fall through to a fresh check when session storage is unavailable.
   }
-  if (key === "\t") {
-    return [{
-      type: pressed ? "rawKeyDown" : "keyUp",
-      key: "Tab",
-      code: "Tab",
-      windowsVirtualKeyCode: 9,
-      nativeVirtualKeyCode: 9,
-    }];
+  return null;
+}
+
+async function writeUpdateCache(cache) {
+  try {
+    await browser.storage.session.set({ [updateCacheKey]: cache });
+  } catch {
+    // Update status still resolves when session storage is unavailable.
   }
-  if (key === "\n") {
-    if (pressed) {
-      return [
-        SHIFT_DOWN,
-        {
-          type: "keyDown",
-          key: "Enter",
-          code: "Enter",
-          windowsVirtualKeyCode: 13,
-          nativeVirtualKeyCode: 13,
-          modifiers: 8,
-          text: "\r",
-          unmodifiedText: "\r",
-        },
-      ];
+}
+
+async function fetchLatestVersion(updateUrl, geckoId) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), updateTimeoutMs);
+
+  try {
+    const response = await fetch(updateUrl, { cache: 'no-cache', signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const data = await response.json();
+    const updates = data?.addons?.[geckoId]?.updates;
+    if (!Array.isArray(updates)) throw new Error('Malformed update manifest');
+
+    let latestVersion = null;
+    for (const entry of updates) {
+      const version = entry?.version;
+      if (!parseVersion(version)) continue;
+      if (!latestVersion || compareVersions(version, latestVersion) > 0) latestVersion = version;
     }
-    return [
-      {
-        type: "keyUp",
-        key: "Enter",
-        code: "Enter",
-        windowsVirtualKeyCode: 13,
-        nativeVirtualKeyCode: 13,
-        modifiers: 8,
-      },
-      SHIFT_UP,
-    ];
-  }
 
-  let mapped = null;
-  if (key.length === 1 && key >= "a" && key <= "z") {
-    const upper = key.toUpperCase();
-    mapped = { code: `Key${upper}`, vk: upper.charCodeAt(0), shifted: false, unshifted: key };
-  } else if (key.length === 1 && key >= "A" && key <= "Z") {
-    mapped = { code: `Key${key}`, vk: key.charCodeAt(0), shifted: true, unshifted: key.toLowerCase() };
-  } else if (key.length === 1 && key >= "0" && key <= "9") {
-    mapped = { code: `Digit${key}`, vk: key.charCodeAt(0), shifted: false, unshifted: key };
-  } else if (Object.prototype.hasOwnProperty.call(PUNCT_MAP, key)) {
-    mapped = PUNCT_MAP[key];
+    if (!latestVersion) throw new Error('No valid update versions');
+    return latestVersion;
+  } finally {
+    clearTimeout(timeout);
   }
+}
 
-  if (mapped) {
-    const modifiers = mapped.shifted ? 8 : 0;
-    if (pressed) {
-      const commands = [];
-      if (mapped.shifted) commands.push(SHIFT_DOWN);
-      commands.push({
-        type: "keyDown",
-        key,
-        code: mapped.code,
-        windowsVirtualKeyCode: mapped.vk,
-        nativeVirtualKeyCode: mapped.vk,
-        modifiers,
-        text: key,
-        unmodifiedText: mapped.unshifted,
-      });
-      return commands;
+async function runUpdateCheck(updateUrl, geckoId) {
+  try {
+    if (!updateUrl || !geckoId) throw new Error('Missing update metadata');
+    const latestVersion = await fetchLatestVersion(updateUrl, geckoId);
+    await writeUpdateCache({ checkedAt: Date.now(), latestVersion, failed: false });
+    return latestVersion;
+  } catch {
+    await writeUpdateCache({ checkedAt: Date.now(), latestVersion: null, failed: true });
+    return null;
+  }
+}
+
+async function getUpdateStatus() {
+  const manifest = browser.runtime.getManifest();
+  const version = manifest.version;
+  const gecko = manifest.browser_specific_settings?.gecko ?? {};
+  const now = Date.now();
+  const cache = await readUpdateCache();
+
+  if (cache && typeof cache.checkedAt === 'number') {
+    const ttl = cache.failed ? updateFailureTtlMs : updateSuccessTtlMs;
+    if (now - cache.checkedAt < ttl) {
+      return updateStatusResult(version, cache.failed ? null : cache.latestVersion);
     }
-    const commands = [{
-      type: "keyUp",
-      key,
-      code: mapped.code,
-      windowsVirtualKeyCode: mapped.vk,
-      nativeVirtualKeyCode: mapped.vk,
-      modifiers,
-    }];
-    if (mapped.shifted) commands.push(SHIFT_UP);
-    return commands;
   }
 
-  // Non-ASCII / Unicode characters.
-  if (pressed) {
-    return [{ type: "char", text: key, unmodifiedText: key }];
+  updateCheckPromise ??= runUpdateCheck(gecko.update_url, gecko.id).finally(() => {
+    updateCheckPromise = null;
+  });
+
+  return updateStatusResult(version, await updateCheckPromise);
+}
+
+async function sendNative(payload) {
+  let response;
+  try {
+    response = await browser.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload);
+  } catch (err) {
+    throw new Error(
+      err?.message || 'Could not reach Hex native host. Run ./install-clusterfork.sh.',
+    );
   }
-  return [];
+  if (!response || typeof response !== 'object') {
+    throw new Error('Empty response from Hex native host.');
+  }
+  if (!response.ok) {
+    throw new Error(response.error || 'Hex native host returned an error.');
+  }
+  return response;
+}
+
+let badgeQueue = Promise.resolve();
+
+function updateBadge(tabId, session) {
+  if (!Number.isInteger(tabId) || !browser.action) return Promise.resolve();
+  const active = Boolean(session && (session.state === 'running' || session.state === 'paused'));
+  const text = !active
+    ? ''
+    : session.state === 'paused'
+      ? 'PAUS'
+      : `${Math.round((session.progress || 0) * 100)}%`;
+  const color = session?.state === 'paused' ? '#8a5a00' : '#2456a3';
+  badgeQueue = badgeQueue.then(async () => {
+    try {
+      if (!active) {
+        await browser.action.setBadgeText({ tabId, text: '' });
+        return;
+      }
+      await browser.action.setBadgeBackgroundColor({ tabId, color });
+      await browser.action.setBadgeTextColor({ tabId, color: '#ffffff' });
+      await browser.action.setBadgeText({ tabId, text });
+    } catch {
+      // Ignore tabs that closed before the badge update finished.
+    }
+  });
+  return badgeQueue;
+}
+
+function broadcastSession() {
+  const snapshot = activeSession ? activeSession.snapshot() : null;
+  browser.runtime.sendMessage({ type: 'session-changed', session: snapshot }).catch(() => {});
 }
 
 function sleep(ms, signal) {
@@ -191,60 +176,61 @@ function sleep(ms, signal) {
       return;
     }
     const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
+      signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
       resolve();
     };
-    signal?.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
-export class TypingSession {
-  constructor(api, options) {
-    this.api = api;
+class TypingSession {
+  constructor(options) {
     this.tabId = options.tabId;
-    this.tabTitle = options.tabTitle || "Active tab";
-    this.tabUrl = options.tabUrl || "";
-    this.profile = options.profile || "thoughts";
+    this.frameId = Number.isInteger(options.frameId) ? options.frameId : 0;
+    this.targetLabel = options.targetLabel || 'editor';
+    this.profile = options.profile || 'thoughts';
     this.focusBreaks = Boolean(options.focusBreaks);
     this.events = options.events || [];
     this.duration = Number(options.duration || 0);
     this.now = options.now || (() => Date.now());
     this.sleepFn = options.sleepFn || sleep;
-    this.keepaliveMs = options.keepaliveMs ?? KEEPALIVE_INTERVAL_MS;
+    this.keepaliveMs = options.keepaliveMs ?? keepaliveIntervalMs;
 
-    this.state = "idle"; // idle | running | paused | completed | stopped | error
-    this.error = "";
+    this.state = 'idle'; // idle | running | paused | completed | stopped | error
+    this.error = '';
     this.index = 0;
     this.total = this.events.length;
     this.startedAt = 0;
     this.pausedAt = 0;
-    this.attached = false;
+    this.port = null;
     this._abort = new AbortController();
     this._pauseWaiters = [];
     this._keepalive = null;
-    this._pressed = new Map();
+    this._pressed = new Set();
+    this._lastBadgeText = '';
+    this._lastBroadcastAt = 0;
     this._runPromise = null;
   }
 
   snapshot() {
     const progress = this.total > 0 ? Math.min(1, this.index / this.total) : 1;
     let elapsedSec = 0;
-    if (this.state === "running" && this.startedAt > 0) {
+    if (this.state === 'running' && this.startedAt > 0) {
       elapsedSec = Math.max(0, (this.now() - this.startedAt) / 1000);
-    } else if (this.state === "paused" && this.startedAt > 0 && this.pausedAt > 0) {
+    } else if (this.state === 'paused' && this.startedAt > 0 && this.pausedAt > 0) {
       elapsedSec = Math.max(0, (this.pausedAt - this.startedAt) / 1000);
-    } else if (this.state === "completed") {
+    } else if (this.state === 'completed') {
       elapsedSec = this.duration;
     }
     return {
       state: this.state,
       tabId: this.tabId,
-      tabTitle: this.tabTitle,
-      tabUrl: this.tabUrl,
+      frameId: this.frameId,
+      targetLabel: this.targetLabel,
       profile: this.profile,
       focusBreaks: this.focusBreaks,
       index: this.index,
@@ -256,89 +242,180 @@ export class TypingSession {
     };
   }
 
+  async connect() {
+    let port;
+    try {
+      port = browser.tabs.connect(this.tabId, {
+        frameId: this.frameId,
+        name: 'hex-typing',
+      });
+    } catch {
+      throw new Error('Could not connect to the target page. Reload the tab and try again.');
+    }
+    this.port = port;
+
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this._disconnectPort();
+        reject(new Error('Target page did not respond in time.'));
+      }, readyTimeoutMs);
+
+      const finish = (err, label) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) {
+          this._disconnectPort();
+          reject(err);
+        } else {
+          if (label) this.targetLabel = label;
+          resolve();
+        }
+      };
+
+      port.onMessage.addListener((message) => {
+        if (!message || typeof message !== 'object') return;
+        if (message.type === 'ready') {
+          finish(null, message.label);
+        } else if (message.type === 'error') {
+          const errMsg = message.error || 'Target editor error.';
+          if (!settled) {
+            finish(new Error(errMsg));
+          } else {
+            this.stop(errMsg);
+          }
+        }
+      });
+
+      port.onDisconnect.addListener(() => {
+        this.port = null;
+        if (!settled) {
+          finish(new Error('Click inside a text box on the page first.'));
+        } else if (this.state === 'running' || this.state === 'paused') {
+          this.stop('Target tab navigated or closed.');
+        }
+      });
+
+      try {
+        port.postMessage({ type: 'begin' });
+      } catch (err) {
+        finish(new Error(err?.message || 'Could not reach target page.'));
+      }
+    });
+  }
+
   start() {
+    this.state = 'running';
+    this.startedAt = this.now();
+    void updateBadge(this.tabId, this.snapshot());
+    broadcastSession();
     this._runPromise = this._run();
     return this._runPromise;
   }
 
   pause() {
-    if (this.state !== "running") return false;
-    this.state = "paused";
+    if (this.state !== 'running') return false;
+    this.state = 'paused';
     this.pausedAt = this.now();
+    this._lastBadgeText = 'PAUS';
+    void updateBadge(this.tabId, this.snapshot());
+    broadcastSession();
     return true;
   }
 
   resume() {
-    if (this.state !== "paused") return false;
+    if (this.state !== 'paused') return false;
     const pausedDuration = Math.max(0, this.now() - this.pausedAt);
     this.startedAt += pausedDuration;
     this.pausedAt = 0;
-    this.state = "running";
+    this.state = 'running';
+    this._lastBadgeText = '';
+    void updateBadge(this.tabId, this.snapshot());
+    broadcastSession();
     const waiters = this._pauseWaiters.splice(0);
     for (const wake of waiters) wake();
     return true;
   }
 
-  stop(reason = "") {
-    if (this.state === "completed" || this.state === "stopped" || this.state === "error") {
+  stop(reason = '') {
+    if (this.state === 'completed' || this.state === 'stopped' || this.state === 'error') {
       return;
     }
-    this.state = reason ? "error" : "stopped";
+    this.state = reason ? 'error' : 'stopped';
     if (reason) this.error = reason;
     this._abort.abort();
     const waiters = this._pauseWaiters.splice(0);
     for (const wake of waiters) wake();
-  }
-
-  handleDetached(reason) {
-    this.attached = false;
-    if (this.state === "running" || this.state === "paused") {
-      this.stop(reason ? `Detached from tab (${reason}).` : "Debugger detached from tab.");
-    }
+    void updateBadge(this.tabId, this.snapshot());
+    broadcastSession();
   }
 
   async _waitWhilePaused() {
-    while (this.state === "paused" && !this._abort.signal.aborted) {
+    while (this.state === 'paused' && !this._abort.signal.aborted) {
       await new Promise((resolve) => this._pauseWaiters.push(resolve));
     }
   }
 
-  async _releasePressed() {
-    if (!this.attached) {
-      this._pressed.clear();
-      return;
+  _disconnectPort() {
+    const port = this.port;
+    this.port = null;
+    if (!port) return;
+    try {
+      port.disconnect();
+    } catch {
+      // Port may already be disconnected.
     }
-    for (const key of this._pressed.keys()) {
-      for (const command of keyEventsForTransition(key, false)) {
+  }
+
+  _releasePressedAndClose() {
+    if (this.port) {
+      for (const key of this._pressed) {
         try {
-          await this.api.debugger.sendCommand({ tabId: this.tabId }, "Input.dispatchKeyEvent", command);
+          this.port.postMessage({ type: 'key', key, pressed: false });
         } catch {
-          // Best-effort key release on teardown.
+          break;
         }
+      }
+      try {
+        this.port.postMessage({ type: 'end' });
+      } catch {
+        // Ignore teardown send errors.
       }
     }
     this._pressed.clear();
+    this._disconnectPort();
+  }
+
+  _maybePublishProgress() {
+    const now = this.now();
+    const snap = this.snapshot();
+    const badgeText = `${Math.round(snap.progress * 100)}%`;
+    if (badgeText !== this._lastBadgeText) {
+      this._lastBadgeText = badgeText;
+      void updateBadge(this.tabId, snap);
+    }
+    if (now - this._lastBroadcastAt >= progressBroadcastMs) {
+      this._lastBroadcastAt = now;
+      broadcastSession();
+    }
   }
 
   async _run() {
-    const target = { tabId: this.tabId };
     try {
-      await this.api.debugger.attach(target, PROTOCOL_VERSION);
-      this.attached = true;
-      await this.api.debugger.sendCommand(target, "Emulation.setFocusEmulationEnabled", { enabled: true });
-      this.state = "running";
-      this.startedAt = this.now();
-      if (this.keepaliveMs > 0 && typeof this.api.runtime?.getPlatformInfo === "function") {
+      if (this.keepaliveMs > 0 && typeof browser.runtime?.getPlatformInfo === 'function') {
         this._keepalive = setInterval(() => {
           try {
-            this.api.runtime.getPlatformInfo(() => {});
+            Promise.resolve(browser.runtime.getPlatformInfo()).catch(() => {});
           } catch {
             // Keepalive ping is best-effort.
           }
         }, this.keepaliveMs);
       }
 
-      for (let i = 0; i < this.events.length; i++) {
+      for (let i = 0; i < this.events.length; i += 1) {
         this.index = i;
         if (this._abort.signal.aborted) break;
         await this._waitWhilePaused();
@@ -349,33 +426,30 @@ export class TypingSession {
         while (remainingMs > 0 && !this._abort.signal.aborted) {
           await this.sleepFn(Math.min(remainingMs, 50), this._abort.signal);
           if (this._abort.signal.aborted) break;
-          if (this.state === "paused") {
+          if (this.state === 'paused') {
             await this._waitWhilePaused();
             if (this._abort.signal.aborted) break;
           }
           remainingMs = this.startedAt + timeSec * 1000 - this.now();
         }
-        if (this._abort.signal.aborted) break;
+        if (this._abort.signal.aborted || !this.port) break;
 
-        const commands = keyEventsForTransition(key, pressed);
-        for (const command of commands) {
-          if (this._abort.signal.aborted || !this.attached) break;
-          await this.api.debugger.sendCommand(target, "Input.dispatchKeyEvent", command);
-        }
+        this.port.postMessage({ type: 'key', key, pressed });
         if (pressed) {
-          this._pressed.set(key, true);
+          this._pressed.add(key);
         } else {
           this._pressed.delete(key);
         }
+        this._maybePublishProgress();
       }
 
-      if (!this._abort.signal.aborted && this.state === "running") {
+      if (!this._abort.signal.aborted && this.state === 'running') {
         this.index = this.events.length;
-        this.state = "completed";
+        this.state = 'completed';
       }
     } catch (err) {
       if (!this._abort.signal.aborted) {
-        this.state = "error";
+        this.state = 'error';
         this.error = err?.message || String(err);
       }
     } finally {
@@ -383,123 +457,106 @@ export class TypingSession {
         clearInterval(this._keepalive);
         this._keepalive = null;
       }
-      await this._releasePressed();
-      if (this.attached) {
-        try {
-          await this.api.debugger.sendCommand(target, "Emulation.setFocusEmulationEnabled", { enabled: false });
-        } catch {
-          // Tab may already have navigated or closed.
-        }
-        try {
-          await this.api.debugger.detach(target);
-        } catch {
-          // Already detached.
-        }
-        this.attached = false;
-      }
+      this._releasePressedAndClose();
+      await updateBadge(this.tabId, this.snapshot());
+      broadcastSession();
     }
   }
 }
 
-let activeSession = null;
+browser.tabs.onRemoved.addListener((tabId) => {
+  if (activeSession && activeSession.tabId === tabId) {
+    activeSession.stop('Target tab closed.');
+  }
+});
 
-function sendNative(api, payload) {
-  return new Promise((resolve, reject) => {
-    api.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload, (response) => {
-      const lastError = api.runtime.lastError;
-      if (lastError) {
-        reject(new Error(lastError.message || "Could not reach Hex native host. Run ./install-clusterfork.sh."));
-        return;
-      }
-      if (!response || typeof response !== "object") {
-        reject(new Error("Empty response from Hex native host."));
-        return;
-      }
-      if (!response.ok) {
-        reject(new Error(response.error || "Hex native host returned an error."));
-        return;
-      }
-      resolve(response);
+browser.runtime.onMessage.addListener((message) => {
+  if (!message || typeof message !== 'object') return;
+
+  if (message.type === 'get-update-status') return getUpdateStatus();
+
+  if (message.type === 'get-session') {
+    return Promise.resolve({
+      ok: true,
+      session: activeSession ? activeSession.snapshot() : null,
     });
-  });
-}
+  }
 
-export function registerListeners(api) {
-  api.debugger.onDetach.addListener((source, reason) => {
-    if (activeSession && source.tabId === activeSession.tabId) {
-      activeSession.handleDetached(reason);
+  if (message.type === 'get-native-state') {
+    return sendNative({ action: 'get_state' }).catch((err) => ({
+      ok: false,
+      error: err?.message || String(err),
+    }));
+  }
+
+  if (message.type === 'set-options') {
+    return sendNative({
+      action: 'set_options',
+      selected: message.selected,
+      focus_breaks: message.focus_breaks,
+    }).catch((err) => ({
+      ok: false,
+      error: err?.message || String(err),
+    }));
+  }
+
+  if (message.type === 'pause-typing') {
+    if (!activeSession || !activeSession.pause()) {
+      return Promise.resolve({ ok: false, error: 'No active typing session to pause.' });
     }
-  });
+    return Promise.resolve({ ok: true, session: activeSession.snapshot() });
+  }
 
-  api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    (async () => {
-      const action = message?.action;
-      if (action === "get_session") {
-        return { ok: true, session: activeSession ? activeSession.snapshot() : null };
-      }
-      if (action === "get_native_state") {
-        return await sendNative(api, { action: "get_state" });
-      }
-      if (action === "set_options") {
-        return await sendNative(api, {
-          action: "set_options",
-          selected: message.selected,
-          focus_breaks: message.focus_breaks,
-        });
-      }
-      if (action === "pause_typing") {
-        if (!activeSession || !activeSession.pause()) {
-          return { ok: false, error: "No active typing session to pause." };
-        }
-        return { ok: true, session: activeSession.snapshot() };
-      }
-      if (action === "resume_typing") {
-        if (!activeSession || !activeSession.resume()) {
-          return { ok: false, error: "No paused typing session to resume." };
-        }
-        return { ok: true, session: activeSession.snapshot() };
-      }
-      if (action === "stop_typing") {
-        if (activeSession) {
-          activeSession.stop();
-        }
-        return { ok: true, session: activeSession ? activeSession.snapshot() : null };
-      }
-      if (action === "start_typing") {
-        if (activeSession && (activeSession.state === "running" || activeSession.state === "paused")) {
-          return { ok: false, error: "Hex is already typing in another tab. Stop it first." };
-        }
-        const tabId = message.tabId;
-        const tabUrl = message.tabUrl || "";
-        if (!Number.isInteger(tabId) || !isDebuggableUrl(tabUrl)) {
-          return { ok: false, error: "Open a regular web page tab before starting background typing." };
-        }
-        const planResponse = await sendNative(api, {
-          action: "plan",
-          text: message.text,
-          profile: message.profile,
-          focus_breaks: message.focus_breaks,
-        });
-        activeSession = new TypingSession(api, {
-          tabId,
-          tabTitle: message.tabTitle || "Active tab",
-          tabUrl,
-          profile: planResponse.profile,
-          focusBreaks: planResponse.focus_breaks,
-          events: planResponse.events,
-          duration: planResponse.duration,
-        });
-        void activeSession.start();
-        return { ok: true, session: activeSession.snapshot() };
-      }
-      return { ok: false, error: `Unknown action: ${action}` };
-    })()
-      .then((result) => sendResponse(result))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
-    return true;
-  });
-}
+  if (message.type === 'resume-typing') {
+    if (!activeSession || !activeSession.resume()) {
+      return Promise.resolve({ ok: false, error: 'No paused typing session to resume.' });
+    }
+    return Promise.resolve({ ok: true, session: activeSession.snapshot() });
+  }
 
-if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
-  registerListeners(chrome);
-}
+  if (message.type === 'stop-typing') {
+    if (activeSession) activeSession.stop();
+    return Promise.resolve({
+      ok: true,
+      session: activeSession ? activeSession.snapshot() : null,
+    });
+  }
+
+  if (message.type === 'start-typing') {
+    return (async () => {
+      if (activeSession && (activeSession.state === 'running' || activeSession.state === 'paused')) {
+        return { ok: false, error: 'Hex is already typing in another tab. Stop it first.' };
+      }
+      const tabId = message.tabId;
+      const frameId = Number.isInteger(message.frameId) ? message.frameId : 0;
+      if (!Number.isInteger(tabId)) {
+        return { ok: false, error: 'Open a regular web page tab before starting background typing.' };
+      }
+
+      const plan = await sendNative({
+        action: 'plan',
+        text: message.text,
+        profile: message.profile,
+        focus_breaks: message.focus_breaks,
+      });
+
+      const session = new TypingSession({
+        tabId,
+        frameId,
+        targetLabel: message.targetLabel || 'editor',
+        profile: plan.profile,
+        focusBreaks: plan.focus_breaks,
+        events: plan.events,
+        duration: plan.duration,
+      });
+
+      await session.connect();
+      activeSession = session;
+      void session.start();
+      return { ok: true, session: session.snapshot() };
+    })().catch((err) => ({
+      ok: false,
+      error: err?.message || String(err),
+    }));
+  }
+});

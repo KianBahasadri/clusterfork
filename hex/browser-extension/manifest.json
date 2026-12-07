@@ -2,21 +2,64 @@
   "manifest_version": 3,
   "name": "Hex Background Typing",
   "version": "1.0.0",
-  "description": "Type pasted text into a browser tab in the background using Hex's BioCadence engine.",
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr5WLgaU11QLT34zr/Qcb7yrldHX8cDgwMvkntctMesS/5Rb5qGzaXmf/+qzTdc4z/miRY13EjN2ujvJI2kezQXJ4CyLWcuu9Y9h2spfvatCdwkaMXrg6PtU6m4DwrwGKaVkFVBKefxPWK96rfu5FbH5iV6jzOm1G7P4RKnzqWgaAg+CHeVq4cJ7XuqMRAoCBTd7mXUFz349Vk3E0rG+Zg2hM9FjkYk2x32ig6CD4T8PzEFDbMT6xJhQYhDBpRRlmnqhe48arOLoCV9TQlrDjwrLk5siY7L9VQW6r48bd36apZLinuey1rglAz0qBuT5tOTJJSNQPnY3AC02pVt+o3QIDAQAB",
+  "description": "Type text into a Firefox tab in the background using Hex's BioCadence keystroke engine.",
+  "homepage_url": "https://github.com/KianBahasadri/clusterfork",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "hex-background-typing@kianbahasadri.github.io",
+      "strict_min_version": "142.0",
+      "update_url": "https://github.com/KianBahasadri/clusterfork/releases/latest/download/hex-typing-updates.json",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
   "permissions": [
-    "debugger",
     "nativeMessaging",
-    "storage",
-    "tabs",
-    "activeTab"
+    "storage"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
-    "service_worker": "background.js",
-    "type": "module"
+    "scripts": ["background.js"]
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "run_at": "document_start"
+    }
+  ],
   "action": {
     "default_title": "Hex Background Typing",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon.svg",
+      "32": "icon.svg"
+    }
+  },
+  "sidebar_action": {
+    "default_title": "Hex Background Typing",
+    "default_panel": "popup.html",
+    "default_icon": {
+      "16": "icon.svg",
+      "32": "icon.svg"
+    },
+    "open_at_install": false
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+H"
+      },
+      "description": "Open Hex Background Typing"
+    }
   }
 }

@@ -16,9 +16,10 @@ SOURCE = Path(__file__).resolve().parent
 LINEAR_DESKTOP = "io.github.KianBahasadri.Clusterfork.LinearDictation.desktop"
 LINEAR_UNIT = "hex-linear-issue.service"
 FOCUS_EXTENSION = "hex-focus@clusterfork"
-BROWSER_EXTENSION_ID = "dkhamoldmgnnnenjifbocfhhpjldoepk"
+FIREFOX_ADDON_ID = "hex-background-typing@kianbahasadri.github.io"
 NATIVE_HOST_NAME = "io.github.kianbahasadri.hex_typing"
-NATIVE_HOST_DIRS = (
+FIREFOX_NATIVE_HOST_DIR = ".mozilla/native-messaging-hosts"
+RETIRED_NATIVE_HOST_DIRS = (
     ".config/chromium/NativeMessagingHosts",
     ".config/google-chrome/NativeMessagingHosts",
     ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
@@ -129,19 +130,28 @@ def install_browser_extension(home):
     source = SOURCE / "browser-extension"
     target = home / ".config/hex/browser-extension"
     changed = False
-    for name in ("manifest.json", "background.js", "popup.html", "popup.css", "popup.js"):
+    for name in ("manifest.json", "background.js", "content.js", "popup.html", "popup.js", "icon.svg"):
         changed = write_changed(target / name, (source / name).read_bytes(), mode=0o644) or changed
+    for name in ("native_host.py", "sign.sh"):
+        changed = write_changed(target / name, (source / name).read_bytes(), mode=0o755) or changed
+    obsolete_css = target / "popup.css"
+    if obsolete_css.exists() or obsolete_css.is_symlink():
+        obsolete_css.unlink()
+        changed = True
     host_path = target / "native_host.py"
-    changed = write_changed(host_path, (source / "native_host.py").read_bytes(), mode=0o755) or changed
     manifest = json.dumps({
         "name": NATIVE_HOST_NAME,
         "description": "Hex BioCadence background typing planner and profile bridge",
         "path": str(host_path),
         "type": "stdio",
-        "allowed_origins": [f"chrome-extension://{BROWSER_EXTENSION_ID}/"],
+        "allowed_extensions": [FIREFOX_ADDON_ID],
     }, indent=2).encode("utf-8") + b"\n"
-    for relative_dir in NATIVE_HOST_DIRS:
-        changed = write_changed(home / relative_dir / f"{NATIVE_HOST_NAME}.json", manifest, mode=0o644) or changed
+    changed = write_changed(home / FIREFOX_NATIVE_HOST_DIR / f"{NATIVE_HOST_NAME}.json", manifest, mode=0o644) or changed
+    for relative_dir in RETIRED_NATIVE_HOST_DIRS:
+        retired = home / relative_dir / f"{NATIVE_HOST_NAME}.json"
+        if retired.exists() or retired.is_symlink():
+            retired.unlink()
+            changed = True
     return changed
 
 

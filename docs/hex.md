@@ -142,23 +142,40 @@ A dconf write alone leaves the active shortcuts unchanged.
 
 ### Background browser extension
 
-Clusterfork ships a Manifest V3 browser extension (`hex/browser-extension/`)
-copied by the installer to `~/.config/hex/browser-extension/`, alongside Chrome,
-Chromium, and Brave Native Messaging host manifests for
-`io.github.kianbahasadri.hex_typing` (`native_host.py`, mode `0755`). Load
-`~/.config/hex/browser-extension` once as an unpacked extension in
-`chrome://extensions` (or `brave://extensions`).
+Clusterfork ships a Firefox Manifest V3 extension (`hex/browser-extension/`,
+add-on ID `hex-background-typing@kianbahasadri.github.io`, minimum Firefox
+`142.0`) copied by the installer to `~/.config/hex/browser-extension/` alongside
+the Firefox Native Messaging host manifest
+`~/.mozilla/native-messaging-hosts/io.github.kianbahasadri.hex_typing.json`
+(`native_host.py`, mode `0755`).
 
-To type into a web editor in the background, click into the target input/editor
-on the page, open the **Hex Background Typing** popup, paste or edit your text,
-and choose **Type in background** (`Ctrl+Enter`). The extension calls
+The extension is distributed as an unlisted AMO-signed `.xpi` with GitHub
+Releases auto-updates (`hex-typing-updates.json`), matching the Tab Volume
+Booster setup:
+
+- **Local signing and install:** Run `~/.config/hex/browser-extension/sign.sh`
+  (or `hex/browser-extension/sign.sh`), which lints with `web-ext lint --self-hosted`,
+  signs via `web-ext sign --channel=unlisted` using AMO credentials from its
+  gitignored `.env`, and opens the signed `.xpi` in Firefox — click **Add**.
+- **Automatic updates:** Bumping `"version"` in `hex/browser-extension/manifest.json`
+  on `main` triggers `.github/workflows/hex-extension-release.yml`, which lints,
+  signs, and publishes `hex-background-typing-<version>.xpi` plus
+  `hex-typing-updates.json` on GitHub Releases. The popup/sidebar footer checks
+  `update_url` (cached in `browser.storage.session`) and shows the installed
+  version, update status icon, and repository link.
+
+To type into a web editor in the background, click into the target `<textarea>`,
+text `<input>`, or `contenteditable` editor on the page, open the **Hex
+Background Typing** popup (`Alt+Shift+H`) or click **Pin** to keep it in the
+Firefox sidebar, paste or edit your text, choose **Thinking** / **Copy** and
+**Breaks**, and click **Type** (`Ctrl+Enter`). The extension calls
 `native_host.py` over Native Messaging to plan keystrokes through the exact same
 Python `biocadence.plan()` engine and `~/.local/state/hex/typing/profiles.json`
-profile/focus-break settings used by desktop numpad `9`, attaches
-`chrome.debugger` (`Emulation.setFocusEmulationEnabled`) to the target tab, and
-streams trusted `Input.dispatchKeyEvent` transitions even after you switch to
-other tabs or applications. Use the popup to monitor progress, **Pause** /
-**Resume** without catch-up bursts, or **Stop** immediately.
+settings used by desktop numpad `9`, then streams key transitions from the
+unthrottled background script over a persistent port to `content.js` in the
+target frame while you switch to other tabs or applications. Use the popup or
+sidebar to monitor progress, **Pause** / **Resume** without catch-up bursts, or
+**Stop** immediately.
 
 ### Keystroke benchmark
 

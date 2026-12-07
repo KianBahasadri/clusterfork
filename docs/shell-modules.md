@@ -12,7 +12,7 @@
 | `ca` | `cursor-agent --yolo` |
 | `oc` | `opencode` without continue |
 | `occ` | Claude Code on [OpenCode Go](opencode-go.md) |
-| `ag` | `agy --dangerously-skip-permissions` with the current directory trusted for this session |
+| `ag` | `agy --dangerously-skip-permissions` with the current directory trusted for this session; adds `--continue` (scoped by Antigravity CLI to `$PWD`) when called with no arguments |
 | `gk` | Resolved Grok CLI; [config](agent-configs.md#grok) controls approvals |
 
 All use `_cf_tmux` and forward arguments. `cc --profile NAME` (also
