@@ -1,4 +1,0 @@
-PyYAML==6.0.3
-emoji==2.16.0
-mistune==3.4.0
-Pygments==2.21.0

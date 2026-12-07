@@ -27,5 +27,5 @@ jobs:
         run: python3 scripts/sync_upstream_skills.py --check
       - name: Run tests
         run: |
-          python3 -m pip install -r tests/requirements.txt -r symphony/requirements.txt
+          python3 -m pip install -r tests/requirements.txt
           env -u NO_COLOR python3 -m unittest discover -s tests -v
