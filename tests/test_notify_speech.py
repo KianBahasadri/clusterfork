@@ -1,4 +1,4 @@
-"""Cache notifications by their exact text and current synthesis settings."""
+"""Cache Kokoro-82M notifications by exact text, voice, and pronunciation settings."""
 
 from contextlib import closing
 from importlib.machinery import SourceFileLoader
@@ -21,46 +21,103 @@ loader.exec_module(speech)
 class SpeechCacheTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
-        self.model = self.directory / f"{speech.VOICE}.onnx"
+        self.model = self.directory / speech.MODEL_FILE
         self.model.write_bytes(b"test model")
-        self.config = self.directory / f"{speech.VOICE}.onnx.json"
-        self.config.write_text('{"inference": {"length_scale": 1.0}}', encoding="utf-8")
+        self.voices = self.directory / speech.VOICES_FILE
+        self.voices.write_bytes(b"test voices")
         self.enterContext(patch.object(speech, "version", return_value="test-version"))
+        self.enterContext(patch.object(speech, "phoneticize_with_opencode", return_value=None))
         self.synthesize = self.enterContext(patch.object(speech, "synthesize"))
 
     def rows(self):
         with closing(sqlite3.connect(self.directory / "speech.sqlite3")) as cache:
-            return cache.execute("SELECT text, settings, wav FROM clips ORDER BY text").fetchall()
+            return cache.execute(
+                "SELECT text, voice, settings, wav FROM clips ORDER BY text, voice"
+            ).fetchall()
 
-    def test_exact_text_has_its_own_recording(self):
+    def test_normalization_and_pronunciation_overrides(self):
+        self.assertEqual(speech.normalize_text("Kian"), "key on")
+        self.assertEqual(speech.normalize_text("Kian 1"), "key on 1")
+        self.assertEqual(speech.normalize_text("kian-academy"), "key on academy")
+        self.assertEqual(speech.normalize_text("guaranine"), "gwar-uh-neen")
+        self.assertEqual(speech.normalize_text("linear-mcp-proxy"), "linear M C P proxy")
+        self.assertEqual(speech.normalize_text("StartHere"), "Start Here")
+
+    def test_exact_text_and_voice_have_separate_recordings(self):
         labels = ("clusterfork", "clusterfork-1", "clusterfork 1")
-        self.synthesize.side_effect = [name.encode() for name in labels]
+        voice = ("af_heart", "en-us")
+        self.synthesize.side_effect = [name.encode() for name in labels] + [b"bella clip"]
         for name in labels + labels:
-            self.assertEqual(speech.cached_audio(self.directory, name), name.encode())
-        self.assertEqual(self.synthesize.call_count, len(labels))
-        self.assertEqual({text for text, _, _ in self.rows()}, set(labels))
+            self.assertEqual(speech.cached_audio(self.directory, name, voice=voice), name.encode())
+        self.assertEqual(
+            speech.cached_audio(self.directory, "clusterfork", voice=("af_bella", "en-us")),
+            b"bella clip",
+        )
+        self.assertEqual(self.synthesize.call_count, len(labels) + 1)
+        self.assertEqual(
+            {(text, v) for text, v, _, _ in self.rows()},
+            {(name, "af_heart") for name in labels} | {("clusterfork", "af_bella")},
+        )
 
-    def test_settings_or_model_change_replaces_the_recording(self):
-        self.synthesize.side_effect = [b"first clip", b"new settings", b"new model"]
-        self.assertEqual(speech.cached_audio(self.directory, "clusterfork"), b"first clip")
+    def test_settings_model_or_pronunciation_change_replaces_recording(self):
+        voice = ("af_heart", "en-us")
+        self.synthesize.side_effect = [b"first clip", b"new settings", b"new model", b"new pron"]
+        self.assertEqual(speech.cached_audio(self.directory, "kian", voice=voice), b"first clip")
+        self.assertEqual(self.synthesize.call_args.args[0], "key on")
         with patch.dict(speech.SYNTHESIS_OPTIONS, volume=0.5):
-            self.assertEqual(speech.cached_audio(self.directory, "clusterfork"), b"new settings")
-            self.assertEqual(speech.cached_audio(self.directory, "clusterfork"), b"new settings")
+            self.assertEqual(speech.cached_audio(self.directory, "kian", voice=voice), b"new settings")
+            self.assertEqual(speech.cached_audio(self.directory, "kian", voice=voice), b"new settings")
             self.model.write_bytes(b"updated model")
-            self.assertEqual(speech.cached_audio(self.directory, "clusterfork"), b"new model")
-            self.assertEqual(speech.cached_audio(self.directory, "clusterfork"), b"new model")
-        [(text, settings, wav)] = self.rows()
-        self.assertEqual((text, wav), ("clusterfork", b"new model"))
-        self.assertEqual(json.loads(settings)["synthesis"]["volume"], 0.5)
-        self.assertEqual(self.synthesize.call_count, 3)
+            self.assertEqual(speech.cached_audio(self.directory, "kian", voice=voice), b"new model")
+            self.assertEqual(speech.cached_audio(self.directory, "kian", voice=voice), b"new model")
+            with patch.dict(speech.PRONUNCIATIONS, kian="kee on"):
+                self.assertEqual(speech.cached_audio(self.directory, "kian", voice=voice), b"new pron")
+                self.assertEqual(self.synthesize.call_args.args[0], "kee on")
+        [(text, v, settings, wav)] = self.rows()
+        self.assertEqual((text, v, wav), ("kian", "af_heart", b"new pron"))
+        parsed = json.loads(settings)
+        self.assertEqual(parsed["synthesis"]["volume"], 0.5)
+        self.assertEqual(parsed["spoken"], "kee on")
+        self.assertEqual(self.synthesize.call_count, 4)
+
+    def test_opencode_phonetic_respelling_is_cached_across_voices_and_preserves_overrides(self):
+        with patch.object(speech, "phoneticize_with_opencode", return_value="strudel music") as llm:
+            self.synthesize.side_effect = [b"heart", b"bella"]
+            self.assertEqual(
+                speech.cached_audio(self.directory, "strudel-music", voice=("af_heart", "en-us")),
+                b"heart",
+            )
+            self.assertEqual(
+                speech.cached_audio(self.directory, "strudel-music", voice=("af_bella", "en-us")),
+                b"bella",
+            )
+            self.assertEqual(llm.call_count, 1)
+            self.assertEqual(self.synthesize.call_args.args[0], "strudel music")
+        # Reply dropping an explicit override falls back to deterministic normalization.
+        self.assertEqual(
+            speech._clean_phonetic_reply("kyan academy", "kian-academy", "key on academy"),
+            "key on academy",
+        )
 
     def test_failed_regeneration_never_returns_the_old_recording(self):
+        voice = ("af_heart", "en-us")
         self.synthesize.side_effect = [b"old clip", ValueError("synthesis failed"), b"new clip"]
-        self.assertEqual(speech.cached_audio(self.directory, "clusterfork"), b"old clip")
-        self.config.write_text('{"inference": {"length_scale": 1.2}}', encoding="utf-8")
+        self.assertEqual(speech.cached_audio(self.directory, "clusterfork", voice=voice), b"old clip")
+        self.voices.write_bytes(b"updated voices")
         with self.assertRaisesRegex(ValueError, "synthesis failed"):
-            speech.cached_audio(self.directory, "clusterfork")
-        self.assertEqual(speech.cached_audio(self.directory, "clusterfork"), b"new clip")
-        [(text, settings, wav)] = self.rows()
-        self.assertEqual((text, wav), ("clusterfork", b"new clip"))
-        self.assertEqual(json.loads(settings)["voice_config"]["inference"]["length_scale"], 1.2)
+            speech.cached_audio(self.directory, "clusterfork", voice=voice)
+        self.assertEqual(speech.cached_audio(self.directory, "clusterfork", voice=voice), b"new clip")
+        [(text, v, _settings, wav)] = self.rows()
+        self.assertEqual((text, v, wav), ("clusterfork", "af_heart", b"new clip"))
+
+    def test_legacy_single_column_clips_table_migrates_cleanly(self):
+        with closing(sqlite3.connect(self.directory / "speech.sqlite3")) as cache, cache:
+            cache.execute("CREATE TABLE clips (text TEXT PRIMARY KEY, settings TEXT NOT NULL, wav BLOB NOT NULL)")
+            cache.execute("INSERT INTO clips VALUES ('clusterfork', '{}', X'00')")
+        self.synthesize.return_value = b"fresh kokoro"
+        self.assertEqual(
+            speech.cached_audio(self.directory, "clusterfork", voice=("af_heart", "en-us")),
+            b"fresh kokoro",
+        )
+        [(text, voice, _settings, wav)] = self.rows()
+        self.assertEqual((text, voice, wav), ("clusterfork", "af_heart", b"fresh kokoro"))

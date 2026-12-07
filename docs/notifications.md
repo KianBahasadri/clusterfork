@@ -2,8 +2,9 @@
 
 Claude, Grok, Command Code, Codex, Antigravity and Cursor Stop hooks and the
 native OpenCode completion plugin call
-`~/.config/clusterfork/bin/clusterfork-notify <agent>`. The `bell` channel uses
-Piper's Lessac voice and `mpv` to say the Git checkout's name. If Git cannot find the
+`~/.config/clusterfork/bin/clusterfork-notify <agent>`. The `bell` channel uses Kokoro-82M (randomly rotating among `af_heart`,
+`af_bella`, `am_michael`, and `bm_george`) and `mpv` to say the Git checkout's
+name. If Git cannot find the
 checkout, it says the workspace directory name. With multiple open tmux
 sessions for that checkout or directory on the same server, it adds the
 session's position in creation order, starting at 1. All windows and panes in
@@ -18,13 +19,17 @@ contain the agent and project basename. See [ntfy](notifications-ntfy.md) and
 
 ## Speech cache
 
-The playback host uses `uv` to run Piper on the CPU. On its first use, Piper
-downloads the voice model and config into
-`${XDG_DATA_HOME:-~/.local/share}/clusterfork/notifications/`. The same directory
-holds `speech.sqlite3`, with one WAV and its generation settings for each
-exact spoken string. When the engine version, voice model, or generation
-settings change, the next request for that string generates a new WAV and
-replaces its entry.
+The playback host uses `uv` to run Kokoro-82M (`kokoro-onnx`) on the CPU. On its
+first use, it downloads and SHA-256-verifies `kokoro-v1.0.int8.onnx` and
+`voices-v1.0.bin` into
+`${XDG_DATA_HOME:-~/.local/share}/clusterfork/notifications/`. Before synthesis,
+workspace names are split on separators and camelCase, mapped through an explicit
+pronunciation table (e.g., `kian` and `guaranine`), and on cache miss optionally
+phonetically respelled via local OpenCode `claude-haiku-5-5` (`variant: "none"`,
+2.5s timeout, failing open). The same directory holds `speech.sqlite3`, caching
+each `(text, voice)` WAV and resolved pronunciation alongside its generation
+settings. When the engine version, model/voices checksum, voice, or
+pronunciation settings change, the next request regenerates the affected entry.
 
 ## Event gates
 

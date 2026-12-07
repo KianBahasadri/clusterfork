@@ -1,81 +1,286 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = "==3.12.*"
-# dependencies = ["piper-tts==1.8.0"]
+# dependencies = ["kokoro-onnx==0.6.1"]
 # ///
-"""Write a cached Piper recording of the notification text to stdout."""
+"""Write a cached Kokoro-82M recording of the notification text to stdout."""
 
+import base64
 from contextlib import closing
-from hashlib import file_digest
+from hashlib import file_digest, sha256
+import http.client
 from importlib.metadata import version
 from io import BytesIO
+import ipaddress
 import json
 import os
 from pathlib import Path
+import random
+import re
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+import time
+from urllib.parse import urlsplit
+import urllib.request
 import wave
 
 
-VOICE = "en_US-lessac-medium"
+MODEL_BASE_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
+MODEL_ASSETS = {
+    "kokoro-v1.0.int8.onnx": "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",
+    "voices-v1.0.bin": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+}
+MODEL_FILE = "kokoro-v1.0.int8.onnx"
+VOICES_FILE = "voices-v1.0.bin"
+DOWNLOAD_TIMEOUT_SECONDS = 60
+
+VOICES = (
+    ("af_heart", "en-us"),
+    ("af_bella", "en-us"),
+    ("am_michael", "en-us"),
+    ("bm_george", "en-gb"),
+)
 PROVIDER = "CPUExecutionProvider"
 INFERENCE_THREADS = 1
-SYNTHESIS_OPTIONS = {"normalize_audio": True, "volume": 1.0}
+SYNTHESIS_OPTIONS = {"speed": 1.0, "volume": 1.0}
+
+PRONUNCIATIONS = {
+    "kian": "key on",
+    "guaranine": "gwar-uh-neen",
+    "klever": "clever",
+    "mcp": "M C P",
+    "cli": "C L I",
+    "api": "A P I",
+    "ui": "U I",
+    "hud": "H U D",
+    "ssh": "S S H",
+    "k3s": "K 3 S",
+}
+
+PHONETIC_MODEL = ("opencode-go", "claude-haiku-5-5")
+PHONETIC_VARIANT = "none"
+PHONETIC_TIMEOUT_SECONDS = 2.5
+PHONETIC_MAX_RESPONSE_BYTES = 4096
+PHONETIC_PROMPT = (
+    "Rewrite the following short workspace or repository name so an English text-to-speech engine "
+    "pronounces it naturally. Keep normal English words and numbers as-is, keep any already-respelled "
+    "words exactly as given, and phonetically respell only unusual names, coined terms, or acronyms. "
+    "Return ONLY the spoken phrase on one line with no quotes, markdown, or extra commentary.\n\n"
+    "Name: "
+)
 
 
-def voice_files(directory: Path) -> tuple[Path, Path]:
-    model = directory / f"{VOICE}.onnx"
-    config = directory / f"{VOICE}.onnx.json"
-    if not (model.is_file() and config.is_file()):
-        from piper.download_voices import download_voice
-
-        with TemporaryDirectory(dir=directory) as staging:
-            staging_directory = Path(staging)
-            download_voice(VOICE, staging_directory)
-            config.unlink(missing_ok=True)
-            (staging_directory / model.name).replace(model)
-            (staging_directory / config.name).replace(config)
-    return model, config
+def _split_tokens(text: str) -> list[str]:
+    spaced = re.sub(r"[-_/]+", " ", text)
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    return [token for token in spaced.split() if token]
 
 
-def synthesize(text: str, model: Path, voice_config: dict) -> bytes:
+def normalize_text(text: str) -> str:
+    tokens = _split_tokens(text)
+    if not tokens:
+        return text.strip()
+    return " ".join(PRONUNCIATIONS.get(token.casefold(), token) for token in tokens)
+
+
+def _all_tokens_explicit(text: str) -> bool:
+    tokens = _split_tokens(text)
+    return bool(tokens) and all(
+        token.casefold() in PRONUNCIATIONS or token.isdigit() for token in tokens
+    )
+
+
+def _clean_phonetic_reply(raw: object, original: str, fallback: str) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    for line in raw.splitlines():
+        candidate = " ".join(line.split()).strip("\"'`*#-•.:; ")
+        if not candidate or len(candidate) > 160 or candidate[0] in "{[":
+            continue
+        # Ensure explicit overrides present in the source stay honored.
+        lower = candidate.casefold()
+        for source_token in _split_tokens(original):
+            override = PRONUNCIATIONS.get(source_token.casefold())
+            if override and override.casefold() not in lower:
+                return fallback
+        return candidate
+    return None
+
+
+def phoneticize_with_opencode(
+    original: str, normalized: str, timeout: float = PHONETIC_TIMEOUT_SECONDS
+) -> str | None:
+    """Optionally ask local OpenCode Haiku to phonetically respell unfamiliar repo tokens."""
+    if _all_tokens_explicit(original):
+        return None
+    deadline = time.monotonic() + timeout
+    try:
+        state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        registration = json.loads((state_root / "opencode/service.json").read_text(encoding="utf-8"))
+        parsed = urlsplit(registration["url"])
+        if (
+            parsed.scheme != "http"
+            or not ipaddress.ip_address(parsed.hostname).is_loopback
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or parsed.path not in ("", "/")
+        ):
+            return None
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        password = registration.get("password")
+        if password:
+            credentials = base64.b64encode(("opencode:" + password).encode()).decode()
+            headers["Authorization"] = "Basic " + credentials
+        provider_id, model_id = PHONETIC_MODEL
+        payload = json.dumps(
+            {
+                "prompt": PHONETIC_PROMPT + normalized[:120],
+                "model": {"providerID": provider_id, "id": model_id, "variant": PHONETIC_VARIANT},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        for path in ("/api/experimental/generate", "/api/generate"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=remaining)
+            try:
+                connection.request("POST", path, body=payload, headers=headers)
+                response = connection.getresponse()
+                body = response.read(PHONETIC_MAX_RESPONSE_BYTES + 1)
+            finally:
+                connection.close()
+            if response.status == 404:
+                continue
+            if response.status != 200 or len(body) > PHONETIC_MAX_RESPONSE_BYTES:
+                return None
+            parsed_body = json.loads(body)
+            data = parsed_body.get("data") if isinstance(parsed_body, dict) else None
+            return _clean_phonetic_reply(
+                data.get("text") if isinstance(data, dict) else None, original, normalized
+            )
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return None
+    return None
+
+
+def _download_asset(name: str, expected_sha256: str, destination: Path) -> None:
+    url = f"{MODEL_BASE_URL}/{name}"
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        staged = Path(staging) / name
+        digest = sha256()
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response, staged.open("wb") as out:
+            while chunk := response.read(1 << 16):
+                digest.update(chunk)
+                out.write(chunk)
+        if digest.hexdigest() != expected_sha256:
+            raise ValueError(f"Checksum mismatch downloading {name}")
+        staged.replace(destination)
+
+
+def model_files(directory: Path) -> tuple[Path, Path]:
+    model = directory / MODEL_FILE
+    voices = directory / VOICES_FILE
+    for name, path in ((MODEL_FILE, model), (VOICES_FILE, voices)):
+        if not path.is_file():
+            _download_asset(name, MODEL_ASSETS[name], path)
+    return model, voices
+
+
+def synthesize(spoken: str, model: Path, voices_path: Path, voice: str, lang: str) -> bytes:
+    from kokoro_onnx import Kokoro
+    import numpy as np
     from onnxruntime import InferenceSession, SessionOptions
-    from piper import PiperVoice, SynthesisConfig
-    from piper.config import PiperConfig
 
     options = SessionOptions()
     options.intra_op_num_threads = INFERENCE_THREADS
-    voice = PiperVoice(
-        session=InferenceSession(str(model), sess_options=options, providers=[PROVIDER]),
-        config=PiperConfig.from_dict(voice_config),
+    session = InferenceSession(str(model), sess_options=options, providers=[PROVIDER])
+    kokoro = Kokoro.from_session(session, str(voices_path))
+    samples, sample_rate = kokoro.create(
+        spoken, voice=voice, speed=float(SYNTHESIS_OPTIONS["speed"]), lang=lang
     )
+    peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
+    volume = max(0.0, min(1.0, float(SYNTHESIS_OPTIONS["volume"])))
+    if peak > 0.0:
+        samples = samples * (volume / peak)
+    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
     with BytesIO() as audio:
         with wave.open(audio, "wb") as wav:
-            voice.synthesize_wav(text, wav, SynthesisConfig(**SYNTHESIS_OPTIONS))
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(sample_rate)
+            wav.writeframes(pcm.tobytes())
         return audio.getvalue()
 
 
-def cached_audio(directory: Path, text: str) -> bytes:
+def _ensure_schema(cache: sqlite3.Connection) -> None:
+    columns = {row[1] for row in cache.execute("PRAGMA table_info(clips)").fetchall()}
+    if columns and "voice" not in columns:
+        cache.execute("DROP TABLE clips")
+    cache.execute(
+        "CREATE TABLE IF NOT EXISTS clips "
+        "(text TEXT NOT NULL, voice TEXT NOT NULL, settings TEXT NOT NULL, wav BLOB NOT NULL, "
+        "PRIMARY KEY (text, voice))"
+    )
+    cache.execute(
+        "CREATE TABLE IF NOT EXISTS pronunciations "
+        "(text TEXT PRIMARY KEY, settings TEXT NOT NULL, spoken TEXT NOT NULL)"
+    )
+
+
+def resolve_spoken_text(cache: sqlite3.Connection, text: str) -> str:
+    normalized = normalize_text(text)
+    if _all_tokens_explicit(text):
+        return normalized
+    pron_settings = json.dumps(
+        {
+            "normalized": normalized,
+            "pronunciations": PRONUNCIATIONS,
+            "model": PHONETIC_MODEL,
+            "variant": PHONETIC_VARIANT,
+        },
+        sort_keys=True,
+    )
+    match = cache.execute(
+        "SELECT spoken FROM pronunciations WHERE text = ? AND settings = ?",
+        (text, pron_settings),
+    ).fetchone()
+    if match is not None:
+        return match[0]
+    respelling = phoneticize_with_opencode(text, normalized)
+    if respelling is not None:
+        cache.execute(
+            "INSERT INTO pronunciations (text, settings, spoken) VALUES (?, ?, ?) "
+            "ON CONFLICT(text) DO UPDATE SET settings = excluded.settings, spoken = excluded.spoken",
+            (text, pron_settings, respelling),
+        )
+        return respelling
+    return normalized
+
+
+def cached_audio(directory: Path, text: str, *, voice: tuple[str, str] | None = None) -> bytes:
+    voice_name, lang = voice or random.choice(VOICES)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(sqlite3.connect(directory / "speech.sqlite3", timeout=20)) as cache, cache:
-        cache.execute(
-            "CREATE TABLE IF NOT EXISTS clips "
-            "(text TEXT PRIMARY KEY, settings TEXT NOT NULL, wav BLOB NOT NULL)"
-        )
+        _ensure_schema(cache)
         # A second hook for the same text can reuse the first hook's recording.
         cache.execute("BEGIN IMMEDIATE")
-        model, config = voice_files(directory)
+        model, voices_path = model_files(directory)
         with model.open("rb") as model_file:
             model_digest = file_digest(model_file, "sha256").hexdigest()
-        voice_config = json.loads(config.read_text(encoding="utf-8"))
+        with voices_path.open("rb") as voices_file:
+            voices_digest = file_digest(voices_file, "sha256").hexdigest()
+        spoken = resolve_spoken_text(cache, text)
         settings = json.dumps(
             {
-                "piper_version": version("piper-tts"),
+                "kokoro_onnx_version": version("kokoro-onnx"),
                 "onnxruntime_version": version("onnxruntime"),
-                "voice": VOICE,
+                "voice": voice_name,
+                "lang": lang,
+                "model": MODEL_FILE,
                 "model_sha256": model_digest,
-                "voice_config": voice_config,
+                "voices_sha256": voices_digest,
+                "spoken": spoken,
                 "provider": PROVIDER,
                 "inference_threads": INFERENCE_THREADS,
                 "synthesis": SYNTHESIS_OPTIONS,
@@ -83,16 +288,17 @@ def cached_audio(directory: Path, text: str) -> bytes:
             sort_keys=True,
         )
         match = cache.execute(
-            "SELECT wav FROM clips WHERE text = ? AND settings = ?", (text, settings)
+            "SELECT wav FROM clips WHERE text = ? AND voice = ? AND settings = ?",
+            (text, voice_name, settings),
         ).fetchone()
         if match is not None:
             return match[0]
 
-        audio = synthesize(text, model, voice_config)
+        audio = synthesize(spoken, model, voices_path, voice_name, lang)
         cache.execute(
-            "INSERT INTO clips (text, settings, wav) VALUES (?, ?, ?) "
-            "ON CONFLICT(text) DO UPDATE SET settings = excluded.settings, wav = excluded.wav",
-            (text, settings, audio),
+            "INSERT INTO clips (text, voice, settings, wav) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(text, voice) DO UPDATE SET settings = excluded.settings, wav = excluded.wav",
+            (text, voice_name, settings, audio),
         )
         return audio
 
