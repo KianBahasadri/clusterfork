@@ -48,16 +48,55 @@ def fixture_model(profile):
     return biocadence.fit(strokes)
 
 
+def simulate_events(events):
+    buffer, cursor, pressed = [], 0, set()
+    counts = {"backspace": 0, "left": 0, "right": 0, "rollover": 0}
+    for event in events:
+        if not event.pressed:
+            pressed.remove(event.key)
+            continue
+        assert event.key not in pressed, f"Duplicate key press for {event.key!r}"
+        counts["rollover"] += bool(pressed)
+        pressed.add(event.key)
+        if event.key == biocadence.BACKSPACE:
+            assert cursor > 0
+            del buffer[cursor - 1]
+            cursor -= 1
+            counts["backspace"] += 1
+        elif event.key == biocadence.LEFT:
+            assert cursor > 0
+            cursor -= 1
+            counts["left"] += 1
+        elif event.key == biocadence.RIGHT:
+            assert cursor < len(buffer)
+            cursor += 1
+            counts["right"] += 1
+        else:
+            buffer.insert(cursor, event.key)
+            cursor += 1
+    assert not pressed
+    assert cursor == len(buffer)
+    return "".join(buffer), counts
+
+
 def rhythm(events):
     bursts = {2: 0, 3: 0}
     boundaries = {context: [] for context in biocadence.CONTEXTS}
-    previous, history, run = None, [], 0
+    previous, buffer, cursor, run = None, [], 0, 0
     for event in events:
         if not event.pressed:
             continue
-        if previous is not None:
+        if event.key in biocadence.NAV_KEYS:
+            if event.key == biocadence.LEFT:
+                cursor -= 1
+            else:
+                cursor += 1
+            run = 0
+            previous = event
+            continue
+        if previous is not None and previous.key not in biocadence.NAV_KEYS:
             gap = event.time - previous.time
-            context = biocadence.boundary(history)
+            context = biocadence.boundary(buffer[:cursor])
             if context in boundaries:
                 boundaries[context].append(gap)
             if previous.key.isalpha() and event.key.isalpha() and gap <= 0.1:
@@ -69,9 +108,11 @@ def rhythm(events):
         else:
             run = 1
         if event.key == biocadence.BACKSPACE:
-            history.pop()
+            del buffer[cursor - 1]
+            cursor -= 1
         else:
-            history.append(event.key)
+            buffer.insert(cursor, event.key)
+            cursor += 1
         previous = event
     if run in bursts:
         bursts[run] += 1
@@ -84,30 +125,17 @@ class TypingPlanTests(unittest.TestCase):
         for profile in typing_profiles.PROFILES:
             with self.subTest(profile=profile):
                 model = fixture_model(profile)
-                events = biocadence.plan(text, model, Random(5))
-                result, pressed, corrections, rollover = [], set(), 0, 0
-                for event in events:
-                    if not event.pressed:
-                        pressed.remove(event.key)
-                        continue
-                    self.assertNotIn(event.key, pressed)
-                    rollover += bool(pressed)
-                    pressed.add(event.key)
-                    if event.key == biocadence.BACKSPACE:
-                        result.pop()
-                        corrections += 1
-                    else:
-                        result.append(event.key)
-                self.assertFalse(pressed)
-                self.assertEqual("".join(result), text)
-                self.assertGreater(corrections, 0)
-                self.assertGreater(rollover, 0)
+                events = biocadence.plan(text, model, Random(5), profile=profile)
+                rendered, counts = simulate_events(events)
+                self.assertEqual(rendered, text)
+                self.assertGreater(counts["backspace"], 0)
+                self.assertGreater(counts["rollover"], 0)
 
     def test_pairwise_model_replays_two_and_three_letter_bursts_and_boundary_pauses(self):
         sentences = {}
         for profile in typing_profiles.PROFILES:
             with self.subTest(profile=profile):
-                events = biocadence.plan(BENCHMARK_TEXT, fixture_model(profile), Random(511))
+                events = biocadence.plan(BENCHMARK_TEXT, fixture_model(profile), Random(511), profile=profile)
                 bursts, gaps = rhythm(events)
                 self.assertGreater(bursts[2], 0)
                 self.assertGreater(bursts[3], 0)
@@ -116,17 +144,121 @@ class TypingPlanTests(unittest.TestCase):
                 sentences[profile] = gaps["sentence"]
         self.assertGreater(sentences["thoughts"], sentences["copy"])
 
+    def test_shifted_and_special_characters_take_longer_than_plain_letters(self):
+        text = (
+            "normal prose uses plain letters like camelCase and hexFocus, while (parentheses), "
+            "dashes - like this - and periods. Quotes \"work\" too! Questions? Colons: yes; plus_one (again)."
+        ) * 3
+        for label, model in (("default", biocadence.DEFAULT), ("fitted", fixture_model("thoughts"))):
+            with self.subTest(model=label):
+                no_corr = {**model, "correction": [0.0, 1.0]}
+                events = biocadence.plan(text, no_corr, Random(17), profile="copy")
+                rendered, _ = simulate_events(events)
+                self.assertEqual(rendered, text)
+                downs = [e for e in events if e.pressed]
+                buckets = {"letter": [], "punct": [], "shift_punct": [], "upper": []}
+                for prev, curr in zip(downs, downs[1:]):
+                    cls = biocadence.key_class(curr.key)
+                    if cls in buckets and prev.key.islower():
+                        buckets[cls].append(curr.time - prev.time)
+                self.assertGreater(median(buckets["shift_punct"]), median(buckets["letter"]))
+                self.assertGreater(median(buckets["punct"]), median(buckets["letter"]))
+                self.assertGreater(median(buckets["upper"]), median(buckets["letter"]))
+
+    def test_semantic_pauses_concentrate_at_boundaries_not_short_words(self):
+        # Short common words must get zero mid-word pause scale, while sentences/clauses/long words do.
+        self.assertEqual(biocadence.semantic_pause_scale("mid", list("th"), "e "), (0.0, 1.0))
+        self.assertEqual(biocadence.semantic_pause_scale("mid", list("fro"), "m "), (0.0, 1.0))
+        self.assertEqual(biocadence.semantic_pause_scale("mid", list("wit"), "h "), (0.0, 1.0))
+        long_mid_prob, _ = biocadence.semantic_pause_scale("mid", list("arch"), "itecture ")
+        self.assertGreater(long_mid_prob, 0.5)
+        fn_word_prob, _ = biocadence.semantic_pause_scale("word", list("saw "), "the ")
+        content_word_prob, _ = biocadence.semantic_pause_scale("word", list("saw "), "architecture ")
+        self.assertGreater(content_word_prob, fn_word_prob)
+
+        # End-to-end check on prose with no typos: pauses concentrate at sentence/clause boundaries.
+        prose = (
+            "The cat sat on the mat and saw the dog. "
+            "In the morning, the implementation required careful architecture! "
+        ) * 8
+        model = {
+            **biocadence.DEFAULT,
+            "correction": [0.0, 1.0],
+            "pause": {"mid": [0.25, None], "word": [0.25, None], "clause": [0.65, None], "sentence": [0.90, None]},
+        }
+        events = biocadence.plan(prose, model, Random(42), profile="thoughts")
+        rendered, _ = simulate_events(events)
+        self.assertEqual(rendered, prose)
+        downs = [e for e in events if e.pressed]
+        short_word_mid_pauses = 0
+        sentence_pauses = 0
+        buffer = []
+        for prev, curr in zip(downs, downs[1:]):
+            buffer.append(prev.key)
+            gap = curr.time - prev.time
+            ctx = biocadence.boundary(buffer)
+            if ctx == "sentence" and gap > 0.35:
+                sentence_pauses += 1
+            if ctx == "mid" and gap > 0.45:
+                prefix = biocadence._trailing_word(buffer)
+                if prefix.lower() in {"th", "ca", "sa", "ma", "an", "do"}:
+                    short_word_mid_pauses += 1
+        self.assertEqual(short_word_mid_pauses, 0)
+        self.assertGreater(sentence_pauses, 8)
+
+    def test_rewording_and_paragraph_backtracking_converge_to_exact_text(self):
+        essay = (
+            "Rain fell on the garden in the early morning. The cat watched from the window "
+            "because several small birds stopped around the table.\n\n"
+            "Before lunch we walked across the clear path and checked the pond. "
+            "However, the different weather made it important to bring a coat and keep moving."
+        )
+        thoughts_model = {**fixture_model("thoughts"), "backtrack_rate": 0.65, "reword_rate": 0.18}
+        copy_model = fixture_model("copy")
+        thoughts_events = biocadence.plan(essay, thoughts_model, Random(11), profile="thoughts")
+        rendered_thoughts, thoughts_counts = simulate_events(thoughts_events)
+        self.assertEqual(rendered_thoughts, essay)
+        self.assertGreater(thoughts_counts["left"], 0)
+        self.assertGreater(thoughts_counts["right"], 0)
+        self.assertGreater(thoughts_counts["backspace"], 4)
+
+        copy_events = biocadence.plan(essay, copy_model, Random(11), profile="copy")
+        rendered_copy, copy_counts = simulate_events(copy_events)
+        self.assertEqual(rendered_copy, essay)
+        self.assertGreater(
+            thoughts_counts["left"] + thoughts_counts["backspace"],
+            copy_counts["left"] + copy_counts["backspace"],
+        )
+
+    def test_focus_breaks_schedule_multi_second_pauses_on_long_drafts(self):
+        long_text = (BENCHMARK_TEXT + "\n\n") * 3
+        no_breaks = biocadence.plan(long_text, fixture_model("thoughts"), Random(23),
+                                    profile="thoughts", focus_breaks=False)
+        with_breaks = biocadence.plan(long_text, fixture_model("thoughts"), Random(23),
+                                      profile="thoughts", focus_breaks=True)
+        rendered, _ = simulate_events(with_breaks)
+        self.assertEqual(rendered, long_text)
+        downs_breaks = [e.time for e in with_breaks if e.pressed]
+        max_gap_breaks = max(b - a for a, b in zip(downs_breaks, downs_breaks[1:]))
+        self.assertGreaterEqual(max_gap_breaks, 3.8)
+        self.assertGreater(with_breaks[-1].time, no_breaks[-1].time)
+
     def test_selection_persists_without_overwriting_the_other_profile(self):
         with TemporaryDirectory() as state, patch.dict(os.environ, {"XDG_STATE_HOME": state}):
-            self.assertEqual(typing_profiles.load_profiles(), {"selected": "thoughts", "profiles": {}})
+            self.assertEqual(
+                typing_profiles.load_profiles(),
+                {"selected": "thoughts", "profiles": {}, "focus_breaks": False},
+            )
             copy = fixture_model("copy")
-            typing_profiles.save_profiles({"selected": "copy", "profiles": {"copy": copy}})
+            typing_profiles.save_profiles({"selected": "copy", "profiles": {"copy": copy}, "focus_breaks": True})
             self.assertEqual(typing_profiles.selected_model(), copy)
+            self.assertEqual(typing_profiles.selected_options(), ("copy", copy, True))
             loaded = typing_profiles.load_profiles()
             self.assertNotIn("thoughts", loaded["profiles"])
             loaded["profiles"]["thoughts"] = fixture_model("thoughts")
             typing_profiles.save_profiles(loaded)
             self.assertEqual(typing_profiles.load_profiles()["selected"], "copy")
+            self.assertEqual(typing_profiles.load_profiles()["focus_breaks"], True)
             self.assertEqual(typing_profiles.selected_model(), copy)
             self.assertEqual(typing_profiles.profile_path().stat().st_mode & 0o777, 0o600)
 
@@ -198,6 +330,92 @@ class ReplayTests(unittest.TestCase):
               self.assertRaisesRegex(typing_replay.TypingError, "lost focus")):
             typing_replay.play("a", {}, typing_replay.Destination(13, 21, ""), Event())
         self.assertEqual([call.args[0] for call in bridge.call_args_list], ["Ready", "Key", "End"])
+
+    def test_replay_dispatches_arrow_navigation_keys(self):
+        keys = [
+            biocadence.KeyEvent(0, biocadence.LEFT, True),
+            biocadence.KeyEvent(0, biocadence.LEFT, False),
+            biocadence.KeyEvent(0, biocadence.RIGHT, True),
+            biocadence.KeyEvent(0, biocadence.RIGHT, False),
+        ]
+        calls = []
+
+        def call(method, _signature=None, *args):
+            calls.append((method, args))
+            return (True,)
+
+        with (patch.object(typing_replay, "plan", return_value=keys),
+              patch.object(typing_replay, "bridge", side_effect=call)):
+            typing_replay.play("a", {}, typing_replay.Destination(13, 21, ""), Event())
+        down = [args[2] for method, args in calls if method == "Key" and args[3]]
+        self.assertEqual(down, [typing_replay.LEFT_KEY, typing_replay.RIGHT_KEY])
+
+    def test_focus_breaks_pauses_on_window_switch_and_resumes_with_new_revision(self):
+        keys = [
+            biocadence.KeyEvent(0.0, "a", True),
+            biocadence.KeyEvent(0.01, "a", False),
+            biocadence.KeyEvent(0.08, "b", True),
+            biocadence.KeyEvent(0.09, "b", False),
+        ]
+        # Sequence: initial Ready -> 'a' down/up on rev 21 -> during wait before 'b',
+        # focus switches to window 99 (rev 22), then returns to window 13 (rev 23).
+        get_sequence = [
+            (13, 21, 0, "Editor"),  # 'a' down ensure_focused
+            (13, 21, 0, "Editor"),  # 'a' up ensure_focused
+            (99, 22, 0, "Other"),   # wait loop ensure_focused sees focus lost
+            (99, 22, 0, "Other"),   # still away once
+            (13, 23, 0, "Editor"),  # focus back!
+            (13, 23, 0, "Editor"),  # confirm after Ready
+            (13, 23, 0, "Editor"),  # 'b' down ensure_focused
+            (13, 23, 0, "Editor"),  # 'b' up ensure_focused
+        ]
+        get_iter = iter(get_sequence)
+        sent_keys = []
+
+        def call(method, _signature=None, *args):
+            if method == "Get":
+                return next(get_iter, (13, 23, 0, "Editor"))
+            if method == "Ready":
+                return (True,)
+            if method == "Key":
+                sent_keys.append((args[1], args[2], args[3]))
+                return (True,)
+            return ()
+
+        with (patch.object(typing_replay, "plan", return_value=keys),
+              patch.object(typing_replay, "bridge", side_effect=call)):
+            typing_replay.play("ab", {}, typing_replay.Destination(13, 21, "Editor"), Event(), focus_breaks=True)
+        self.assertEqual(
+            sent_keys,
+            [
+                (21, ord("a"), True),
+                (21, ord("a"), False),
+                (23, ord("b"), True),
+                (23, ord("b"), False),
+            ],
+        )
+
+    def test_focus_breaks_cancels_cleanly_while_paused_unfocused(self):
+        cancelled = Event()
+        keys = [biocadence.KeyEvent(0.0, "a", True), biocadence.KeyEvent(0.01, "a", False)]
+        get_calls = 0
+
+        def call(method, _signature=None, *_args):
+            nonlocal get_calls
+            if method == "Ready":
+                return (True,)
+            if method == "Get":
+                get_calls += 1
+                if get_calls >= 2:
+                    cancelled.set()
+                return (99, 22, 0, "Other")
+            return ()
+
+        with (patch.object(typing_replay, "plan", return_value=keys),
+              patch.object(typing_replay, "bridge", side_effect=call) as bridge):
+            typing_replay.play("a", {}, typing_replay.Destination(13, 21, "Editor"), cancelled, focus_breaks=True)
+        self.assertNotIn("Key", [c.args[0] for c in bridge.call_args_list])
+        self.assertEqual(bridge.call_args_list[-1].args[0], "End")
 
 
 class FocusAuthorizationTests(unittest.TestCase):

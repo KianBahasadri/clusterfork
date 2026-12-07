@@ -1,4 +1,4 @@
-"""Persist the selected Hex typing profile and its fitted statistics."""
+"""Persist the selected Hex typing profile, focus-break preference, and fitted statistics."""
 
 import json
 import os
@@ -20,9 +20,13 @@ def load_profiles():
     try:
         state = json.loads(profile_path().read_text())
     except FileNotFoundError:
-        return {"selected": "thoughts", "profiles": {}}
-    if state["selected"] not in PROFILES or not isinstance(state["profiles"], dict):
+        return {"selected": "thoughts", "profiles": {}, "focus_breaks": False}
+    if not isinstance(state, dict) or state.get("selected") not in PROFILES or not isinstance(state.get("profiles"), dict):
         raise ValueError("Invalid Hex typing profiles")
+    focus_breaks = state.get("focus_breaks", False)
+    if not isinstance(focus_breaks, bool):
+        raise ValueError("Invalid Hex typing profiles")
+    state["focus_breaks"] = focus_breaks
     return state
 
 
@@ -42,3 +46,9 @@ def save_profiles(state):
 def selected_model():
     state = load_profiles()
     return state["profiles"].get(state["selected"], DEFAULT)
+
+
+def selected_options():
+    state = load_profiles()
+    selected = state["selected"]
+    return selected, state["profiles"].get(selected, DEFAULT), state["focus_breaks"]

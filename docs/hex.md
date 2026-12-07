@@ -80,19 +80,30 @@ window and field. Use the two-option toggle to select a profile, then choose
 through 15 free-writing prompts, one per session. **Copy typing** shows the
 passage with inline feedback as you type.
 Each can be saved after at least 40 typed characters. Hex captures presses and
-releases inside the training field and saves the fitted statistics and
-selection in `~/.local/state/hex/typing/profiles.json` or under `XDG_STATE_HOME`.
-An untrained selection shows a warning before the draft field and uses default
-timing. The AI-writing estimate, focus-break control and speed slider are
+releases inside the training field and saves the fitted statistics, profile
+selection, and focus-break toggle in `~/.local/state/hex/typing/profiles.json`
+or under `XDG_STATE_HOME`. An untrained selection shows a warning before the
+draft field and uses default timing. Enable **Periodic focus breaks** to add
+longer multi-second breaks on long drafts and allow pausing/resuming replay
+when switching windows or tabs. The AI-writing estimate and speed slider remain
 disabled.
 
 Both Typing routes use the selected profile's dwell, letter-pair timing,
-boundary pauses and correction rate. Replay sends only keyboard events.
-It uses Shift+Enter for line breaks, Tab for tabs and Ctrl+Shift+U with
-hexadecimal digits for Unicode entry. The target field controls which of
-these sequences it accepts. Press **numpad 9** again to stop replay. Playback
-also stops if the destination loses focus or an unexpected modifier key is
-held, leaving any partial text in place.
+shifted/special-character motor delays (separating uppercase, shifted symbols,
+and unshifted punctuation), semantic pause weighting (concentrating pauses at
+sentence, clause, paragraph, and content-word boundaries rather than inside
+short common words), local typo corrections, inline phrase rewording, and
+earlier-sentence/paragraph cursor backtracking (`Left`/`Right` arrow navigation,
+stronger in **Thinking typing** than **Copy typing**). Replay sends only
+keyboard events. It uses Shift+Enter for line breaks, Tab for tabs, Left/Right
+for backtracking, and Ctrl+Shift+U with hexadecimal digits for Unicode entry.
+The target field controls which of these sequences it accepts. Press
+**numpad 9** again to stop replay. When **Periodic focus breaks** is off,
+playback stops immediately if the destination loses focus or an unexpected
+modifier key is held, leaving any partial text in place; when it is on,
+switching to another tab or window cleanly pauses replay (up to 5 minutes) and
+resumes without a catch-up burst once the original destination regains focus
+and modifier keys are released.
 
 The installer enables the bundled **Hex Typing Focus** extension for GNOME
 Shell 51. The shell loads new or changed extension code at the next sign-in.

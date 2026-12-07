@@ -7,14 +7,16 @@ from queue import Empty, SimpleQueue
 from threading import Event, Lock, current_thread, main_thread
 from time import monotonic
 
-from biocadence import BACKSPACE, plan, unicode_entry
-from typing_profiles import selected_model
+from biocadence import BACKSPACE, LEFT, RIGHT, plan, unicode_entry
+from typing_profiles import selected_options
 
 
 INTERFACE = "io.github.KianBahasadri.Clusterfork.HexFocus"
 PATH = "/io/github/KianBahasadri/Clusterfork/HexFocus"
 FOCUS_LOST = "The original typing destination lost focus."
+FOCUS_BREAK_TIMEOUT = 300.0
 SHIFT, CONTROL, RETURN, TAB = 0xFFE1, 0xFFE3, 0xFF0D, 0xFF09
+LEFT_KEY, RIGHT_KEY = 0xFF51, 0xFF53
 
 
 class TypingError(ValueError):
@@ -197,23 +199,23 @@ def restore_destination(destination, cancelled):
     return None
 
 
-def play(text, model, destination, cancelled, *, restore=False):
+def play(text, model, destination, cancelled, *, restore=False, profile="thoughts", focus_breaks=False):
     if "\x00" in text:
         raise TypingError("Hex cannot type text containing a NUL character.")
     if not text or cancelled.is_set():
         return
-    events = plan(text, model)
+    events = plan(text, model, profile=profile, focus_breaks=focus_breaks)
     if cancelled.is_set():
         return
     revision = restore_destination(destination, cancelled) if restore else destination.revision
+
+    def matches_field():
+        return destination.field is None or on_main_thread(field_focused, destination.field)
 
     def check_destination():
         window, current_revision, *_ = bridge("Get")
         if (window, current_revision) != (destination.window, revision) or not matches_field():
             raise TypingError(FOCUS_LOST)
-
-    def matches_field():
-        return destination.field is None or on_main_thread(field_focused, destination.field)
 
     # Ctrl+Enter closes the dialog while Ctrl is still down. Wait for release
     # before the first key can be interpreted as a shortcut in the target app.
@@ -225,14 +227,58 @@ def play(text, model, destination, cancelled, *, restore=False):
         cancelled.wait(0.02)
     started = monotonic()
 
+    def ensure_focused():
+        nonlocal revision, started
+        if not focus_breaks:
+            check_destination()
+            return True
+        window, current_revision, *_ = bridge("Get")
+        if window == destination.window and current_revision == revision and matches_field():
+            return True
+        pause_started = monotonic()
+        if window != destination.window or not matches_field():
+            try:
+                bridge("End")
+            except TypingError:
+                pass
+        wait_deadline = pause_started + FOCUS_BREAK_TIMEOUT
+        while not cancelled.is_set():
+            window, current_revision, *_ = bridge("Get")
+            if window == destination.window and matches_field():
+                ready_deadline = min(monotonic() + 2.0, wait_deadline)
+                while not cancelled.is_set() and monotonic() < ready_deadline:
+                    if bridge("Ready")[0]:
+                        window2, revision2, *_ = bridge("Get")
+                        if window2 == destination.window and matches_field():
+                            revision = revision2
+                            started += monotonic() - pause_started
+                            return True
+                        break
+                    cancelled.wait(0.02)
+            if monotonic() >= wait_deadline:
+                raise TypingError(FOCUS_LOST)
+            if cancelled.wait(0.1):
+                return False
+        return False
+
     def send(keysym, pressed):
         if cancelled.is_set():
             return
-        if not matches_field():
-            raise TypingError(FOCUS_LOST)
-        if not cancelled.is_set() and not bridge(
-            "Key", "(uuub)", destination.window, revision, keysym, pressed
-        )[0]:
+        if not focus_breaks:
+            if not matches_field():
+                raise TypingError(FOCUS_LOST)
+            if not cancelled.is_set() and not bridge(
+                "Key", "(uuub)", destination.window, revision, keysym, pressed
+            )[0]:
+                raise TypingError("The original typing destination lost focus or an unexpected modifier key is held.")
+            return
+        if not ensure_focused() or cancelled.is_set():
+            return
+        if bridge("Key", "(uuub)", destination.window, revision, keysym, pressed)[0]:
+            return
+        if not ensure_focused() or cancelled.is_set():
+            return
+        if pressed and not bridge("Key", "(uuub)", destination.window, revision, keysym, pressed)[0]:
             raise TypingError("The original typing destination lost focus or an unexpected modifier key is held.")
 
     def unicode_keys(character):
@@ -253,7 +299,8 @@ def play(text, model, destination, cancelled, *, restore=False):
             while remaining > 0.04:
                 if cancelled.wait(0.04):
                     return
-                check_destination()
+                if not ensure_focused():
+                    return
                 remaining = started + event.time - monotonic()
             if cancelled.wait(max(0, remaining)):
                 return
@@ -268,6 +315,10 @@ def play(text, model, destination, cancelled, *, restore=False):
                     send(SHIFT, False)
             elif event.key == BACKSPACE:
                 send(0xFF08, event.pressed)
+            elif event.key == LEFT:
+                send(LEFT_KEY, event.pressed)
+            elif event.key == RIGHT:
+                send(RIGHT_KEY, event.pressed)
             elif event.key == "\t":
                 send(TAB, event.pressed)
             else:
@@ -299,7 +350,9 @@ class Playback:
                 raise TypingError("Hex is already typing. Press numpad 9 to stop it.")
             cancelled = self._cancelled = Event()
         try:
-            play(text, selected_model(), destination, cancelled, restore=restore)
+            profile, model, focus_breaks = selected_options()
+            play(text, model, destination, cancelled, restore=restore,
+                 profile=profile, focus_breaks=focus_breaks)
         finally:
             with self._lock:
                 self._cancelled = None

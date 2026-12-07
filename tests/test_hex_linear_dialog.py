@@ -136,6 +136,25 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     assert toast_btn.get_label() == "Toast: Off", toast_btn.get_label()
     assert pushed_monitors[-1] == []
     assert reply.load_toast_monitors() == []
+
+    # Typing tab: Periodic focus breaks checkbox is enabled and persists without clobbering profile selection.
+    present2 = reply.open_request("typing", None, lambda *args: None, lambda: None)
+    win3 = Gtk.Window.list_toplevels()[-1]
+    focus_check = next(widget for widget in walk(win3) if widget.get_name() == "hex-focus-breaks")
+    assert focus_check.get_sensitive()
+    assert not focus_check.get_active()
+    focus_check.set_active(True)
+    assert reply.load_profiles()["focus_breaks"] is True
+    copy_btn = next(widget for widget in walk(win3) if isinstance(widget, Gtk.ToggleButton)
+                    and widget.get_label() == "Copy typing")
+    copy_btn.set_active(True)
+    state_after = reply.load_profiles()
+    assert state_after["selected"] == "copy"
+    assert state_after["focus_breaks"] is True
+    focus_check.set_active(False)
+    assert reply.load_profiles()["focus_breaks"] is False
+    assert reply.load_profiles()["selected"] == "copy"
+    win3.close()
     win2.close()
 '''
         with TemporaryDirectory() as directory:

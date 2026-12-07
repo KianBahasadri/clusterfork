@@ -911,8 +911,9 @@ def typing_options(window, typing_error):
         if not button.get_active() or selected == state["selected"]:
             return
         try:
-            save_profiles({**state, "selected": selected})
-        except OSError:
+            latest = load_profiles()
+            save_profiles({**latest, "selected": selected})
+        except (OSError, KeyError, TypeError, ValueError):
             choices[state["selected"]].set_active(True)
             warning.set_label("Hex could not save the selected profile.")
             warning.set_visible(True)
@@ -924,8 +925,9 @@ def typing_options(window, typing_error):
         selected = state["selected"]
 
         def save(model):
-            trained = {**state["profiles"], selected: model}
-            save_profiles({**state, "profiles": trained})
+            latest = load_profiles()
+            trained = {**latest["profiles"], selected: model}
+            save_profiles({**latest, "profiles": trained})
             state["profiles"] = trained
             update_warning()
 
@@ -940,14 +942,38 @@ def typing_options(window, typing_error):
 
 
 def typing_placeholders():
-    pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, sensitive=False)
+    pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     options = Gtk.Box(spacing=12)
-    estimate = Gtk.Button(label="AI-writing estimate")
+    estimate = Gtk.Button(label="AI-writing estimate", sensitive=False)
     estimate.add_css_class("flat")
     options.append(estimate)
-    options.append(Gtk.CheckButton(label="Periodic focus breaks"))
+    focus_breaks = Gtk.CheckButton(label="Periodic focus breaks")
+    focus_breaks.set_name("hex-focus-breaks")
+    syncing = False
+    try:
+        focus_breaks.set_active(bool(load_profiles().get("focus_breaks", False)))
+    except (OSError, KeyError, TypeError, ValueError):
+        focus_breaks.set_sensitive(False)
+
+    def toggle_focus_breaks(button):
+        nonlocal syncing
+        if syncing:
+            return
+        active = bool(button.get_active())
+        try:
+            current = load_profiles()
+            save_profiles({**current, "focus_breaks": active})
+        except (OSError, KeyError, TypeError, ValueError):
+            syncing = True
+            try:
+                button.set_active(not active)
+            finally:
+                syncing = False
+
+    focus_breaks.connect("toggled", toggle_focus_breaks)
+    options.append(focus_breaks)
     pane.append(options)
-    speed_row = Gtk.Box(spacing=8)
+    speed_row = Gtk.Box(spacing=8, sensitive=False)
     speed_row.append(Gtk.Label(label="Speed"))
     speed = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -2, 2, 1)
     speed.set_hexpand(True)
