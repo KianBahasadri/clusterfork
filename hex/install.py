@@ -16,11 +16,21 @@ SOURCE = Path(__file__).resolve().parent
 LINEAR_DESKTOP = "io.github.KianBahasadri.Clusterfork.LinearDictation.desktop"
 LINEAR_UNIT = "hex-linear-issue.service"
 FOCUS_EXTENSION = "hex-focus@clusterfork"
+BROWSER_EXTENSION_ID = "dkhamoldmgnnnenjifbocfhhpjldoepk"
+NATIVE_HOST_NAME = "io.github.kianbahasadri.hex_typing"
+NATIVE_HOST_DIRS = (
+    ".config/chromium/NativeMessagingHosts",
+    ".config/google-chrome/NativeMessagingHosts",
+    ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+)
 
 
-def write_changed(destination, content):
+def write_changed(destination, content, mode=0o644):
     """Publish complete files only, without reloading unchanged Hex configs."""
     if destination.is_file() and destination.read_bytes() == content:
+        if (destination.stat().st_mode & 0o777) != mode:
+            destination.chmod(mode)
+            return True
         return False
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".clusterfork-", dir=destination.parent)
@@ -28,7 +38,7 @@ def write_changed(destination, content):
     try:
         with os.fdopen(descriptor, "wb") as file:
             file.write(content)
-        temporary.chmod(0o644)
+        temporary.chmod(mode)
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
@@ -115,6 +125,26 @@ def install_focus_extension(home):
     return changed
 
 
+def install_browser_extension(home):
+    source = SOURCE / "browser-extension"
+    target = home / ".config/hex/browser-extension"
+    changed = False
+    for name in ("manifest.json", "background.js", "popup.html", "popup.css", "popup.js"):
+        changed = write_changed(target / name, (source / name).read_bytes(), mode=0o644) or changed
+    host_path = target / "native_host.py"
+    changed = write_changed(host_path, (source / "native_host.py").read_bytes(), mode=0o755) or changed
+    manifest = json.dumps({
+        "name": NATIVE_HOST_NAME,
+        "description": "Hex BioCadence background typing planner and profile bridge",
+        "path": str(host_path),
+        "type": "stdio",
+        "allowed_origins": [f"chrome-extension://{BROWSER_EXTENSION_ID}/"],
+    }, indent=2).encode("utf-8") + b"\n"
+    for relative_dir in NATIVE_HOST_DIRS:
+        changed = write_changed(home / relative_dir / f"{NATIVE_HOST_NAME}.json", manifest, mode=0o644) or changed
+    return changed
+
+
 def enable_focus_extension(changed):
     command = ["gsettings"]
     key = ["org.gnome.shell", "enabled-extensions"]
@@ -189,6 +219,7 @@ def install(home, microphone=None):
     ) or changed
     linear_changed = install_linear_shortcut(home)
     extension_changed = install_focus_extension(home)
+    install_browser_extension(home)
     if microphone:
         source = SOURCE / "microphones" / microphone
         for name, destination in (

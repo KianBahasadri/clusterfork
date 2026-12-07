@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Hex Background Typing",
+  "version": "1.0.0",
+  "description": "Type pasted text into a browser tab in the background using Hex's BioCadence engine.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr5WLgaU11QLT34zr/Qcb7yrldHX8cDgwMvkntctMesS/5Rb5qGzaXmf/+qzTdc4z/miRY13EjN2ujvJI2kezQXJ4CyLWcuu9Y9h2spfvatCdwkaMXrg6PtU6m4DwrwGKaVkFVBKefxPWK96rfu5FbH5iV6jzOm1G7P4RKnzqWgaAg+CHeVq4cJ7XuqMRAoCBTd7mXUFz349Vk3E0rG+Zg2hM9FjkYk2x32ig6CD4T8PzEFDbMT6xJhQYhDBpRRlmnqhe48arOLoCV9TQlrDjwrLk5siY7L9VQW6r48bd36apZLinuey1rglAz0qBuT5tOTJJSNQPnY3AC02pVt+o3QIDAQAB",
+  "permissions": [
+    "debugger",
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "activeTab"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Hex Background Typing",
+    "default_popup": "popup.html"
+  }
+}

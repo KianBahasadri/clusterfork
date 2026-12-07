@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hex Background Typing</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup">
+    <header class="header">
+      <div class="header-title">
+        <h1>Hex Background Typing</h1>
+        <p id="target-tab" class="target-tab">Detecting active tab…</p>
+      </div>
+      <span id="status-badge" class="badge badge-idle" aria-live="polite">Ready</span>
+    </header>
+
+    <div id="error-banner" class="callout callout-danger" role="alert" hidden></div>
+    <div id="untrained-banner" class="callout callout-caution" hidden></div>
+
+    <fieldset class="profile-group">
+      <legend>Typing profile</legend>
+      <div class="radio-row">
+        <label class="selection-row" for="profile-thoughts">
+          <input type="radio" id="profile-thoughts" name="profile" value="thoughts" checked>
+          <span class="radio-indicator" aria-hidden="true"></span>
+          <span>Thinking typing</span>
+        </label>
+        <label class="selection-row" for="profile-copy">
+          <input type="radio" id="profile-copy" name="profile" value="copy">
+          <span class="radio-indicator" aria-hidden="true"></span>
+          <span>Copy typing</span>
+        </label>
+      </div>
+    </fieldset>
+
+    <label class="selection-row checkbox-row" for="focus-breaks">
+      <input type="checkbox" id="focus-breaks">
+      <span class="checkbox-indicator" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M20 6 9 17l-5-5"></path>
+        </svg>
+      </span>
+      <span>Periodic focus breaks</span>
+    </label>
+
+    <section id="progress-panel" class="progress-panel" hidden>
+      <div class="progress-meta">
+        <span id="progress-label">Typing in background…</span>
+        <span id="progress-time" class="mono">0.0s / 0.0s</span>
+      </div>
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+      <div class="progress-actions">
+        <button type="button" id="pause-btn" class="btn btn-secondary">Pause</button>
+        <button type="button" id="stop-btn" class="btn btn-danger">Stop</button>
+      </div>
+    </section>
+
+    <div class="field-group">
+      <label class="field-label" for="draft-input">Draft text</label>
+      <textarea id="draft-input" rows="7" placeholder="Focus the target input in the page, paste or dictate your text here, then start typing in the background."></textarea>
+    </div>
+
+    <div class="actions">
+      <button type="button" id="clear-btn" class="btn btn-quiet">Clear</button>
+      <button type="button" id="start-btn" class="btn btn-primary">Type in background</button>
+    </div>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

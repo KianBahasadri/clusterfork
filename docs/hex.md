@@ -140,6 +140,26 @@ active session through `org.gnome.GlobalShortcutsRebind.RebindShortcuts` on
 `/org/gnome/globalshortcuts` at `org.freedesktop.impl.portal.desktop.gnome`.
 A dconf write alone leaves the active shortcuts unchanged.
 
+### Background browser extension
+
+Clusterfork ships a Manifest V3 browser extension (`hex/browser-extension/`)
+copied by the installer to `~/.config/hex/browser-extension/`, alongside Chrome,
+Chromium, and Brave Native Messaging host manifests for
+`io.github.kianbahasadri.hex_typing` (`native_host.py`, mode `0755`). Load
+`~/.config/hex/browser-extension` once as an unpacked extension in
+`chrome://extensions` (or `brave://extensions`).
+
+To type into a web editor in the background, click into the target input/editor
+on the page, open the **Hex Background Typing** popup, paste or edit your text,
+and choose **Type in background** (`Ctrl+Enter`). The extension calls
+`native_host.py` over Native Messaging to plan keystrokes through the exact same
+Python `biocadence.plan()` engine and `~/.local/state/hex/typing/profiles.json`
+profile/focus-break settings used by desktop numpad `9`, attaches
+`chrome.debugger` (`Emulation.setFocusEmulationEnabled`) to the target tab, and
+streams trusted `Input.dispatchKeyEvent` transitions even after you switch to
+other tabs or applications. Use the popup to monitor progress, **Pause** /
+**Resume** without catch-up bursts, or **Stop** immediately.
+
 ### Keystroke benchmark
 
 The offline benchmark uses the same draft with two synthetic training
