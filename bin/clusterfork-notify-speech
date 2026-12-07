@@ -43,7 +43,7 @@ VOICES = (
 )
 PROVIDER = "CPUExecutionProvider"
 INFERENCE_THREADS = 1
-SYNTHESIS_OPTIONS = {"speed": 1.0, "volume": 1.0}
+SYNTHESIS_OPTIONS = {"speed": 1.0, "volume": 1.0, "target_rms": 0.28, "peak_ceiling": 0.98}
 
 PRONUNCIATIONS = {
     "kian": "key on",
@@ -187,6 +187,28 @@ def model_files(directory: Path) -> tuple[Path, Path]:
     return model, voices
 
 
+def _maximize_loudness(samples, *, target_rms: float, peak_ceiling: float, volume: float):
+    import numpy as np
+
+    audio = np.asarray(samples, dtype=np.float32)
+    if audio.size == 0:
+        return audio
+    audio = audio - float(np.mean(audio))
+    peak = float(np.max(np.abs(audio)))
+    if peak <= 0.0:
+        return audio
+    active = audio[np.abs(audio) > 0.02 * peak]
+    rms = float(np.sqrt(np.mean(active * active))) if active.size else peak
+    gain = min(target_rms / rms, 10.0) if rms > 0.0 else 1.0
+    boosted = audio * gain
+    threshold = min(0.85, peak_ceiling * 0.88)
+    headroom = max(peak_ceiling - threshold, 1e-4)
+    mag = np.abs(boosted)
+    excess = np.maximum(mag - threshold, 0.0)
+    limited = np.where(mag <= threshold, boosted, np.sign(boosted) * (threshold + headroom * np.tanh(excess / headroom)))
+    return limited * max(0.0, min(1.0, volume))
+
+
 def synthesize(spoken: str, model: Path, voices_path: Path, voice: str, lang: str) -> bytes:
     from kokoro_onnx import Kokoro
     import numpy as np
@@ -199,11 +221,13 @@ def synthesize(spoken: str, model: Path, voices_path: Path, voice: str, lang: st
     samples, sample_rate = kokoro.create(
         spoken, voice=voice, speed=float(SYNTHESIS_OPTIONS["speed"]), lang=lang
     )
-    peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
-    volume = max(0.0, min(1.0, float(SYNTHESIS_OPTIONS["volume"])))
-    if peak > 0.0:
-        samples = samples * (volume / peak)
-    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    leveled = _maximize_loudness(
+        samples,
+        target_rms=float(SYNTHESIS_OPTIONS["target_rms"]),
+        peak_ceiling=float(SYNTHESIS_OPTIONS["peak_ceiling"]),
+        volume=float(SYNTHESIS_OPTIONS["volume"]),
+    )
+    pcm = np.clip(leveled * 32767.0, -32768, 32767).astype(np.int16)
     with BytesIO() as audio:
         with wave.open(audio, "wb") as wav:
             wav.setnchannels(1)

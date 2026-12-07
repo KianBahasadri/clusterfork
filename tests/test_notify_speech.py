@@ -121,3 +121,16 @@ class SpeechCacheTests(unittest.TestCase):
         )
         [(text, voice, _settings, wav)] = self.rows()
         self.assertEqual((text, voice, wav), ("clusterfork", "af_heart", b"fresh kokoro"))
+
+    def test_maximize_loudness_boosts_spiky_speech_without_clipping(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is not installed in this test environment")
+        # Quiet sine wave with one tall transient spike (simulating a plosive consonant).
+        t = np.linspace(0, 0.5, 12000, dtype=np.float32)
+        raw = 0.08 * np.sin(2 * np.pi * 220 * t)
+        raw[500] = 0.95
+        leveled = speech._maximize_loudness(raw, target_rms=0.28, peak_ceiling=0.98, volume=1.0)
+        self.assertLessEqual(float(np.max(np.abs(leveled))), 0.98 + 1e-5)
+        self.assertGreater(float(np.sqrt(np.mean(leveled * leveled))), 0.22)
