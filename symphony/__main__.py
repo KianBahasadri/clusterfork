@@ -27,6 +27,7 @@ from uuid import uuid4
 
 from .antigravity import Antigravity, KUBECTL_BRIDGE_SECONDS, TOOL_SPECS, is_usage_error
 from .execution import card_stage, execution_payload, history_summary
+from .intake import SESSION_ID_RE as INTAKE_SESSION_ID_RE, IntakeService
 from .issue_details import coordinator_markdown, issue_details, markdown, open_asset, read_repo_file
 from .metrics import render_metrics
 from .preview import TASK_ID_RE, byte_range, open_video
@@ -55,6 +56,8 @@ CONFIG_BODY_LIMIT = 32 * 1024
 REPO_ENV_BODY_LIMIT = 128 * 1024
 APPROVE_BODY_LIMIT = 1024
 PREVIEW_BODY_LIMIT = 24576
+INTAKE_BODY_LIMIT = 64 * 1024
+INTAKE_TEXT_LIMIT = 20_000
 TOOL_BODY_LIMIT = 256 * 1024
 TEXT_LIMIT = 23000
 APPEARANCE_THEMES = {"system", "light", "dark"}
@@ -339,6 +342,8 @@ class Symphony:
         self.updates = UpdateChecker()
         self.update_override = None
         self.version = web_version()
+        self.intake = IntakeService(root, self.runner, lambda: self.linear.token)
+        self.active_intakes = 0
 
     async def refresh_projects(self):
         async with self.projects_lock:
@@ -1465,7 +1470,7 @@ class Symphony:
         return state
 
     async def idle(self):
-        if self.any_busy() or self.any_queued():
+        if self.any_busy() or self.any_queued() or self.active_intakes > 0:
             return False
         tasks = self.runner.status()
         if any(task["phase"] in ACTIVE_PHASES for task in tasks):
@@ -1473,6 +1478,41 @@ class Symphony:
         if self.runner.draining and any(task["phase"] in DRAINING_PHASES for task in tasks):
             return False
         return True
+
+    async def submit_intake(self, body):
+        if not isinstance(body, dict) or not set(body) <= {"text", "project", "sessionId", "question"}:
+            raise ValueError("Expected JSON with text and optional project, sessionId, or question.")
+        raw_text = body.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise ValueError("Enter dictated text to file in Linear.")
+        text = raw_text.strip()
+        if len(text) > INTAKE_TEXT_LIMIT:
+            raise ValueError(f"Dictated text exceeds {INTAKE_TEXT_LIMIT:,} characters.")
+        project = body.get("project")
+        if project is not None:
+            if not isinstance(project, str) or len(project.strip()) > 200:
+                raise ValueError("Project hint must be a short string.")
+            project = project.strip() or None
+        session_id = body.get("sessionId")
+        if session_id is not None:
+            if not isinstance(session_id, str) or not INTAKE_SESSION_ID_RE.fullmatch(session_id.strip()):
+                raise ValueError("sessionId must be a valid OpenCode session identifier.")
+            session_id = session_id.strip()
+        question = body.get("question")
+        if question is not None:
+            if not isinstance(question, str) or len(question.strip()) > 2000:
+                raise ValueError("question must be a short string.")
+            question = question.strip() or None
+        self.active_intakes += 1
+        try:
+            result = await self.intake.submit(
+                text, project=project, session_id=session_id, question=question,
+            )
+        finally:
+            self.active_intakes -= 1
+        if result.get("issues"):
+            self.request_issue_refresh()
+        return result
 
     async def repo_file(self, repo, path):
         if repo not in self.repos:
@@ -2027,12 +2067,27 @@ class Handler(BaseHTTPRequestHandler):
             "/api/preview": PREVIEW_BODY_LIMIT,
             "/api/repo-env": REPO_ENV_BODY_LIMIT,
             "/api/kubectl-approval": APPROVE_BODY_LIMIT,
+            "/api/intake": INTAKE_BODY_LIMIT,
         }
         limit = limits.get(self.path)
         if limit is None:
             self.json_response({"error": "Page not found."}, 404)
             return
-        if (self.headers.get("X-Symphony") != "1" or self.headers.get_content_type() != "application/json"
+        if self.path == "/api/intake":
+            intake_token = (os.environ.get("SYMPHONY_INTAKE_TOKEN") or "").strip()
+            auth_header = (self.headers.get("Authorization") or "").strip()
+            token_ok = bool(intake_token) and hmac.compare_digest(auth_header, f"Bearer {intake_token}")
+            if intake_token and not token_ok:
+                self.json_response({"error": "Unauthorized."}, 401)
+                return
+            sec_fetch = self.headers.get("Sec-Fetch-Site")
+            if (self.headers.get_content_type() != "application/json"
+                    or (not token_ok and self.headers.get("X-Symphony") != "1")
+                    or (sec_fetch not in (None, "", "none", "same-origin"))
+                    or not self.valid_origin()):
+                self.json_response({"error": "Same-origin or authenticated intake requests only."}, 403)
+                return
+        elif (self.headers.get("X-Symphony") != "1" or self.headers.get_content_type() != "application/json"
                 or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
                 or not self.valid_origin()):
             self.json_response({"error": "Same-origin requests only."}, 403)
@@ -2088,6 +2143,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/chat/summarize":
                 self.json_response(self.run_async(app.summarize_chat_context(body), timeout=120))
+                return
+            if self.path == "/api/intake":
+                self.json_response(self.run_async(app.submit_intake(body), timeout=240))
                 return
             if not isinstance(body, dict):
                 raise ValueError("Expected a chat message.")

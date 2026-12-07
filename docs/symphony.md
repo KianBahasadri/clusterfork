@@ -596,3 +596,43 @@ delivery replay deduplication, and sliding-window rate limiting (`60`/minute) be
 waking the refresh loop.
 [Deferred work](symphony-follow-ups.md) tracks ntfy alerts and hostname-level
 egress.
+
+## Phone voice intake (Android HTTP Shortcuts)
+
+Symphony exposes a private Tailscale-only voice-capture endpoint at
+`POST /api/intake` (loopback port `8080`, proxied only by the private Tailscale
+Serve sidecar—never on the public Funnel gateway). It runs the same Linear
+issue-creation agent (`symphony/linear-agent.md`, `symphony/linear-search.js`,
+OpenCode Go `deepseek-v4.1-flash#max`, and Linear MCP) as desktop hold-`/` so
+phone dictations match project discovery, deduplication, multi-issue splitting,
+explicit priority/estimate assignment, `Backlog` default, recent-request
+context, vocabulary hints, and clarifying follow-up questions even when the
+laptop is asleep.
+
+While an intake request is running, `Symphony.idle()` returns `false` so
+`symphony-updater` waits before rolling the pod. On completion, Symphony
+refreshes its Linear issue cache immediately and optionally sends a push
+notification when `SYMPHONY_NTFY_URL` (and optional `SYMPHONY_NTFY_TOKEN`) is
+configured.
+
+### Android HTTP Shortcuts configuration
+
+1. **Method & URL:** `POST https://symphony.<tailnet>.ts.net/api/intake`
+2. **Headers:**
+   - `Content-Type: application/json`
+   - `X-Symphony: 1`
+   - Optional: `Authorization: Bearer <SYMPHONY_INTAKE_TOKEN>` if `SYMPHONY_INTAKE_TOKEN` is set in Symphony's environment.
+3. **Request body (Custom Text):**
+   ```json
+   {"text": "{voice_input}"}
+   ```
+   Create a **Text Input** variable named `voice_input` in HTTP Shortcuts (using
+   the Android keyboard microphone or voice-input prompt) and bind the shortcut
+   to a home-screen icon, Quick Settings tile, or side-button trigger. Optional
+   fields: `project` (non-binding project hint), `sessionId`, and `question`
+   (for replying when a previous call returned `status: "needs_reply"`).
+4. **Response handling:** The endpoint returns JSON with `status`
+   (`"completed"` or `"needs_reply"`), `summary`, `url` (first verified Linear
+   issue/project link), `issues`, `sessionId`, and `question` (when clarification
+   is needed). Display `$.summary` in a dialog/notification and open `$.url` on
+   tap.

@@ -5414,6 +5414,10 @@ class SharedAgentsImageTests(unittest.TestCase):
         self.assertIn("!skills/", ignore)
         self.assertIn("!skills/**", ignore)
         self.assertIn("!symphony/*.py", ignore)
+        self.assertIn("!symphony/linear-agent.md", ignore)
+        self.assertIn("!symphony/linear-search.js", ignore)
+        self.assertTrue((root / "symphony/linear-agent.md").is_file())
+        self.assertTrue((root / "symphony/linear-search.js").is_file())
         canonical = (root / "agents/AGENTS.md").read_text()
         self.assertIn("# Symphony global AGENTS.md", canonical)
         self.assertIn("billing", canonical)
@@ -5495,3 +5499,221 @@ class WorkflowFilterTests(unittest.TestCase):
         ]:
             with self.subTest(value=value, patterns=patterns):
                 self.assertEqual(matches_filter(value, patterns), expected)
+
+
+class IntakeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.env_patch = patch.dict(os.environ, {
+            "LINEAR_API_KEY": "lin-intake-token",
+            "OPENCODE_GO_API_KEY": "go-intake-token",
+            "HOME": str(self.home),
+        })
+        self.env_patch.start()
+        self.app = Symphony(self.root / "data")
+
+    async def asyncTearDown(self):
+        self.app.runner.db.close()
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _post_intake(self, payload, *, headers=None):
+        import email.message
+        import io
+        body = json.dumps(payload).encode("utf-8")
+        req_headers = {"Content-Type": "application/json", "Content-Length": str(len(body)), "X-Symphony": "1"}
+        if headers:
+            req_headers.update(headers)
+        raw = io.BytesIO(body)
+        out = io.BytesIO()
+        responses = []
+
+        handler = Handler.__new__(Handler)
+        handler.path = "/api/intake"
+        handler.headers = email.message.Message()
+        for key, value in req_headers.items():
+            handler.headers[key] = value
+        handler.rfile = raw
+        handler.wfile = out
+        handler.server = SimpleNamespace(app=self.app, loop=asyncio.get_running_loop())
+
+        def fake_json_response(data, status=200):
+            responses.append((status, data))
+
+        handler.json_response = fake_json_response
+        handler.run_async = lambda coro, timeout=60: coro
+        return handler, responses
+
+    async def test_intake_endpoint_files_issues_refreshes_cache_and_isolates_config(self):
+        from symphony.intake import IntakeAgentResult
+
+        observed = {}
+
+        async def fake_run(prompt, env, *, model, session_id=None):
+            observed["prompt"] = prompt
+            observed["env"] = env
+            observed["model"] = model
+            observed["session_id"] = session_id
+            observed["idle_during_run"] = await self.app.idle()
+            return IntakeAgentResult(
+                text="Filed KIAN-901.",
+                session_id="ses_intake123",
+                notifications=({
+                    "title": "Created KIAN-901",
+                    "issueTitle": "Add voice intake",
+                    "message": "Created in Backlog.",
+                    "url": "https://linear.app/kian/issue/KIAN-901/add-voice-intake",
+                    "project": "Clusterfork",
+                    "priority": 3,
+                    "estimate": 2,
+                    "status": "Backlog",
+                },),
+                usage=((120, 45, 165, 0.002),),
+            )
+
+        with patch.object(self.app.intake, "_run_opencode_intake", side_effect=fake_run):
+            result = await self.app.submit_intake({"text": "In Clusterfork add phone voice intake", "project": "Clusterfork"})
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["sessionId"], "ses_intake123")
+        self.assertEqual(result["url"], "https://linear.app/kian/issue/KIAN-901/add-voice-intake")
+        self.assertIn("Created KIAN-901: Add voice intake", result["summary"])
+        self.assertFalse(observed["idle_during_run"])
+        self.assertTrue(await self.app.idle())
+        self.assertTrue(self.app.runner.issue_refresh.is_set())
+        # Verify worker-config/opencode/AGENTS.md is NOT loaded into intake XDG_CONFIG_HOME.
+        self.assertNotEqual(observed["env"]["XDG_CONFIG_HOME"], str(self.app.runner.directory / "worker-config"))
+        self.assertEqual(observed["env"]["XDG_DATA_HOME"], str(self.app.runner.directory / "worker-data"))
+        self.assertEqual(observed["env"]["LINEAR_API_KEY"], "lin-intake-token")
+        self.assertIn("Suggested project (non-binding hint): Clusterfork", observed["prompt"])
+        self.assertIn("Android HTTP Shortcuts", observed["prompt"])
+        self.assertEqual(len(self.app.intake.load_history()), 1)
+
+    async def test_intake_clarification_needs_reply_and_session_continuation(self):
+        from symphony.intake import IntakeAgentResult
+
+        calls = []
+
+        async def fake_run(prompt, env, *, model, session_id=None):
+            calls.append((prompt, session_id))
+            if session_id is None:
+                return IntakeAgentResult(
+                    text="Which project should I use?",
+                    session_id="ses_reply42",
+                    notifications=(),
+                    reply_question="Which project should this issue belong to?",
+                )
+            return IntakeAgentResult(
+                text="Created in Symphony.",
+                session_id="ses_reply42",
+                notifications=({
+                    "title": "Created KIAN-902",
+                    "issueTitle": "Clarified task",
+                    "message": "Saved.",
+                    "url": "https://linear.app/kian/issue/KIAN-902/clarified-task",
+                },),
+            )
+
+        with patch.object(self.app.intake, "_run_opencode_intake", side_effect=fake_run):
+            first = await self.app.submit_intake({"text": "Fix the widget"})
+            self.assertEqual(first["status"], "needs_reply")
+            self.assertEqual(first["sessionId"], "ses_reply42")
+            self.assertIn("Which project", first["question"])
+
+            second = await self.app.submit_intake({
+                "text": "Symphony",
+                "sessionId": "ses_reply42",
+                "question": first["question"],
+            })
+            self.assertEqual(second["status"], "completed")
+            self.assertEqual(second["url"], "https://linear.app/kian/issue/KIAN-902/clarified-task")
+        self.assertEqual(calls[1][1], "ses_reply42")
+        self.assertIn("Follow-up question", calls[1][0])
+        self.assertIn("Follow-up answer", calls[1][0])
+
+    async def test_intake_http_handler_enforces_csrf_and_optional_bearer_token(self):
+        from symphony.intake import IntakeAgentResult
+
+        async def fake_run(_prompt, _env, *, model, session_id=None):
+            return IntakeAgentResult(
+                text="Done.",
+                session_id="ses_http1",
+                notifications=({
+                    "title": "Created KIAN-903",
+                    "message": "Done.",
+                    "url": "https://linear.app/kian/issue/KIAN-903/done",
+                },),
+            )
+
+        with patch.object(self.app.intake, "_run_opencode_intake", side_effect=fake_run):
+            # Missing X-Symphony header -> 403.
+            handler, responses = self._post_intake({"text": "Hello"}, headers={"X-Symphony": "0"})
+            handler.do_POST()
+            self.assertEqual(responses[0][0], 403)
+
+            # Cross-site Origin -> 403.
+            handler, responses = self._post_intake(
+                {"text": "Hello"},
+                headers={"Origin": "https://evil.example", "Host": "symphony.tailnet.ts.net"},
+            )
+            handler.do_POST()
+            self.assertEqual(responses[0][0], 403)
+
+            # Valid Android HTTP Shortcuts request (no Origin, X-Symphony: 1) -> 200.
+            handler, responses = self._post_intake({"text": "Hello"})
+            handler.do_POST()
+            self.assertEqual(responses[0][0], 200)
+            res = await responses[0][1]
+            self.assertEqual(res["status"], "completed")
+
+            # Optional SYMPHONY_INTAKE_TOKEN requires matching Bearer token.
+            with patch.dict(os.environ, {"SYMPHONY_INTAKE_TOKEN": "secret-phone-token"}):
+                handler, responses = self._post_intake({"text": "Hello"})
+                handler.do_POST()
+                self.assertEqual(responses[0][0], 401)
+
+                handler, responses = self._post_intake(
+                    {"text": "Hello"},
+                    headers={"Authorization": "Bearer secret-phone-token"},
+                )
+                handler.do_POST()
+                self.assertEqual(responses[0][0], 200)
+                res2 = await responses[0][1]
+                self.assertEqual(res2["status"], "completed")
+
+    async def test_intake_response_parser_validates_urls_and_handles_errors(self):
+        from symphony.intake import parse_intake_response
+
+        good_lines = [
+            json.dumps({"sessionID": "ses_abc123", "type": "tool_use", "part": {
+                "id": "call1", "tool": "hex_notify",
+                "state": {"status": "completed", "input": {
+                    "title": "Created KIAN-10", "message": "Ok",
+                    "url": "https://linear.app/team/issue/KIAN-10/test",
+                }},
+            }}),
+            json.dumps({"type": "text", "part": {"messageID": "m1", "text": "Saved."}}),
+            json.dumps({"type": "step_finish", "part": {"messageID": "m1", "reason": "stop", "tokens": {"input": 10, "output": 5, "total": 15}}}),
+        ]
+        parsed = parse_intake_response("\n".join(good_lines).encode("utf-8"))
+        self.assertIsNone(parsed.error)
+        self.assertEqual(parsed.session_id, "ses_abc123")
+        self.assertEqual(len(parsed.notifications), 1)
+        self.assertEqual(parsed.usage, ((10, 5, 15, None),))
+
+        bad_url_lines = [
+            json.dumps({"type": "tool_use", "part": {
+                "id": "call2", "tool": "hex_notify",
+                "state": {"status": "completed", "input": {
+                    "title": "Bad", "message": "Bad", "url": "https://evil.example/issue/1",
+                }},
+            }}),
+            json.dumps({"type": "step_finish", "part": {"messageID": "m1", "reason": "stop"}}),
+        ]
+        bad = parse_intake_response("\n".join(bad_url_lines).encode("utf-8"))
+        self.assertIsNotNone(bad.error)
+        self.assertEqual(bad.notifications, ())
