@@ -411,10 +411,12 @@ notify_session_number() {
 }
 
 notify_sync_tmux_labels() (
-  local socket="$1" id number project name label
+  local socket="$1" dir="$HOME/.config/clusterfork" id number project name label
   local -a commands=()
-  exec 9>>"$HOME/.config/clusterfork/tmux-labels.lock"
+  notify_load_prefs "$dir"
+  exec 9>>"$dir/tmux-labels.lock"
   flock -w 3 9 || return 1
+  commands+=(set-option -gq @clusterfork-notify-volume "$NOTIFY_VOLUME" ';')
   while IFS=$'\t' read -r id number project; do
     label=""
     if [[ "$number" != 0 ]]; then
@@ -427,6 +429,11 @@ notify_sync_tmux_labels() (
     timeout 3s tmux -S "$socket" "${commands[@]}"
   fi
 )
+
+notify_sync_tmux_volume() {
+  command -v tmux >/dev/null 2>&1 || return 0
+  timeout 2s tmux set-option -gq @clusterfork-notify-volume "$NOTIFY_VOLUME" 2>/dev/null || true
+}
 
 notify_spoken_name() {
   local directory="$1" root name
@@ -621,6 +628,7 @@ notify_main() {
       prev_volume="$NOTIFY_VOLUME"
       NOTIFY_VOLUME="$value"
       notify_save_prefs "$dir"
+      notify_sync_tmux_volume
       notify_ok "volume" "${prev_volume}% → ${NOTIFY_VOLUME}%"
       return 0
       ;;

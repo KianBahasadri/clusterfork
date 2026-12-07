@@ -239,6 +239,12 @@ class NotifierTests(NotifyFixture):
         remaining = tmux("display-message", "-p", "-t", "=right-1:", "#{pane_id}")
         self.run_notifier(extra_env={"HOME": str(home), "TMUX": f"{socket},0,0", "TMUX_PANE": remaining})
         self.assertEqual(self.speech_log.read_text(), self.repo.name + "\n")
+        self.assertEqual(tmux("display-message", "-p", "-t", remaining, "#{E:status-right}"), "  vol 100%")
+        vol_proc = subprocess.run([str(install_bin / "notify"), "volume", "35"],
+                                  env={**env, "TMUX": f"{socket},0,0"},
+                                  text=True, capture_output=True, timeout=4, check=True)
+        self.assertIn("35%", vol_proc.stdout)
+        self.assertEqual(tmux("display-message", "-p", "-t", remaining, "#{E:status-right}"), "  vol 35%")
 
     def test_posts_fixed_project_message_with_optional_token(self):
         project = self.root / "secret-project"
