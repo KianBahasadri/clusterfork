@@ -321,6 +321,20 @@ if "$install_hex"; then
   timeout 90s python3 "$REPO_DIR/hex/install.py" "${hex_options[@]}"
 fi
 
+if command -v agy >/dev/null 2>&1 \
+    && [[ -f "$HOME/.gemini/antigravity-cli/cache/marketplaces/antigravity-plugins-official/marketplace.json" ]]; then
+  for plugin in gmail gdrive gdocs gsheets gslides gcalendar; do
+    if [[ ! -d "$HOME/.gemini/config/plugins/$plugin" ]]; then
+      if timeout 30s agy plugin install "${plugin}@antigravity-plugins-official" >/dev/null; then
+        step "antigravity plugin" "$HOME/.gemini/config/plugins/$plugin" "installed"
+      else
+        warn "Antigravity plugin install failed: $plugin" \
+          "Run: agy plugin install ${plugin}@antigravity-plugins-official"
+      fi
+    fi
+  done
+fi
+
 # Shell commands: one line per launcher, its target, and fixed flags.
 printf '\n  Shell commands\n'
 printf '    %-5s %-18s %s\n' cl "claude" "--dangerously-skip-permissions --effort max"
@@ -329,7 +343,7 @@ printf '    %-5s %-18s %s\n' cc "codex resume" "--yolo"
 printf '    %-5s %-18s %s\n' ca "cursor-agent" "--yolo"
 printf '    %-5s %-18s %s\n' oc "opencode" ""
 printf '    %-5s %-18s %s\n' occ "claude (Go)" "--dangerously-skip-permissions --effort \$OCC_EFFORT (max)"
-printf '    %-5s %-18s %s\n' ag "agy" "--dangerously-skip-permissions; trusts the current directory for the session"
+printf '    %-5s %-18s %s\n' ag "agy" "--dangerously-skip-permissions; trusts \$PWD and adds --continue when bare"
 printf '    %-5s %-18s %s\n' gk "grok" ""
 printf '    %-5s %-18s %s\n' chrome "prime-run google-chrome" "--ozone-platform=x11 --remote-debugging-port=9222 (background)"
 printf '    %-5s %-18s %s\n' codeview "bin/codeview" "start|stop|restart|reload|status|open (no args = start)"

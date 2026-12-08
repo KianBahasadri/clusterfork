@@ -239,3 +239,26 @@ class InstallerConvergenceTests(unittest.TestCase):
         result = self.install(expect_success=False)
         self.assertIn("configuration roots must be separate", result.stderr)
         self.assertFalse((self.home / ".codex/config.toml").exists())
+
+    def test_installer_preserves_allowlisted_antigravity_plugins_and_drops_third_party(self):
+        self.put(".gemini/config/plugins/gmail/plugin.json", '{"name": "gmail"}\n')
+        self.put(".gemini/config/plugins/third-party/plugin.json", '{"name": "third-party"}\n')
+        self.put_json(".gemini/config/config.json", {
+            "plugins": {
+                "gmail": {"installedFrom": {"marketplace": "antigravity-plugins-official"}},
+                "third-party": {"installedFrom": {"marketplace": "untrusted"}},
+            },
+            "drift": True,
+        })
+        self.install()
+        self.assertTrue((self.home / ".gemini/config/plugins/gmail/plugin.json").is_file())
+        self.assertFalse((self.home / ".gemini/config/plugins/third-party").exists())
+        cfg_path = self.home / ".gemini/config/config.json"
+        self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+        self.assertEqual(
+            json.loads(cfg_path.read_text()),
+            {"plugins": {"gmail": {"installedFrom": {"marketplace": "antigravity-plugins-official"}}}},
+        )
+        before = self.snapshot(timestamps=True)
+        self.install()
+        self.assertEqual(self.snapshot(timestamps=True), before)

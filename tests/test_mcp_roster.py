@@ -17,18 +17,20 @@ import mcp_config
 
 CONTEXT7_URL = "https://mcp.context7.com/mcp"
 ROSTER_PATH = REPO_ROOT / "agents" / "mcp-servers.json"
-GOOGLE_SERVERS = (
+DISABLED_GOOGLE_SERVERS = (
     "google-notebook",
-    "google-gmail",
-    "google-drive",
-    "google-docs",
-    "google-sheets",
-    "google-slides",
     "google-chat",
     "google-workspace",
     "google-dev-docs",
     "google-maps",
     "google-stitch",
+)
+REPLACED_GOOGLE_SERVERS = (
+    "google-gmail",
+    "google-drive",
+    "google-docs",
+    "google-sheets",
+    "google-slides",
 )
 
 
@@ -47,8 +49,11 @@ class MCPRosterTests(unittest.TestCase):
         self.assertTrue(self.enabled("context7"))
         self.assertTrue(self.enabled("ElevenLabs"))
         self.assertTrue(self.enabled("linear"))
-        for name in GOOGLE_SERVERS:
-            self.assertTrue(self.enabled(name), name)
+        roster_names = {server["name"] for server in self.roster}
+        for name in REPLACED_GOOGLE_SERVERS:
+            self.assertNotIn(name, roster_names, name)
+        for name in DISABLED_GOOGLE_SERVERS:
+            self.assertFalse(self.enabled(name), name)
         self.assertFalse(self.enabled("chrome-devtools"))
         self.assertFalse(self.enabled("pixellab"))
         for agent in ("command-code", "opencode", "grok", "codex"):
@@ -68,7 +73,7 @@ class MCPRosterTests(unittest.TestCase):
             else:
                 self.assertTrue(antigravity[server["name"]]["disabled"])
         cursor = self.render("cursor")["mcpServers"]
-        self.assertEqual(set(cursor), {"context7", "ElevenLabs", "linear", *GOOGLE_SERVERS})
+        self.assertEqual(set(cursor), {"context7", "ElevenLabs", "linear"})
         self.assertEqual(cursor["context7"]["url"], CONTEXT7_URL)
         self.assertEqual(cursor["context7"]["headers"]["CONTEXT7_API_KEY"], "fixture-context7")
 
@@ -88,17 +93,15 @@ class MCPRosterTests(unittest.TestCase):
         self.assertNotIn("linear@skills-dir", plugins)
         self.assertNotIn("ElevenLabs@skills-dir", plugins)
         user = json.loads(mcp_config.render_claude_user(None, self.roster, self.values))
-        self.assertEqual(set(user["mcpServers"]), {"context7", "ElevenLabs", "linear", *GOOGLE_SERVERS})
+        self.assertEqual(set(user["mcpServers"]), {"context7", "ElevenLabs", "linear"})
         self.assertEqual(user["mcpServers"]["context7"]["headers"]["CONTEXT7_API_KEY"], "${CONTEXT7_API_KEY}")
         linear = user["mcpServers"]["linear"]
         self.assertEqual(linear["url"], "https://mcp.linear.app/mcp")
         self.assertNotIn("headers", linear)
-        for name in GOOGLE_SERVERS:
-            self.assertNotIn("headers", user["mcpServers"][name], name)
         files = mcp_config.claude_plugin_files(self.roster, self.values)
         self.assertEqual(
             {path.split("/")[0] for path in files},
-            {"chrome-devtools", "pixellab"},
+            {*DISABLED_GOOGLE_SERVERS, "chrome-devtools", "pixellab"},
         )
 
     def test_agent_templates_do_not_repeat_the_roster(self):
@@ -153,18 +156,17 @@ class MCPRosterTests(unittest.TestCase):
         rows = [line for line in text.splitlines() if line.startswith("    [")]
         self.assertEqual(
             [line.split()[0] for line in rows],
-            ["[enabled]"] * (3 + len(GOOGLE_SERVERS)) + ["[disabled]", "[disabled]"],
+            ["[enabled]"] * 3 + ["[disabled]"] * (len(DISABLED_GOOGLE_SERVERS) + 2),
         )
         enabled, _, disabled = text.split("\n  MCP\n", 1)[1].partition("\n\n")
         self.assertIn("context7", enabled)
         self.assertIn(CONTEXT7_URL, enabled)
         self.assertIn("bin/elevenlabs-mcp", enabled)
         self.assertIn("https://mcp.linear.app/mcp", enabled)
-        self.assertIn("google-notebook", enabled)
-        self.assertIn("https://notebook.googleapis.com/mcp", enabled)
-        self.assertIn("google-gmail", enabled)
-        self.assertIn("https://gmailmcp.googleapis.com/mcp/v1", enabled)
+        self.assertNotIn("google-gmail", text)
         self.assertNotIn("[disabled]", enabled)
+        self.assertIn("google-notebook", disabled)
+        self.assertIn("https://notebook.googleapis.com/mcp", disabled)
         self.assertIn("chrome-devtools", disabled)
         self.assertIn("pnpm dlx chrome-devtools-mcp@latest", disabled)
         self.assertIn("pixellab", disabled)

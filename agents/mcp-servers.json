@@ -27,57 +27,32 @@
     },
     {
       "name": "google-notebook",
-      "enabled": true,
+      "enabled": false,
       "url": "https://notebook.googleapis.com/mcp"
     },
     {
-      "name": "google-gmail",
-      "enabled": true,
-      "url": "https://gmailmcp.googleapis.com/mcp/v1"
-    },
-    {
-      "name": "google-drive",
-      "enabled": true,
-      "url": "https://drivemcp.googleapis.com/mcp/v1"
-    },
-    {
-      "name": "google-docs",
-      "enabled": true,
-      "url": "https://docsmcp.googleapis.com/mcp/v1"
-    },
-    {
-      "name": "google-sheets",
-      "enabled": true,
-      "url": "https://sheetsmcp.googleapis.com/mcp/v1"
-    },
-    {
-      "name": "google-slides",
-      "enabled": true,
-      "url": "https://slidesmcp.googleapis.com/mcp/v1"
-    },
-    {
       "name": "google-chat",
-      "enabled": true,
+      "enabled": false,
       "url": "https://chatmcp.googleapis.com/mcp/v1"
     },
     {
       "name": "google-workspace",
-      "enabled": true,
+      "enabled": false,
       "url": "https://workspacemcp.googleapis.com/mcp/v1"
     },
     {
       "name": "google-dev-docs",
-      "enabled": true,
+      "enabled": false,
       "url": "https://developerknowledge.googleapis.com/mcp"
     },
     {
       "name": "google-maps",
-      "enabled": true,
+      "enabled": false,
       "url": "https://mapstools.googleapis.com/mcp"
     },
     {
       "name": "google-stitch",
-      "enabled": true,
+      "enabled": false,
       "url": "https://stitch.googleapis.com/mcp"
     },
     {

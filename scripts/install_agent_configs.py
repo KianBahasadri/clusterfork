@@ -19,6 +19,7 @@ from mcp_config import (
 
 
 INSTRUCTIONS = "AGENTS.md AGENTS.override.md AGENT.md Agents.md CLAUDE.md Claude.md CLAUDE.local.md GEMINI.md QWEN.md"
+ANTIGRAVITY_OFFICIAL_PLUGINS = ("gmail", "gdrive", "gdocs", "gsheets", "gslides", "gcalendar")
 
 
 def check_path(home, path, kind, *, writable=True):
@@ -344,8 +345,33 @@ def install(repo):
     mixed(directory / "settings.json", json.loads(template("antigravity.json")), ("gcp",))
     plan_tree(home, directory / "skills", normalized, files, directories, drops)
     directory = gemini / "config"
-    reset(directory, INSTRUCTIONS + " config.json settings.json rules agents commands plugins skills workflows "
+    reset(directory, INSTRUCTIONS + " settings.json rules agents commands skills workflows "
           "memory memories rules.json agents.json plugins.json skills.json")
+    plugins_dir = directory / "plugins"
+    if plugins_dir.is_symlink() or (plugins_dir.exists() and not plugins_dir.is_dir()):
+        drops.add(plugins_dir)
+    elif plugins_dir.is_dir():
+        check_path(home, plugins_dir, "dir")
+        for child in plugins_dir.iterdir():
+            if child.is_symlink() or not child.is_dir() or child.name not in ANTIGRAVITY_OFFICIAL_PLUGINS:
+                drops.add(child)
+    config_json = directory / "config.json"
+    check_path(home, config_json, "file")
+    if config_json.exists():
+        existing_plugins = json_state(config_json).get("plugins")
+        kept_plugins = (
+            {
+                name: value for name, value in existing_plugins.items()
+                if name in ANTIGRAVITY_OFFICIAL_PLUGINS
+                and (plugins_dir / name).is_dir()
+                and not (plugins_dir / name).is_symlink()
+            }
+            if isinstance(existing_plugins, dict) else {}
+        )
+        if kept_plugins:
+            write(config_json, json_bytes({"plugins": kept_plugins}))
+        else:
+            drops.add(config_json)
     default_project = json_bytes({"id": "default-cli-project", "name": "CLI Project", "projectResources": {}})
     plan_tree(home, directory / "projects", {Path("default-cli-project.json"): (default_project, 0o600)},
               files, directories, drops)

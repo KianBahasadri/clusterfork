@@ -45,6 +45,10 @@ xAI Official marketplace configured, Chrome DevTools plugin disabled.
 
 `antigravity.json` sets dark colors, disables telemetry and surveys, and leaves
 the model unpinned. `antigravity-hooks.json` supplies Stop and the roster supplies MCP.
+`./install-clusterfork.sh` also installs and preserves the six official first-party
+Google Workspace plugins from `antigravity-plugins-official` (`gmail`, `gdrive`,
+`gdocs`, `gsheets`, `gslides`, `gcalendar`) when `agy` and its official marketplace
+cache are present, and removes any non-allowlisted plugins.
 
 ## Command Code
 
@@ -69,24 +73,24 @@ servers. CLI [statusline](statusline.md#cursor) wiring is separate.
 and either a remote `url` or a `command`. Install reads that file and writes
 every agent. Add a server there and reinstall.
 
-`on` still requires credentials, dependencies and any OAuth login.
+`on` still requires credentials, dependencies and any OAuth login. Only official
+first-party plugins and MCP servers are allowed, with `context7` as the sole
+third-party exception. Google Workspace (`gmail`, `gdrive`, `gdocs`, `gsheets`,
+`gslides`, `gcalendar`) uses Antigravity's official first-party plugins instead of
+raw unauthenticated MCP URLs; the six remaining Google Cloud MCP entries stay `off`
+until a custom GCP OAuth client (or ADC) is configured.
 
 | Server | Enabled | Reach |
 | --- | --- | --- |
 | context7 | on | `https://mcp.context7.com/mcp` |
 | ElevenLabs | on | `bin/elevenlabs-mcp` |
 | Linear | on | `https://mcp.linear.app/mcp` |
-| google-notebook | on | `https://notebook.googleapis.com/mcp` |
-| google-gmail | on | `https://gmailmcp.googleapis.com/mcp/v1` |
-| google-drive | on | `https://drivemcp.googleapis.com/mcp/v1` |
-| google-docs | on | `https://docsmcp.googleapis.com/mcp/v1` |
-| google-sheets | on | `https://sheetsmcp.googleapis.com/mcp/v1` |
-| google-slides | on | `https://slidesmcp.googleapis.com/mcp/v1` |
-| google-chat | on | `https://chatmcp.googleapis.com/mcp/v1` |
-| google-workspace | on | `https://workspacemcp.googleapis.com/mcp/v1` |
-| google-dev-docs | on | `https://developerknowledge.googleapis.com/mcp` |
-| google-maps | on | `https://mapstools.googleapis.com/mcp` |
-| google-stitch | on | `https://stitch.googleapis.com/mcp` |
+| google-notebook | off | `https://notebook.googleapis.com/mcp` |
+| google-chat | off | `https://chatmcp.googleapis.com/mcp/v1` |
+| google-workspace | off | `https://workspacemcp.googleapis.com/mcp/v1` |
+| google-dev-docs | off | `https://developerknowledge.googleapis.com/mcp` |
+| google-maps | off | `https://mapstools.googleapis.com/mcp` |
+| google-stitch | off | `https://stitch.googleapis.com/mcp` |
 | Chrome DevTools | off | `pnpm dlx chrome-devtools-mcp@latest` on port 9222 |
 | PixelLab | off | `https://api.pixellab.ai/mcp` |
 
