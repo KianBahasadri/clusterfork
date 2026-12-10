@@ -14,7 +14,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryFile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -32,6 +32,8 @@ APP = "io.github.KianBahasadri.Clusterfork.LinearDictation"
 SHORTCUT = "file-issue"
 TYPING_SHORTCUT = "type-dictation"
 PASTE_SHORTCUT = "paste-dictation"
+TERMINAL_PASTE_SHORTCUT = "terminal-paste-dictation"
+PASTE_SHORTCUTS = (PASTE_SHORTCUT, TERMINAL_PASTE_SHORTCUT)
 PORTAL = "org.freedesktop.portal.Desktop"
 DESKTOP = "/org/freedesktop/portal/desktop"
 SHORTCUTS = "org.freedesktop.portal.GlobalShortcuts"
@@ -41,6 +43,12 @@ HOLD_MS = 250
 DOUBLE_TAP_MS = 350
 REPLY_TIMEOUT_SECONDS = 300
 RECORDING_LIMIT_SECONDS = 300
+PASTE_SHIFT_SETTLE_SECONDS = 0.25
+PASTE_SHIFT_POLL_SECONDS = 0.25
+PASTE_SHIFT_RESTORE_TIMEOUT_SECONDS = 90
+_PASTE_SHIFT_LOCK = Lock()
+_paste_shift_gen = 0
+_paste_shift_active = False
 TITLE_SUMMARY_MODEL = ("opencode-go", "claude-haiku-5-5")
 TITLE_SUMMARY_VARIANT = "none"
 TITLE_SUMMARY_MIN_WORDS = 7
@@ -349,8 +357,57 @@ def capture(released, stopping, playback, *, linear_jobs=None):
         notify(label, "Could not capture or transcribe audio. Check that Hex is running.")
 
 
-def capture_paste(released, cancelled, stopping):
+def _set_paste_with_shift(enabled):
+    global _paste_shift_gen, _paste_shift_active
+    with _PASTE_SHIFT_LOCK:
+        _paste_shift_gen += 1
+        _paste_shift_active = bool(enabled)
+        gen = _paste_shift_gen
+    hex_command("settings", "set", "paste_with_shift", "true" if enabled else "false")
+    return gen
+
+
+def _clear_paste_with_shift_if_active(*, expected_gen=None):
+    global _paste_shift_gen, _paste_shift_active
+    with _PASTE_SHIFT_LOCK:
+        if not _paste_shift_active or (expected_gen is not None and _paste_shift_gen != expected_gen):
+            return False
+        _paste_shift_active = False
+        if expected_gen is None:
+            _paste_shift_gen += 1
+    hex_command("settings", "set", "paste_with_shift", "false")
+    return True
+
+
+def _restore_paste_with_shift(gen, stopping):
+    if stopping.wait(PASTE_SHIFT_SETTLE_SECONDS):
+        return
+    deadline = time.monotonic() + PASTE_SHIFT_RESTORE_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if stopping.is_set():
+            return
+        with _PASTE_SHIFT_LOCK:
+            if _paste_shift_gen != gen:
+                return
+        try:
+            status = hex_command("status")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, FilingError):
+            break
+        capture_state = status.get("capture", {})
+        if capture_state.get("state") == "idle" and capture_state.get("pending_jobs", 0) == 0:
+            break
+        if stopping.wait(PASTE_SHIFT_POLL_SECONDS):
+            return
+    try:
+        _clear_paste_with_shift_if_active(expected_gen=gen)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, FilingError):
+        pass
+
+
+def capture_paste(released, cancelled, stopping, *, terminal=False):
     dictation_id = str(uuid4())
+    label = "Terminal paste dictation" if terminal else "Paste dictation"
+    shift_gen = None
     try:
         if stopping.is_set():
             return
@@ -359,11 +416,15 @@ def capture_paste(released, cancelled, stopping):
             raise FilingError("Hex is already recording or is not ready. Release that shortcut and try again.")
         if stopping.is_set() or cancelled.is_set():
             return
+        if terminal:
+            shift_gen = _set_paste_with_shift(True)
+        else:
+            _clear_paste_with_shift_if_active()
         hex_command("dictation", "start")
         submitted = False
         deadline = time.monotonic() + RECORDING_LIMIT_SECONDS
         try:
-            print(f"Hex Paste dictation {dictation_id} started recording.")
+            print(f"Hex {label} {dictation_id} started recording.")
             while not released.wait(0.25):
                 if stopping.is_set():
                     return
@@ -371,21 +432,28 @@ def capture_paste(released, cancelled, stopping):
                     raise FilingError("Recording reached the five-minute limit.")
             if stopping.is_set() or cancelled.is_set():
                 return
-            print(f"Hex Paste dictation {dictation_id} requested transcription after release.")
+            print(f"Hex {label} {dictation_id} requested transcription after release.")
             submitted = True
             hex_command("dictation", "stop", timeout=75)
+            if terminal and shift_gen is not None:
+                Thread(target=_restore_paste_with_shift, args=(shift_gen, stopping), daemon=True).start()
         finally:
             if not submitted:
                 try:
                     hex_command("dictation", "cancel")
                 except (OSError, ValueError, subprocess.SubprocessError, FilingError):
                     pass
-        print(f"Hex Paste dictation {dictation_id} finished.")
+                if terminal and shift_gen is not None:
+                    try:
+                        _clear_paste_with_shift_if_active(expected_gen=shift_gen)
+                    except (OSError, ValueError, subprocess.SubprocessError, FilingError):
+                        pass
+        print(f"Hex {label} {dictation_id} finished.")
     except FilingError as error:
-        print(f"Hex Paste dictation {dictation_id} failed. {error}")
+        print(f"Hex {label} {dictation_id} failed. {error}")
         notify("Hex dictation", str(error))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(f"Hex Paste dictation {dictation_id} capture failed ({type(error).__name__}).")
+        print(f"Hex {label} {dictation_id} capture failed ({type(error).__name__}).")
         notify("Hex dictation", "Could not capture or transcribe audio. Check that Hex is running.")
 
 
@@ -457,7 +525,7 @@ def listen(dry_run):
     paste_cancel = None
     paste_tap_timer = None
     paste_locked = False
-    paste_unlocking = False
+    paste_unlocking = None
     pressed_at = last_tap = activation_token = None
     closed = False
 
@@ -554,20 +622,24 @@ def listen(dry_run):
         nonlocal released, active_shortcut, recording, hold_timer, pressed_at, last_tap, activation_token
         nonlocal paste_cancel, paste_tap_timer, paste_locked, paste_unlocking
         handle, name, timestamp, options = parameters.unpack()
-        if handle != session or name not in (SHORTCUT, TYPING_SHORTCUT, PASTE_SHORTCUT):
+        if handle != session or name not in (SHORTCUT, TYPING_SHORTCUT, *PASTE_SHORTCUTS):
             return
-        if name == PASTE_SHORTCUT:
+        if name in PASTE_SHORTCUTS:
             if member == "Activated":
-                if paste_unlocking:
+                if paste_unlocking == name:
                     return
                 if paste_locked:
+                    if active_shortcut != name:
+                        return
                     paste_locked = False
-                    paste_unlocking = True
+                    paste_unlocking = name
                     if released is not None:
                         released.set()
                     released = active_shortcut = paste_cancel = None
                     return
                 if paste_tap_timer is not None:
+                    if active_shortcut != name:
+                        return
                     GLib.source_remove(paste_tap_timer)
                     paste_tap_timer = None
                     paste_locked = True
@@ -579,15 +651,20 @@ def listen(dry_run):
                            daemon=True).start()
                     return
                 released, paste_cancel, pressed_at = Event(), Event(), timestamp
-                active_shortcut = PASTE_SHORTCUT
+                active_shortcut = name
                 last_tap = None
-                recording = Thread(target=capture_paste, args=(released, paste_cancel, stopping), daemon=True)
+                recording = Thread(
+                    target=capture_paste,
+                    args=(released, paste_cancel, stopping),
+                    kwargs={"terminal": name == TERMINAL_PASTE_SHORTCUT},
+                    daemon=True,
+                )
                 recording.start()
             elif member == "Deactivated":
-                if paste_unlocking:
-                    paste_unlocking = False
+                if paste_unlocking == name:
+                    paste_unlocking = None
                     return
-                if paste_locked or released is None or active_shortcut != PASTE_SHORTCUT or paste_tap_timer is not None:
+                if paste_locked or released is None or active_shortcut != name or paste_tap_timer is not None:
                     return
                 if timestamp - pressed_at < HOLD_MS:
                     paste_tap_timer = GLib.timeout_add(DOUBLE_TAP_MS, cancel_paste_tap)
@@ -639,11 +716,16 @@ def listen(dry_run):
         if paste_tap_timer is not None:
             GLib.source_remove(paste_tap_timer)
             paste_tap_timer = None
-        paste_locked = paste_unlocking = False
+        paste_locked = False
+        paste_unlocking = None
         if paste_cancel is not None:
             paste_cancel.set()
         if released is not None:
             released.set()
+        try:
+            _clear_paste_with_shift_if_active()
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, FilingError):
+            pass
         loop.quit()
         return GLib.SOURCE_REMOVE
 
@@ -663,7 +745,9 @@ def listen(dry_run):
                    (TYPING_SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate and type; double-tap for Typing"),
                                       "preferred_trigger": GLib.Variant("s", "KP_Prior")}),
                    (PASTE_SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate and paste; double-tap to lock"),
-                                     "preferred_trigger": GLib.Variant("s", "KP_Subtract")})]
+                                     "preferred_trigger": GLib.Variant("s", "KP_Subtract")}),
+                   (TERMINAL_PASTE_SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate and paste into a terminal (Ctrl+Shift+V); double-tap to lock"),
+                                              "preferred_trigger": GLib.Variant("s", "KP_Multiply")})]
         bound = request("BindShortcuts", "(oa(sa{sv})sa{sv})", (session, binding, ""), {}, 300)
         triggers = {name: details.get("trigger_description") for name, details in (bound or {}).get("shortcuts", [])}
         if not any(triggers.values()):
@@ -680,7 +764,8 @@ def listen(dry_run):
         Thread(target=process_jobs, args=(jobs, dry_run, stopping), daemon=True).start()
         progress_monitors(load_toast_monitors())
         for name, label in ((SHORTCUT, "Linear dictation"), (TYPING_SHORTCUT, "Typed dictation"),
-                            (PASTE_SHORTCUT, "Paste dictation")):
+                            (PASTE_SHORTCUT, "Paste dictation"),
+                            (TERMINAL_PASTE_SHORTCUT, "Terminal paste dictation")):
             print(f"{label} shortcut ready: {triggers.get(name) or 'unbound'}.")
         loop.run()
         if recording is not None and stopping.is_set():
