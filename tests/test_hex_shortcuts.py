@@ -336,6 +336,15 @@ class ShortcutTests(unittest.TestCase):
                         self.assertTrue(stopping.is_set())
                 self.run_shortcuts(scenario)
 
+        def paste_shutdown():
+            self.emit("Activated", 1000, name=shortcut.TERMINAL_PASTE_SHORTCUT)
+            (released, cancelled, stopping), _thread = self.calls(shortcut.capture_paste)[0]
+            self.stop()
+            self.assertTrue(released.is_set())
+            self.assertTrue(stopping.is_set())
+            self.assertFalse(cancelled.is_set())
+        self.run_shortcuts(paste_shutdown)
+
     def test_keypad9_uses_processed_capture_and_ignores_another_shortcuts_release(self):
         def scenario():
             self.emit("Activated", 1000, name=shortcut.TYPING_SHORTCUT)
@@ -507,16 +516,76 @@ class TypedDictationTests(unittest.TestCase):
             ("dictation", "stop"),
         ])
 
-    def test_missing_release_cancels_a_recording_after_the_deadline(self):
+    def test_recordings_have_no_duration_cap_and_save_instead_of_cancelling_on_shutdown_or_error(self):
+        self.assertFalse(hasattr(shortcut, "RECORDING_LIMIT_SECONDS"))
+
+        # Long recording survives many wait iterations without a cap and transcribes on release.
         jobs, stopping = SimpleQueue(), Event()
-        with (patch.object(shortcut.time, "monotonic", side_effect=[0, shortcut.RECORDING_LIMIT_SECONDS]),
-              patch.object(shortcut, "hex_command", side_effect=[{"capture": {"state": "idle"}}, {}, {}]) as command,
-              patch.object(shortcut, "focused_title", return_value=None),
-              patch.object(shortcut, "notify") as notify):
-            shortcut.capture(Mock(wait=Mock(return_value=False)), stopping, Mock(), linear_jobs=jobs)
-        self.assertEqual(command.call_args.args, ("dictation", "cancel"))
-        self.assertTrue(jobs.empty())
-        self.assertIn("limit", notify.call_args.args[1])
+        waits = iter([False] * 25 + [True])
+        with (patch.object(shortcut, "hex_command", side_effect=[
+                {"capture": {"state": "idle"}}, {}, {"text": "Long dictation."}]) as command,
+              patch.object(shortcut, "focused_title", return_value="Window"),
+              patch.object(shortcut, "progress_update")):
+            shortcut.capture(Mock(wait=Mock(side_effect=lambda _t: next(waits))), stopping, Mock(), linear_jobs=jobs)
+        self.assertEqual([call.args for call in command.call_args_list],
+                         [("status",), ("dictation", "start", "--raw"), ("dictation", "stop", "--print")])
+        self.assertEqual(command.call_args_list[2].kwargs["timeout"], shortcut.STOP_PRINT_TIMEOUT_SECONDS)
+        self.assertEqual(jobs.get_nowait().transcript, "Long dictation.")
+
+        # Service shutdown while recording saves via dictation stop (never cancel) in capture().
+        stopping_cap = Event()
+        def wait_then_stop(_t):
+            stopping_cap.set()
+            return False
+        with (patch.object(shortcut, "hex_command", side_effect=[{"capture": {"state": "idle"}}, {}, {}]) as command,
+              patch.object(shortcut, "focused_title", return_value="Window")):
+            shortcut.capture(Mock(wait=Mock(side_effect=wait_then_stop)), stopping_cap, Mock(), linear_jobs=SimpleQueue())
+        self.assertEqual([call.args for call in command.call_args_list],
+                         [("status",), ("dictation", "start", "--raw"), ("dictation", "stop")])
+
+        # Unexpected error while waiting in capture() saves via dictation stop (never cancel).
+        with (patch.object(shortcut, "hex_command", side_effect=[{"capture": {"state": "idle"}}, {}, {}]) as command,
+              patch.object(shortcut, "focused_title", return_value="Window"),
+              patch.object(shortcut, "notify")):
+            with self.assertRaises(RuntimeError):
+                shortcut.capture(Mock(wait=Mock(side_effect=RuntimeError("boom"))), Event(), Mock(), linear_jobs=SimpleQueue())
+        self.assertEqual([call.args for call in command.call_args_list],
+                         [("status",), ("dictation", "start", "--raw"), ("dictation", "stop")])
+
+        # Service shutdown during terminal paste saves via dictation stop (never cancel).
+        stopping_paste, cancelled_paste = Event(), Event()
+        def wait_then_stop_paste(_t):
+            stopping_paste.set()
+            return False
+        with patch.object(shortcut, "hex_command", side_effect=[
+            {"capture": {"state": "idle"}}, {}, {}, {},
+        ]) as command:
+            shortcut.capture_paste(
+                Mock(wait=Mock(side_effect=wait_then_stop_paste)),
+                cancelled_paste,
+                stopping_paste,
+                terminal=True,
+            )
+        self.assertEqual([call.args for call in command.call_args_list], [
+            ("status",),
+            ("settings", "set", "paste_with_shift", "true"),
+            ("dictation", "start"),
+            ("dictation", "stop"),
+        ])
+
+        # Unexpected error while waiting in capture_paste() saves via dictation stop (never cancel).
+        shortcut._paste_shift_active = False
+        with (patch.object(shortcut, "hex_command", side_effect=[{"capture": {"state": "idle"}}, {}, {}]) as command,
+              patch.object(shortcut, "notify")):
+            with self.assertRaises(RuntimeError):
+                shortcut.capture_paste(
+                    Mock(wait=Mock(side_effect=RuntimeError("boom"))),
+                    Event(),
+                    Event(),
+                    terminal=False,
+                )
+        self.assertEqual([call.args for call in command.call_args_list],
+                         [("status",), ("dictation", "start"), ("dictation", "stop")])
 
     def test_capture_types_the_processed_text_without_copying_or_filing_it(self):
         released, stopping = Event(), Event()
@@ -541,101 +610,20 @@ class TypedDictationTests(unittest.TestCase):
             shortcut.capture(released, Event(), playback)
         playback.type.assert_not_called()
 
-    def test_terminal_paste_sets_and_restores_paste_with_shift_after_idle_and_cancel(self):
+    def test_capture_paste_stops_to_paste_on_release_and_cancels_on_short_tap(self):
         released, cancelled, stopping = Event(), Event(), Event()
         released.set()
-        restorers = []
+        with patch.object(shortcut, "hex_command", side_effect=[{"capture": {"state": "idle"}}, {}, {}]) as command:
+            shortcut.capture_paste(released, cancelled, stopping)
+        self.assertEqual([call.args for call in command.call_args_list],
+                         [("status",), ("dictation", "start"), ("dictation", "stop")])
 
-        def fake_thread(**kwargs):
-            item = Mock()
-            item.start.side_effect = lambda: restorers.append((kwargs["target"], kwargs["args"]))
-            return item
-
-        with (patch.object(shortcut, "PASTE_SHIFT_SETTLE_SECONDS", 0),
-              patch.object(shortcut, "PASTE_SHIFT_POLL_SECONDS", 0),
-              patch.object(shortcut, "Thread", side_effect=fake_thread),
-              patch.object(shortcut, "hex_command", side_effect=[
-                  {"capture": {"state": "idle"}},
-                  {},
-                  {},
-                  {},
-                  {"capture": {"state": "transcribing", "pending_jobs": 1}},
-                  {"capture": {"state": "idle", "pending_jobs": 0}},
-                  {},
-              ]) as command):
-            shortcut.capture_paste(released, cancelled, stopping, terminal=True)
-            self.assertEqual(len(restorers), 1)
-            target, args = restorers[0]
-            target(*args)
-
-        self.assertEqual([call.args for call in command.call_args_list], [
-            ("status",),
-            ("settings", "set", "paste_with_shift", "true"),
-            ("dictation", "start"),
-            ("dictation", "stop"),
-            ("status",),
-            ("status",),
-            ("settings", "set", "paste_with_shift", "false"),
-        ])
-        self.assertFalse(shortcut._paste_shift_active)
-
-        # Short-tap cancel clears paste_with_shift immediately after cancelling recording.
         released2, cancelled2 = Event(), Event()
         released2.set()
-        with (patch.object(shortcut.Event, "wait", return_value=True),
-              patch.object(shortcut, "hex_command", side_effect=[
-                  {"capture": {"state": "idle"}},
-                  {},
-                  {},
-                  {},
-                  {},
-              ]) as command):
-            cancelled2.set()
-            # Ensure initial check sees cancelled2 unset so dictation starts, then wait() sees cancelled2 set.
-            cancelled2.clear()
-            calls_seen = []
-
-            def fake_cmd(*args, **_kwargs):
-                calls_seen.append(args)
-                if args == ("dictation", "start"):
-                    cancelled2.set()
-                if args == ("status",):
-                    return {"capture": {"state": "idle"}}
-                return {}
-
-            command.side_effect = fake_cmd
-            shortcut.capture_paste(released2, cancelled2, stopping, terminal=True)
-
-        self.assertEqual(calls_seen, [
-            ("status",),
-            ("settings", "set", "paste_with_shift", "true"),
-            ("dictation", "start"),
-            ("dictation", "cancel"),
-            ("settings", "set", "paste_with_shift", "false"),
-        ])
-        self.assertFalse(shortcut._paste_shift_active)
-
-        # Plain paste resets leftover paste_with_shift and invalidates an older restorer generation.
-        shortcut._paste_shift_active = True
-        old_gen = shortcut._paste_shift_gen
-        released3, cancelled3 = Event(), Event()
-        released3.set()
-        with patch.object(shortcut, "hex_command", side_effect=[
-            {"capture": {"state": "idle"}},
-            {},
-            {},
-            {},
-        ]) as command:
-            shortcut.capture_paste(released3, cancelled3, stopping, terminal=False)
-            self.assertFalse(shortcut._paste_shift_active)
-            self.assertNotEqual(shortcut._paste_shift_gen, old_gen)
-            shortcut._restore_paste_with_shift(old_gen, stopping)
-        self.assertEqual([call.args for call in command.call_args_list], [
-            ("status",),
-            ("settings", "set", "paste_with_shift", "false"),
-            ("dictation", "start"),
-            ("dictation", "stop"),
-        ])
+        cancelled2.set()
+        with patch.object(shortcut, "hex_command", side_effect=[{"capture": {"state": "idle"}}]) as command:
+            shortcut.capture_paste(released2, cancelled2, stopping)
+        self.assertEqual([call.args for call in command.call_args_list], [("status",)])
 
     def test_hex_command_restarts_hex_service_once_on_control_version_mismatch(self):
         mismatch = Mock(returncode=1, stdout=json.dumps({

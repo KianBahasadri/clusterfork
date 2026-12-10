@@ -42,7 +42,7 @@ NOTIFY = ["notify-send", "--app-name", "Linear Dictation", "--icon", "accessorie
 HOLD_MS = 250
 DOUBLE_TAP_MS = 350
 REPLY_TIMEOUT_SECONDS = 300
-RECORDING_LIMIT_SECONDS = 300
+STOP_PRINT_TIMEOUT_SECONDS = 600
 PASTE_SHIFT_SETTLE_SECONDS = 0.25
 PASTE_SHIFT_POLL_SECONDS = 0.25
 PASTE_SHIFT_RESTORE_TIMEOUT_SECONDS = 90
@@ -323,23 +323,23 @@ def capture(released, stopping, playback, *, linear_jobs=None):
                 title = None
         hex_command("dictation", "start", *(() if linear_jobs is None else ("--raw",)))
         submitted = False
-        deadline = time.monotonic() + RECORDING_LIMIT_SECONDS
         try:
             print(f"Hex {label} {dictation_id} started recording.")
             while not released.wait(0.25):
                 if stopping.is_set():
-                    return
-                if time.monotonic() >= deadline:
-                    raise FilingError("Recording reached the five-minute limit.")
+                    break
             if stopping.is_set():
+                print(f"Hex {label} {dictation_id} saving recording during shutdown.")
+                submitted = True
+                hex_command("dictation", "stop", timeout=15)
                 return
             print(f"Hex {label} {dictation_id} requested transcription after release.")
             submitted = True
-            result = hex_command("dictation", "stop", "--print", timeout=75)
+            result = hex_command("dictation", "stop", "--print", timeout=STOP_PRINT_TIMEOUT_SECONDS)
         finally:
             if not submitted:
                 try:
-                    hex_command("dictation", "cancel")
+                    hex_command("dictation", "stop", timeout=15)
                 except (OSError, ValueError, subprocess.SubprocessError, FilingError):
                     pass
         transcript = result["text"]
@@ -422,23 +422,23 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
             _clear_paste_with_shift_if_active()
         hex_command("dictation", "start")
         submitted = False
-        deadline = time.monotonic() + RECORDING_LIMIT_SECONDS
+        discarded = False
         try:
             print(f"Hex {label} {dictation_id} started recording.")
             while not released.wait(0.25):
                 if stopping.is_set():
-                    return
-                if time.monotonic() >= deadline:
-                    raise FilingError("Recording reached the five-minute limit.")
-            if stopping.is_set() or cancelled.is_set():
+                    break
+            if cancelled.is_set() and not stopping.is_set():
+                discarded = True
                 return
-            print(f"Hex {label} {dictation_id} requested transcription after release.")
+            reason = "during shutdown" if stopping.is_set() else "after release"
+            print(f"Hex {label} {dictation_id} requested transcription {reason}.")
             submitted = True
-            hex_command("dictation", "stop", timeout=75)
-            if terminal and shift_gen is not None:
+            hex_command("dictation", "stop", timeout=15 if stopping.is_set() else 75)
+            if terminal and shift_gen is not None and not stopping.is_set():
                 Thread(target=_restore_paste_with_shift, args=(shift_gen, stopping), daemon=True).start()
         finally:
-            if not submitted:
+            if discarded:
                 try:
                     hex_command("dictation", "cancel")
                 except (OSError, ValueError, subprocess.SubprocessError, FilingError):
@@ -448,6 +448,11 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
                         _clear_paste_with_shift_if_active(expected_gen=shift_gen)
                     except (OSError, ValueError, subprocess.SubprocessError, FilingError):
                         pass
+            elif not submitted:
+                try:
+                    hex_command("dictation", "stop", timeout=15)
+                except (OSError, ValueError, subprocess.SubprocessError, FilingError):
+                    pass
         print(f"Hex {label} {dictation_id} finished.")
     except FilingError as error:
         print(f"Hex {label} {dictation_id} failed. {error}")
@@ -718,14 +723,13 @@ def listen(dry_run):
             paste_tap_timer = None
         paste_locked = False
         paste_unlocking = None
-        if paste_cancel is not None:
-            paste_cancel.set()
         if released is not None:
             released.set()
-        try:
-            _clear_paste_with_shift_if_active()
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, FilingError):
-            pass
+        if recording is None or not recording.is_alive():
+            try:
+                _clear_paste_with_shift_if_active()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, FilingError):
+                pass
         loop.quit()
         return GLib.SOURCE_REMOVE
 
@@ -769,7 +773,7 @@ def listen(dry_run):
             print(f"{label} shortcut ready: {triggers.get(name) or 'unbound'}.")
         loop.run()
         if recording is not None and stopping.is_set():
-            recording.join(timeout=5)
+            recording.join(timeout=10)
         return int(closed)
     except (GLib.Error, KeyError, FilingError) as error:
         print(f"Linear shortcut setup failed: {error}", file=sys.stderr)
