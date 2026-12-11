@@ -42,6 +42,7 @@ Dated records establish neither current health nor compatibility; recheck upstre
 - [Command Code resume](archive/cmd-resume-bug.md) — empty-directory failure and reverted fallback
 - [Cadmus writing analytics, Nov 2026](archive/cadmus-writing-analytics-2026-11.md) — transcription evidence and limits of the Hex benchmark
 - [Hex rewrite effort, Nov 2026](archive/hex-rewrite-effort-2026-11.md) — DeepSeek Flash vs. Haiku latency and adaptive `low`-vs-`medium` prompt experiments
+- [Hex Mutter fast-paste, Dec 2026](archive/hex-mutter-fast-paste-2026-12.md) — deferred `wl-copy` + Mutter key-injection paste prototype (~110 ms saved) and A/B benchmark
 - [Retired integrations](archive/retired-integrations.md) — removed Aerolink and Pioneer gateways
 
 Current topics describe implemented behavior, not a proposed specification.
