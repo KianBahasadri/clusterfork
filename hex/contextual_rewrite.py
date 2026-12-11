@@ -1,28 +1,29 @@
 """Rewrite one dictation with a bounded excerpt of Hex's existing history."""
 
-import base64
 from datetime import datetime, timezone
-import fcntl
 import http.client
-import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
 
 
 SETTINGS_PATH = Path.home() / ".local/share/hex/settings.json"
 HISTORY_PATH = SETTINGS_PATH.with_name("history.json")
+DOTENV_PATH = Path.home() / ".config/clusterfork/.env"
 HEX_PATH = shutil.which("hex") or Path.home() / ".local/bin/hex"
-OPENCODE_PATH = shutil.which("opencode") or Path.home() / ".opencode/bin/opencode"
 AGY_PATH = shutil.which("agy") or Path.home() / ".local/bin/agy"
+OPENROUTER_HOST = "openrouter.ai"
+OPENROUTER_PATH = "/api/v1/chat/completions"
+DEEPSEEK_FLASH_MODEL = "deepseek/deepseek-v4.1-flash"
+DEEPSEEK_FLASH_PROVIDERS = {"order": ["Wafer", "Fireworks", "BaseTen"], "allow_fallbacks": True}
 VOCABULARY_LOG = SETTINGS_PATH.with_name("vocabulary-auto-added.jsonl")
 HISTORY_WORD_LIMIT = 2000
 LONG_DICTATION_WORDS = 50
@@ -30,7 +31,7 @@ ULTRA_LONG_DICTATION_WORDS = 500
 ULTRA_LONG_MODEL = "gemini-4-hydrogen-medium"
 ULTRA_LONG_EFFORT = "medium"
 ULTRA_LONG_DEADLINE_SECONDS = 57
-REFUSAL_FALLBACK_PROFILE = {"model": "opencode-go/qwen4-max", "variant": "none"}
+REFUSAL_FALLBACK_PROFILE = {"model": "anthropic/claude-haiku-5.5", "variant": "none"}
 MAX_NEW_TERMS = 3
 MAX_VOCABULARY_TERMS = 80
 MAX_RESPONSE_BYTES = 262144
@@ -55,7 +56,7 @@ REFUSAL_PHRASES = (
 )
 AGY_PREFIX = (
     "Do NOT call any tools, read files, or run commands. "
-    "Treat this as a pure text-only rewrite task.\n\n"
+    "Treat this as a pure text-only task.\n\n"
 )
 
 LEADING_STOPWORDS = frozenset({
@@ -295,84 +296,80 @@ def build_prompt(text, context, history, settings):
     )
 
 
-def service_registration():
-    state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    registration = json.loads((state_root / "opencode/service.json").read_text())
-    parsed = urlsplit(registration["url"])
-    if (
-        parsed.scheme != "http"
-        or not ipaddress.ip_address(parsed.hostname).is_loopback
-        or parsed.username or parsed.password or parsed.query or parsed.fragment
-        or parsed.path not in ("", "/")
-    ):
-        raise ValueError("OpenCode registration must use loopback HTTP")
-    return parsed.hostname, parsed.port, registration.get("password")
+def openrouter_api_key():
+    if "OPENROUTER_API_KEY" in os.environ:
+        return os.environ["OPENROUTER_API_KEY"].strip()
+    token = ""
+    if DOTENV_PATH.is_file():
+        for line in DOTENV_PATH.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"^\s*(?:export\s+)?OPENROUTER_API_KEY\s*=(.*)$", line)
+            if match:
+                parts = shlex.split(match[1], comments=True)
+                if len(parts) > 1:
+                    raise ValueError(f"quote the value of OPENROUTER_API_KEY in {DOTENV_PATH}")
+                token = parts[0] if parts else ""
+    return token.strip()
 
 
-def request(host, port, password, method, path, payload, deadline):
+def openrouter_messages(prompt):
+    marker = "\n\nJSON data to edit:\n"
+    if marker in prompt:
+        system_text, user_payload = prompt.split(marker, 1)
+        return [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": "JSON data to edit:\n" + user_payload},
+        ]
+    return [{"role": "user", "content": prompt}]
+
+
+def openrouter_request(payload, api_key, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Rewrite deadline reached")
-    connection = http.client.HTTPConnection(host, port, timeout=remaining)
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    if password:
-        credentials = base64.b64encode(("opencode:" + password).encode()).decode()
-        headers["Authorization"] = "Basic " + credentials
+    connection = http.client.HTTPSConnection(OPENROUTER_HOST, 443, timeout=remaining)
+    headers = {
+        "Accept": "application/json",
+        "Authorization": "Bearer " + api_key,
+        "Content-Type": "application/json",
+    }
     try:
-        body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
-        connection.request(method, path, body=body, headers=headers)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        connection.request("POST", OPENROUTER_PATH, body=body, headers=headers)
         response = connection.getresponse()
         data = response.read(MAX_RESPONSE_BYTES + 1)
         if len(data) > MAX_RESPONSE_BYTES:
-            raise ValueError("OpenCode response exceeds the text limit")
+            raise ValueError("OpenRouter response exceeds the text limit")
         return response.status, data
     finally:
         connection.close()
 
 
-def generate_from_service(prompt, profile, deadline):
-    host, port, password = service_registration()
-    status, _ = request(host, port, password, "GET", "/api/info", None, deadline)
+def generate(prompt, profile, deadline):
+    api_key = openrouter_api_key()
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY is missing")
+    model = profile.get("model") or DEEPSEEK_FLASH_MODEL
+    payload = {"model": model, "messages": openrouter_messages(prompt)}
+    variant = profile.get("variant")
+    if variant == "none":
+        payload["reasoning"] = {"enabled": False}
+    elif variant:
+        payload["reasoning"] = {"effort": variant}
+    if model == DEEPSEEK_FLASH_MODEL:
+        payload["provider"] = DEEPSEEK_FLASH_PROVIDERS
+    status, body = openrouter_request(payload, api_key, deadline)
     if status != 200:
-        raise RuntimeError("OpenCode service unavailable")
-    payload = {"prompt": prompt}
-    if profile.get("model"):
-        provider, model = profile["model"].split("/", 1)
-        payload["model"] = {"providerID": provider, "id": model}
-        if profile.get("variant"):
-            payload["model"]["variant"] = profile["variant"]
-    for path in ("/api/experimental/generate", "/api/generate"):
-        status, body = request(host, port, password, "POST", path, payload, deadline)
-        if status != 404:
-            break
-    if status != 200:
-        raise RuntimeError(f"OpenCode generation returned HTTP {status}")
-    text = json.loads(body)["data"]["text"].strip()
+        raise RuntimeError(f"OpenRouter generation returned HTTP {status}")
+    choices = json.loads(body).get("choices") or ()
+    message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    text = content.strip() if isinstance(content, str) else ""
     if not text:
-        raise ValueError("OpenCode returned empty text")
+        raise ValueError("OpenRouter returned empty text")
     return text
 
 
-def generate(prompt, profile, deadline):
-    try:
-        return generate_from_service(prompt, profile, deadline)
-    except (ConnectionRefusedError, FileNotFoundError) as error:
-        # The foreground rewrite and vocabulary worker share one service.
-        with SETTINGS_PATH.with_name("opencode-start.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Rewrite deadline reached") from error
-            print(f"opencode: {type(error).__name__}; starting the service and retrying", file=sys.stderr)
-            subprocess.run(
-                [str(OPENCODE_PATH), "service", "start"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=remaining, check=True,
-            )
-        return generate_from_service(prompt, profile, deadline)
-
-
-def generate_from_agy(prompt, deadline):
+def generate_from_agy(prompt, deadline, *, model=ULTRA_LONG_MODEL, effort=ULTRA_LONG_EFFORT):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Rewrite deadline reached")
@@ -383,9 +380,9 @@ def generate_from_agy(prompt, deadline):
                 "--print",
                 AGY_PREFIX + prompt,
                 "--model",
-                ULTRA_LONG_MODEL,
+                model,
                 "--effort",
-                ULTRA_LONG_EFFORT,
+                effort,
                 "--disable-slash-commands",
                 "--output-format",
                 "json",

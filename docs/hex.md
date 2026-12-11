@@ -52,7 +52,7 @@ pane. The installer does not write Hex's approval state. Unchanged config
 bytes are not rewritten, preserving an existing approval. The transformation
 template keeps its old Luna wording because changing its bytes would invalidate
 this machine's approved configuration; Luna is no longer the rewrite model.
-The actual model comes from `hex/rewrite.json`, which selects Claude Haiku 5.5.
+The actual model comes from `hex/rewrite.json`, which selects DeepSeek V4.1 Flash on OpenRouter (`variant: "none"`).
 The helper still bounds its history excerpt to 2000 words, matching the
 template's total-word-limit description. Hex-owned `AGENTS.md`, `hex.d.ts`,
 and `tsconfig.json` are left alone. Run
@@ -122,8 +122,9 @@ shows its progress in the bottom-right corner of the selected display(s)
 multiple displays or none—from the **Toast** monitor chooser in the Linear tab
 and saved under `~/.local/state/hex/linear/toast_monitors.json`). Each
 title starts as a one-line excerpt of the request and, for requests longer than
-six words, updates asynchronously to a 5–6 word summary from local OpenCode
-`claude-haiku-5-5` (`variant: "none"`, bounded timeout, failing open to the
+six words, updates asynchronously to a 5–6 word summary from OpenRouter
+`deepseek/deepseek-v4.1-flash` (`reasoning.enabled: false`, preferring
+`Wafer`, `Fireworks`, `BaseTen`, bounded 4-second timeout, failing open to the
 excerpt), with an ellipsis when needed. The
 rounded progress bar has dividers for the four stages and per-stage pacing
 (brisk for queuing and MCP connect; ~72 seconds for `Agents processing request`,
@@ -278,9 +279,10 @@ The integration uses the Global Shortcuts portal and its host app registry. On
 GNOME, approve **Linear Dictation** and its numpad slash binding if the desktop
 prompts. The installed `hex-linear-issue.service` runs in the graphical user
 session and uses system Python with Gio, `notify-send`, GTK 4, libadwaita, Cairo, Pillow, and
-OpenCode Go and Linear credentials. For each request the helper reads the shared
-Linear credential from `~/.config/clusterfork/.env`, honoring an environment
-override, and starts a short-lived private OpenCode server with it. Before
+OpenRouter and Linear credentials. For each request the helper reads the shared
+`LINEAR_API_KEY` and `OPENROUTER_API_KEY` credentials from
+`~/.config/clusterfork/.env`, honoring environment
+overrides, and starts a short-lived private OpenCode server with them. Before
 submitting the prompt, the helper waits up to 45 seconds for that server's
 `/api/mcp` status to report Linear connected with its tools loaded. A missing,
 failed, unauthenticated or disabled Linear server produces a specific
@@ -297,8 +299,8 @@ rewrite.
 The helper sends the request text, foreground-window hint, local date,
 optional project hint, image metadata, bounded recent requests, Hex vocabulary
 spelling/phonetic hints from `~/.local/share/hex/settings.json`, and follow-up
-answers. OpenCode Go runs
-`deepseek-v4.1-flash#max` in an archived session with `hex/linear-agent.md` as
+answers. OpenCode runs
+`openrouter/deepseek/deepseek-v4.1-flash#max` in an archived session with `hex/linear-agent.md` as
 its instructions. The workspace plugin removes the skill loader; this bot uses
 its supplied role and Linear MCP tools directly. The assistant loads the
 current projects, their summaries and descriptions through Linear MCP before choosing
@@ -386,13 +388,17 @@ contradictions instead of guessing. Number formatting can follow the context
 of the draft. `@HOME@` is expanded during installation
 in the personal Guaranine repository reference.
 
-`hex/rewrite.json` selects Claude Haiku 5.5 on OpenCode Go, variant `medium`,
+`hex/rewrite.json` selects `deepseek/deepseek-v4.1-flash` (`variant: "none"`),
 with a 30-second deadline. The helper reads these values from the saved Global
 profile. Dictations shorter than **50 words** (and empty or non-letter inputs)
 short-circuit in-process inside `hex.config.ts` and return the transcript
 immediately without spawning Python; dictations of **50–499 words** (and short
-explicit `typed-text` transforms) run the contextual rewrite on OpenCode Go with
-the saved `medium` reasoning profile and a 27-second helper deadline; dictations
+explicit `typed-text` transforms) run the contextual rewrite over OpenRouter HTTPS
+(`https://openrouter.ai/api/v1/chat/completions`, reading `OPENROUTER_API_KEY`
+from the environment or `~/.config/clusterfork/.env`, disabling reasoning when
+`variant` is `"none"`, preferring `Wafer`/`Fireworks`/`BaseTen` for DeepSeek
+Flash, and splitting instructions from `JSON data to edit:` into `system` and
+`user` messages for prefix caching) with a 27-second helper deadline; dictations
 of **500 words or more** route to headless Antigravity (`agy --print`,
 `gemini-4-hydrogen-medium`, effort `medium`) in a temporary working directory
 with a 57-second helper deadline inside Hex's 60-second transformation timeout.
@@ -411,16 +417,13 @@ entries oldest first as untrusted spelling/reference context. A known
 foreground app restricts history to that app; an unknown app permits context
 from multiple apps. Only the current dictation is rewritten.
 
-Requests go through the local OpenCode service on loopback. If the connection
-is refused or the service registration is missing, the helper starts OpenCode
-and retries once with the same model and reasoning variant within the original
-deadline. The provider receives the current dictation, selected history
-excerpt, shared vocabulary, prompt, and available foreground context. If the
-primary model returns a refusal or helpline lecture not present in the raw
-transcript, the helper automatically retries once with
-`opencode-go/qwen4-max` (`none`) within the remaining deadline. If the
-rewrite still fails, refuses, or reaches its deadline, Hex keeps the original
-transcript and shows a desktop notification.
+The provider receives the current dictation, selected history excerpt, shared
+vocabulary, prompt, and available foreground context. If the primary model
+returns a refusal or helpline lecture not present in the raw transcript, the
+helper automatically retries once with `anthropic/claude-haiku-5.5` (`none`,
+i.e. `reasoning.enabled: false`, without pinning DeepSeek providers) within the
+remaining deadline. If the rewrite still fails, refuses, or reaches its
+deadline, Hex keeps the original transcript and shows a desktop notification.
 The template uses an argument array and stdin for dictated text, with no shell
 interpolation.
 
@@ -439,8 +442,9 @@ Names belong in vocabulary. Fixed substitutions and deletions belong in
 replacements; this integration does not add any.
 
 The separate vocabulary worker polls saved History once per second, after Hex
-has delivered the text. It requests `low` reasoning from the selected rewrite
-model. A new name must appear in both the current original and
+has delivered the text. It invokes headless Antigravity (`agy --print`,
+`gemini-4-hydrogen-low`, effort `low`, 45-second deadline) cleanly in the
+background. A new name must appear in both the current original and
 rewritten text and in an earlier, separate original dictation. Repeating a
 word within one message does not qualify. Only high-confidence uncommon, custom,
 or easily-misheard proper names and technical terms qualify (everyday English

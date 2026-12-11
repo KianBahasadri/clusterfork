@@ -26,8 +26,10 @@ first use, it downloads and SHA-256-verifies `kokoro-v1.0.int8.onnx` and
 `${XDG_DATA_HOME:-~/.local/share}/clusterfork/notifications/`. Before synthesis,
 workspace names are split on separators and camelCase, mapped through an explicit
 pronunciation table (e.g., `kian` and `guaranine`), and on cache miss optionally
-phonetically respelled via local OpenCode `claude-haiku-5-5` (`variant: "none"`,
-2.5s timeout, failing open). The same directory holds `speech.sqlite3`, caching
+phonetically respelled via OpenRouter `deepseek/deepseek-v4.1-flash`
+(`reasoning.enabled: false`, preferring `Wafer`, `Fireworks`, `BaseTen`, 2.5s
+timeout, failing open, reading `OPENROUTER_API_KEY` from the environment or
+`~/.config/clusterfork/.env`). The same directory holds `speech.sqlite3`, caching
 each `(text, voice)` WAV and resolved pronunciation alongside its generation
 settings. When the engine version, model/voices checksum, voice, or
 pronunciation settings change, the next request regenerates the affected entry.

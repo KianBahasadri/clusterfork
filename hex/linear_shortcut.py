@@ -5,7 +5,6 @@ import base64
 from dataclasses import replace
 from html import escape
 import http.client
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,12 +16,14 @@ from tempfile import TemporaryFile
 import threading
 from threading import Event, Lock, Thread
 import time
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from linear_images import MAX_IMAGES, MAX_TOTAL_BYTES, ImageContextError, validate_image
 
-from linear_issue import Dictation, FilingError, ReplyNeeded, file_dictation, load_toast_monitors, record_history
+from linear_issue import (
+    Dictation, FilingError, ReplyNeeded, file_dictation, load_toast_monitors,
+    openrouter_api_key, record_history,
+)
 from typing_replay import (
     Playback, TypingError, capture_destination, on_main_thread,
     progress_clear, progress_monitors, progress_title, progress_update,
@@ -55,16 +56,17 @@ _paste_shift_active = False
 _AUDIO_MUTE_LOCK = Lock()
 _audio_mute_gen = 0
 _audio_muted_by_us = False
-TITLE_SUMMARY_MODEL = ("opencode-go", "claude-haiku-5-5")
-TITLE_SUMMARY_VARIANT = "none"
+OPENROUTER_HOST = "openrouter.ai"
+OPENROUTER_PATH = "/api/v1/chat/completions"
+TITLE_SUMMARY_MODEL = "deepseek/deepseek-v4.1-flash"
+TITLE_SUMMARY_PROVIDERS = {"order": ["Wafer", "Fireworks", "BaseTen"], "allow_fallbacks": True}
 TITLE_SUMMARY_MIN_WORDS = 7
 TITLE_SUMMARY_TIMEOUT_SECONDS = 4.0
 TITLE_SUMMARY_MAX_INPUT_CHARS = 1500
 TITLE_SUMMARY_MAX_RESPONSE_BYTES = 16384
 TITLE_SUMMARY_PROMPT = (
     "Summarize the following Linear issue request in 5 to 6 words as a plain title. "
-    "Return only the title on one line, with no quotes, markdown, prefix, or trailing period.\n\n"
-    "Request:\n"
+    "Return only the title on one line, with no quotes, markdown, prefix, or trailing period."
 )
 
 
@@ -205,55 +207,54 @@ def _clean_summary_title(raw):
     return None
 
 
+def _openrouter_connection(timeout):
+    return http.client.HTTPSConnection(OPENROUTER_HOST, 443, timeout=timeout)
+
+
 def summarize_progress_title(text, timeout=TITLE_SUMMARY_TIMEOUT_SECONDS):
-    """Ask local OpenCode Haiku (non-reasoning) for a 5-6 word toast title; fail open."""
+    """Ask OpenRouter DeepSeek Flash (non-reasoning) for a 5-6 word toast title; fail open."""
     words = text.split()
     if len(words) < TITLE_SUMMARY_MIN_WORDS:
         return None
     compact = " ".join(words)
     deadline = time.monotonic() + timeout
     try:
-        state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        registration = json.loads((state_root / "opencode/service.json").read_text(encoding="utf-8"))
-        parsed = urlsplit(registration["url"])
-        if (
-            parsed.scheme != "http"
-            or not ipaddress.ip_address(parsed.hostname).is_loopback
-            or parsed.username or parsed.password or parsed.query or parsed.fragment
-            or parsed.path not in ("", "/")
-        ):
+        api_key = openrouter_api_key()
+        if not api_key:
             return None
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        password = registration.get("password")
-        if password:
-            credentials = base64.b64encode(("opencode:" + password).encode()).decode()
-            headers["Authorization"] = "Basic " + credentials
-        provider_id, model_id = TITLE_SUMMARY_MODEL
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        headers = {
+            "Accept": "application/json",
+            "Authorization": "Bearer " + api_key,
+            "Content-Type": "application/json",
+        }
         payload = json.dumps({
-            "prompt": TITLE_SUMMARY_PROMPT + compact[:TITLE_SUMMARY_MAX_INPUT_CHARS],
-            "model": {"providerID": provider_id, "id": model_id, "variant": TITLE_SUMMARY_VARIANT},
+            "model": TITLE_SUMMARY_MODEL,
+            "messages": [
+                {"role": "system", "content": TITLE_SUMMARY_PROMPT},
+                {"role": "user", "content": "Request:\n" + compact[:TITLE_SUMMARY_MAX_INPUT_CHARS]},
+            ],
+            "reasoning": {"enabled": False},
+            "provider": TITLE_SUMMARY_PROVIDERS,
         }, ensure_ascii=False).encode("utf-8")
-        for path in ("/api/experimental/generate", "/api/generate"):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=remaining)
-            try:
-                connection.request("POST", path, body=payload, headers=headers)
-                response = connection.getresponse()
-                body = response.read(TITLE_SUMMARY_MAX_RESPONSE_BYTES + 1)
-            finally:
-                connection.close()
-            if response.status == 404:
-                continue
-            if response.status != 200 or len(body) > TITLE_SUMMARY_MAX_RESPONSE_BYTES:
-                return None
-            parsed_body = json.loads(body)
-            data = parsed_body.get("data") if isinstance(parsed_body, dict) else None
-            return _clean_summary_title(data.get("text") if isinstance(data, dict) else None)
+        connection = _openrouter_connection(remaining)
+        try:
+            connection.request("POST", OPENROUTER_PATH, body=payload, headers=headers)
+            response = connection.getresponse()
+            body = response.read(TITLE_SUMMARY_MAX_RESPONSE_BYTES + 1)
+        finally:
+            connection.close()
+        if response.status != 200 or len(body) > TITLE_SUMMARY_MAX_RESPONSE_BYTES:
+            return None
+        parsed_body = json.loads(body)
+        choices = parsed_body.get("choices") if isinstance(parsed_body, dict) else None
+        message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        return _clean_summary_title(content)
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return None
-    return None
 
 
 def start_title_summary(request_id, text, stopping=None):

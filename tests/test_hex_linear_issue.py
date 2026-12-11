@@ -43,8 +43,9 @@ class LinearDictationTests(unittest.TestCase):
         state = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(issue.os.environ, {"XDG_STATE_HOME": state}))
         issue.os.environ.pop("LINEAR_API_KEY", None)
+        issue.os.environ.pop("OPENROUTER_API_KEY", None)
         credential = Path(state) / "credentials.env"
-        credential.write_text('LINEAR_API_KEY="fixture-linear-key"\n')
+        credential.write_text('LINEAR_API_KEY="fixture-linear-key"\nOPENROUTER_API_KEY="fixture-openrouter-key"\n')
         self.enterContext(patch.object(issue, "DOTENV", credential))
         self.enterContext(patch.object(issue, "HEX_SETTINGS", Path(state) / "hex-settings.json"))
         self.attempts = Path(state) / "hex/linear/runs"
@@ -89,12 +90,15 @@ class LinearDictationTests(unittest.TestCase):
         self.assertIn("--archived", command)
         self.assertNotIn("--standalone", command)
         self.assertEqual(command[command.index("--server") + 1], self.server.url)
-        self.assertEqual(command[command.index("--model") + 1], "opencode-go/deepseek-v4.1-flash#max")
+        self.assertEqual(command[command.index("--model") + 1], "openrouter/deepseek/deepseek-v4.1-flash#max")
         prompt = run.call_args.kwargs["input"].decode()
         self.assertEqual(run.call_args.kwargs["env"]["LINEAR_API_KEY"], "fixture-linear-key")
+        self.assertEqual(run.call_args.kwargs["env"]["OPENROUTER_API_KEY"], "fixture-openrouter-key")
         self.assertEqual(run.call_args.kwargs["env"]["OPENCODE_PASSWORD"], self.server.password)
         self.assertNotIn("fixture-linear-key", prompt)
+        self.assertNotIn("fixture-openrouter-key", prompt)
         self.assertNotIn("fixture-linear-key", logs.getvalue())
+        self.assertNotIn("fixture-openrouter-key", logs.getvalue())
         self.assertIn(f"Verbatim transcript\n{transcript}\n\nFollow-up question\nWhich project?\nFollow-up answer\nRelay", prompt)
         self.assertIn("Foreground window: Relay – Linear", prompt)
         self.assertIn("projects, their summaries and descriptions through Linear MCP", prompt)
@@ -109,6 +113,7 @@ class LinearDictationTests(unittest.TestCase):
                          {**expected, "mcp.json": (attempt / "mcp.json").read_bytes()})
         self.assertEqual(json.loads((attempt / "mcp.json").read_text())["outcome"], "connected")
         self.assertNotIn("fixture-linear-key", (attempt / "mcp.json").read_text())
+        self.assertNotIn("fixture-openrouter-key", (attempt / "mcp.json").read_text())
         self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in attempt.iterdir()))
 
     def test_partial_failures_keep_completed_notifications_and_exact_output(self):
@@ -190,7 +195,7 @@ class LinearDictationTests(unittest.TestCase):
         ):
             with self.subTest(state=state):
                 attempt = issue.start_attempt_log(DICTATION)
-                status = {"status": state, "error": "fixture failure with fixture-linear-key"}
+                status = {"status": state, "error": "fixture failure with fixture-linear-key and fixture-openrouter-key"}
                 with (patch.object(issue, "mcp_servers",
                                    return_value=[{"name": "linear", "status": status}]),
                       patch.object(issue.subprocess, "run") as run):
@@ -200,6 +205,7 @@ class LinearDictationTests(unittest.TestCase):
                 diagnostic = (attempt / "mcp.json").read_text()
                 self.assertIn(f'"outcome": "{state}"', diagnostic)
                 self.assertNotIn("fixture-linear-key", diagnostic)
+                self.assertNotIn("fixture-openrouter-key", diagnostic)
 
     def test_mcp_diagnostics_redact_bearer_text_without_breaking_json(self):
         attempt = issue.start_attempt_log(DICTATION)

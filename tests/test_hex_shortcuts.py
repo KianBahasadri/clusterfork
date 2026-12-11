@@ -803,17 +803,16 @@ class TypedRequestTests(unittest.TestCase):
         self.assertTrue(jobs.empty())
         notify.assert_called_once()
 
-    def test_summarize_progress_title_uses_haiku_none_and_fails_open(self):
+    def test_summarize_progress_title_uses_openrouter_and_fails_open(self):
+        import http.client
         from http.server import BaseHTTPRequestHandler, HTTPServer
-        import os
-        import tempfile
         from threading import Thread
 
         # Short requests (<= 6 words) skip the model call completely.
         self.assertIsNone(shortcut.summarize_progress_title("Fix the dark mode scrollbar"))
 
         seen = []
-        reply = {"status": 200, "body": {"data": {"text": '"Fix Symphony hard refresh tab."'}}}
+        reply = {"status": 200, "body": {"choices": [{"message": {"content": '"Fix Symphony hard refresh tab."'}}]}}
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -835,31 +834,30 @@ class TypedRequestTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "opencode"
-            state_dir.mkdir(parents=True)
-            (state_dir / "service.json").write_text(json.dumps({
-                "url": f"http://127.0.0.1:{server.server_port}",
-                "password": "secret",
-            }), encoding="utf-8")
-            long_text = "In Symphony when I hard refresh All repositories it jumps back to Tab Volume Booster."
-            with patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
-                title = shortcut.summarize_progress_title(long_text, timeout=3.0)
-                self.assertEqual(title, "Fix Symphony hard refresh tab")
-                self.assertEqual(len(seen), 1)
-                self.assertEqual(seen[0][0], "/api/experimental/generate")
-                self.assertTrue(seen[0][1].startswith("Basic "))
-                self.assertEqual(seen[0][2]["model"], {
-                    "providerID": "opencode-go",
-                    "id": "claude-haiku-5-5",
-                    "variant": "none",
-                })
-                # Non-200 fails open cleanly.
-                reply["status"] = 500
-                self.assertIsNone(shortcut.summarize_progress_title(long_text, timeout=3.0))
-                # Non-loopback URL is rejected without connecting.
-                (state_dir / "service.json").write_text(json.dumps({"url": "http://example.com:8080"}), encoding="utf-8")
-                self.assertIsNone(shortcut.summarize_progress_title(long_text, timeout=3.0))
+        long_text = "In Symphony when I hard refresh All repositories it jumps back to Tab Volume Booster."
+        with (
+            patch.object(shortcut, "_openrouter_connection",
+                         side_effect=lambda timeout: http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)),
+            patch.object(shortcut, "openrouter_api_key", return_value="sk-or-fixture"),
+        ):
+            title = shortcut.summarize_progress_title(long_text, timeout=3.0)
+            self.assertEqual(title, "Fix Symphony hard refresh tab")
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], "/api/v1/chat/completions")
+            self.assertEqual(seen[0][1], "Bearer sk-or-fixture")
+            self.assertEqual(seen[0][2]["model"], "deepseek/deepseek-v4.1-flash")
+            self.assertEqual(seen[0][2]["reasoning"], {"enabled": False})
+            self.assertEqual(seen[0][2]["provider"], shortcut.TITLE_SUMMARY_PROVIDERS)
+            # Non-200 fails open cleanly.
+            reply["status"] = 500
+            self.assertIsNone(shortcut.summarize_progress_title(long_text, timeout=3.0))
+        # Missing API key skips connecting and fails open.
+        with (
+            patch.object(shortcut, "openrouter_api_key", return_value=""),
+            patch.object(shortcut, "_openrouter_connection") as connect,
+        ):
+            self.assertIsNone(shortcut.summarize_progress_title(long_text, timeout=3.0))
+            connect.assert_not_called()
 
     def test_start_title_summary_pushes_progress_title_async_when_active(self):
         long_text = "In Symphony when I hard refresh All repositories it jumps back to Tab Volume Booster."

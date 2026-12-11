@@ -26,7 +26,7 @@ class SpeechCacheTests(unittest.TestCase):
         self.voices = self.directory / speech.VOICES_FILE
         self.voices.write_bytes(b"test voices")
         self.enterContext(patch.object(speech, "version", return_value="test-version"))
-        self.enterContext(patch.object(speech, "phoneticize_with_opencode", return_value=None))
+        self.enterContext(patch.object(speech, "phoneticize_with_openrouter", return_value=None))
         self.synthesize = self.enterContext(patch.object(speech, "synthesize"))
 
     def rows(self):
@@ -80,8 +80,8 @@ class SpeechCacheTests(unittest.TestCase):
         self.assertEqual(parsed["spoken"], "kee on")
         self.assertEqual(self.synthesize.call_count, 4)
 
-    def test_opencode_phonetic_respelling_is_cached_across_voices_and_preserves_overrides(self):
-        with patch.object(speech, "phoneticize_with_opencode", return_value="strudel music") as llm:
+    def test_openrouter_phonetic_respelling_is_cached_across_voices_and_preserves_overrides(self):
+        with patch.object(speech, "phoneticize_with_openrouter", return_value="strudel music") as llm:
             self.synthesize.side_effect = [b"heart", b"bella"]
             self.assertEqual(
                 speech.cached_audio(self.directory, "strudel-music", voice=("af_heart", "en-us")),
@@ -134,3 +134,58 @@ class SpeechCacheTests(unittest.TestCase):
         leveled = speech._maximize_loudness(raw, target_rms=0.45, peak_ceiling=0.99, volume=1.0)
         self.assertLessEqual(float(np.max(np.abs(leveled))), 0.99 + 1e-5)
         self.assertGreater(float(np.sqrt(np.mean(leveled * leveled))), 0.35)
+
+
+class OpenRouterPhoneticTests(unittest.TestCase):
+    def test_phoneticize_with_openrouter_posts_chat_completion_and_fails_open(self):
+        import http.client
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import os
+        from threading import Thread
+
+        seen = []
+        reply = {"status": 200, "body": {"choices": [{"message": {"content": "stroo-del music"}}]}}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                seen.append((self.path, self.headers.get("Authorization"), json.loads(self.rfile.read(length))))
+                payload = json.dumps(reply["body"]).encode("utf-8")
+                self.send_response(reply["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        with (
+            patch.object(speech, "_openrouter_connection",
+                         side_effect=lambda timeout: http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)),
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-fixture"}),
+        ):
+            self.assertEqual(
+                speech.phoneticize_with_openrouter("strudel-music", "strudel music", timeout=2.0),
+                "stroo-del music",
+            )
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], "/api/v1/chat/completions")
+            self.assertEqual(seen[0][1], "Bearer sk-or-fixture")
+            self.assertEqual(seen[0][2]["model"], "deepseek/deepseek-v4.1-flash")
+            self.assertEqual(seen[0][2]["reasoning"], {"enabled": False})
+            self.assertEqual(seen[0][2]["provider"], speech.PHONETIC_PROVIDERS)
+            reply["status"] = 500
+            self.assertIsNone(speech.phoneticize_with_openrouter("strudel-music", "strudel music", timeout=2.0))
+
+        with (
+            patch.object(speech, "_openrouter_api_key", return_value=""),
+            patch.object(speech, "_openrouter_connection") as connect,
+        ):
+            self.assertIsNone(speech.phoneticize_with_openrouter("strudel-music", "strudel music", timeout=2.0))
+            connect.assert_not_called()

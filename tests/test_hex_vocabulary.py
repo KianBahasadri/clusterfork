@@ -19,7 +19,7 @@ class BackgroundVocabularyTests(unittest.TestCase):
         self.settings = Path(directory.name) / "settings.json"
         self.settings.write_text(json.dumps({
             "dictation_processing": {"default_mode": {"post_processing": {
-                "model": "opencode-go/claude-haiku-5-5", "variant": "none", "deadline_seconds": 30,
+                "model": "deepseek/deepseek-v4.1-flash", "variant": "none", "deadline_seconds": 30,
             }}},
             "vocabulary": ["Kobo"],
         }))
@@ -77,12 +77,12 @@ class BackgroundVocabularyTests(unittest.TestCase):
 
     def test_first_mention_repeated_within_current_entry_does_not_start_a_review(self):
         current = self.entry(1, raw="Syncthing, Syncthing, Syncthing.")
-        with patch.object(rewrite, "generate") as generate:
+        with patch.object(rewrite, "generate_from_agy") as generate:
             self.assertEqual(review.review_entry(current, [current]), 0)
             generate.assert_not_called()
 
     def test_non_dictations_do_not_start_model_or_vocabulary_calls(self):
-        with patch.object(rewrite, "generate") as generate, patch.object(rewrite, "remember_terms") as remember:
+        with patch.object(rewrite, "generate_from_agy") as generate, patch.object(rewrite, "remember_terms") as remember:
             for kind in ["typed-text", "printed", "raw"]:
                 current = self.entry(2, kind=kind)
                 self.assertEqual(review.review_entry(current, [self.entry(1), current]), 0)
@@ -94,27 +94,28 @@ class BackgroundVocabularyTests(unittest.TestCase):
         entries = [self.entry(1, raw="I installed Syncthing."), current]
         candidate = {"term": "Syncthing", "category": "technical", "confidence": "high"}
 
-        def generate(prompt, profile, deadline):
+        def generate(prompt, deadline, *, model, effort):
             reference = json.loads(prompt.split("JSON data to review:\n", 1)[1])
             self.assertEqual(reference["verified_repeated_phrases"], ["syncthing"])
             self.assertEqual(reference["current_transcript"], "Restart syncthing.")
             self.assertEqual(reference["pasted_text"], "Restart Syncthing.")
             self.assertEqual(reference["vocabulary"], ["Kobo"])
-            self.assertEqual(profile["model"], "opencode-go/claude-haiku-5-5")
-            self.assertEqual(profile["variant"], "low")
+            self.assertEqual(model, "gemini-4-hydrogen-low")
+            self.assertEqual(effort, "low")
             settings = json.loads(self.settings.read_text())
             settings["vocabulary"].append("Syncthing")
             self.settings.write_text(json.dumps(settings))
             return json.dumps({"vocabulary_review": [candidate]})
 
-        with patch.object(rewrite, "generate", side_effect=generate), patch.object(rewrite, "remember_terms", return_value=[]) as remember:
+        with patch.object(rewrite, "generate_from_agy", side_effect=generate), patch.object(rewrite, "remember_terms", return_value=[]) as remember:
             self.assertEqual(review.review_entry(current, entries), 0)
             self.assertEqual(remember.call_args.args[3], ["Kobo", "Syncthing"])
+            self.assertEqual(remember.call_args.args[4], {"model": "agy/gemini-4-hydrogen-low", "variant": "low"})
             self.assertEqual(remember.call_args.args[-1], ["I installed Syncthing."])
 
     def test_malformed_review_never_updates_vocabulary(self):
         entries = [self.entry(1), self.entry(2)]
-        with patch.object(rewrite, "generate", return_value='{"text":"Use Syncthing."}'), patch.object(rewrite, "remember_terms") as remember:
+        with patch.object(rewrite, "generate_from_agy", return_value='{"text":"Use Syncthing."}'), patch.object(rewrite, "remember_terms") as remember:
             with self.assertRaises(ValueError):
                 review.review_entry(entries[-1], entries)
             remember.assert_not_called()

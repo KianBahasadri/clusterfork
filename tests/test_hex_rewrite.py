@@ -15,7 +15,7 @@ import contextual_rewrite as rewrite
 def isolated_settings(test, directory):
     settings = Path(directory) / "settings.json"
     settings.write_text(json.dumps({"dictation_processing": {"default_mode": {"post_processing": {
-        "prompt": "Keep my voice.", "model": "opencode-go/claude-haiku-5-5", "variant": "medium", "deadline_seconds": 30,
+        "prompt": "Keep my voice.", "model": "deepseek/deepseek-v4.1-flash", "variant": "none", "deadline_seconds": 30,
     }}}, "vocabulary": []}))
     patcher = patch.object(rewrite, "SETTINGS_PATH", settings)
     patcher.start()
@@ -170,13 +170,39 @@ class RecentDictationTests(unittest.TestCase):
               patch.object(rewrite.subprocess, "Popen", side_effect=FileNotFoundError)):
             self.assertEqual(rewrite.rewrite(text, {}), text)
 
-    def test_generation_uses_selected_haiku_model_and_only_returns_generated_text(self):
-        profile = {"model": "opencode-go/claude-haiku-5-5", "variant": "medium"}
-        responses = [(200, b'{}'), (200, b'{"data":{"text":"Only this text."}}')]
-        with patch.object(rewrite, "service_registration", return_value=("127.0.0.1", 1, None)), patch.object(rewrite, "request", side_effect=responses) as request:
-            self.assertEqual(rewrite.generate("prompt", profile, time.monotonic() + 3), "Only this text.")
-            payload = request.call_args_list[1].args[5]
-            self.assertEqual(payload["model"], {"providerID": "opencode-go", "id": "claude-haiku-5-5", "variant": "medium"})
+    def test_generation_uses_openrouter_split_messages_and_provider_order(self):
+        profile = {"model": "deepseek/deepseek-v4.1-flash", "variant": "none"}
+        prompt = "Instructions here.\n\nJSON data to edit:\n{\"current_transcript\":\"hello\"}"
+        reply = (200, json.dumps({"choices": [{"message": {"content": "Only this text."}}]}).encode("utf-8"))
+        with (
+            patch.object(rewrite, "openrouter_api_key", return_value="sk-or-fixture"),
+            patch.object(rewrite, "openrouter_request", return_value=reply) as request,
+        ):
+            self.assertEqual(rewrite.generate(prompt, profile, time.monotonic() + 3), "Only this text.")
+        payload, api_key, _deadline = request.call_args.args
+        self.assertEqual(api_key, "sk-or-fixture")
+        self.assertEqual(payload["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(payload["reasoning"], {"enabled": False})
+        self.assertEqual(payload["provider"], rewrite.DEEPSEEK_FLASH_PROVIDERS)
+        self.assertEqual(payload["messages"], [
+            {"role": "system", "content": "Instructions here."},
+            {"role": "user", "content": 'JSON data to edit:\n{"current_transcript":"hello"}'},
+        ])
+
+    def test_openrouter_api_key_reads_env_and_dotenv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dotenv = Path(tmp) / ".env"
+            dotenv.write_text('OTHER=1\nexport OPENROUTER_API_KEY="sk-or-from-file" # comment\n', encoding="utf-8")
+            with (
+                patch.object(rewrite, "DOTENV_PATH", dotenv),
+                patch.dict(rewrite.os.environ, {}, clear=True),
+            ):
+                self.assertEqual(rewrite.openrouter_api_key(), "sk-or-from-file")
+            with (
+                patch.object(rewrite, "DOTENV_PATH", dotenv),
+                patch.dict(rewrite.os.environ, {"OPENROUTER_API_KEY": " sk-or-from-env "}, clear=True),
+            ):
+                self.assertEqual(rewrite.openrouter_api_key(), "sk-or-from-env")
 
 
 class ShortDictationPassthroughTests(unittest.TestCase):
@@ -185,7 +211,7 @@ class ShortDictationPassthroughTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         isolated_settings(self, directory.name)
 
-    def test_short_dictations_skip_rewrite_and_long_dictations_use_medium(self):
+    def test_short_dictations_skip_rewrite_and_long_dictations_use_none(self):
         saved = rewrite.SETTINGS_PATH.read_bytes()
         threshold = rewrite.LONG_DICTATION_WORDS
         for word_count in (1, threshold - 1):
@@ -202,7 +228,7 @@ class ShortDictationPassthroughTests(unittest.TestCase):
                 with (patch.object(rewrite, "read_history", return_value=[]),
                       patch.object(rewrite, "generate", return_value="Edited.") as generate):
                     self.assertEqual(rewrite.rewrite(text, {}), "Edited.")
-                self.assertEqual(generate.call_args.args[1]["variant"], "medium")
+                self.assertEqual(generate.call_args.args[1]["variant"], "none")
                 self.assertEqual(rewrite.SETTINGS_PATH.read_bytes(), saved)
 
     def test_large_history_and_vocabulary_do_not_trigger_rewrite_for_short_text(self):
@@ -218,92 +244,86 @@ class ShortDictationPassthroughTests(unittest.TestCase):
         with (patch.object(rewrite, "read_history", return_value=[]),
               patch.object(rewrite, "generate", return_value="Check the logs.") as generate):
             self.assertEqual(rewrite.rewrite("um check the logs", {"source": "typed-text"}), "Check the logs.")
-        self.assertEqual(generate.call_args.args[1]["variant"], "medium")
+        self.assertEqual(generate.call_args.args[1]["variant"], "none")
 
     def test_explicit_effort_and_other_models_are_preserved(self):
         cases = [
-            ("opencode-go/claude-haiku-5-5", "low"),
-            ("opencode-go/claude-haiku-5-5", "high"),
-            ("opencode-go/claude-haiku-5-5", None),
-            ("opencode-go/deepseek-v4.1-flash", "none"),
+            ("deepseek/deepseek-v4.1-flash", "none", {"enabled": False}, rewrite.DEEPSEEK_FLASH_PROVIDERS),
+            ("anthropic/claude-haiku-5.5", "low", {"effort": "low"}, None),
+            ("anthropic/claude-haiku-5.5", "none", {"enabled": False}, None),
+            ("anthropic/claude-haiku-5.5", None, None, None),
         ]
-        for model, variant in cases:
+        for model, variant, expected_reasoning, expected_provider in cases:
             with self.subTest(model=model, variant=variant):
                 settings = json.loads(rewrite.SETTINGS_PATH.read_text())
                 settings["dictation_processing"]["default_mode"]["post_processing"].update(model=model, variant=variant)
                 rewrite.SETTINGS_PATH.write_text(json.dumps(settings))
-                with patch.object(rewrite, "read_history", return_value=[]), patch.object(rewrite, "generate", return_value="Edited.") as generate:
+                reply = (200, json.dumps({"choices": [{"message": {"content": "Edited."}}]}).encode("utf-8"))
+                with (
+                    patch.object(rewrite, "read_history", return_value=[]),
+                    patch.object(rewrite, "openrouter_api_key", return_value="sk-or-fixture"),
+                    patch.object(rewrite, "openrouter_request", return_value=reply) as request,
+                ):
                     self.assertEqual(rewrite.rewrite("word " * 200, {}), "Edited.")
-                self.assertEqual(generate.call_args.args[1]["model"], model)
-                self.assertEqual(generate.call_args.args[1]["variant"], variant)
+                payload = request.call_args.args[0]
+                self.assertEqual(payload["model"], model)
+                self.assertEqual(payload.get("reasoning"), expected_reasoning)
+                self.assertEqual(payload.get("provider"), expected_provider)
 
-    def test_reasoning_timeout_preserves_exact_long_input(self):
+    def test_reasoning_timeout_preserves_exact_input_and_notifies(self):
         text = "um " * 150 + "keep the original\n"
         with (patch.object(rewrite, "read_history", return_value=[]),
               patch.object(rewrite, "generate", side_effect=TimeoutError()) as generate,
               patch.object(rewrite.subprocess, "Popen") as notify):
             self.assertEqual(rewrite.rewrite(text, {}), text)
         notify.assert_called_once()
-        self.assertEqual(generate.call_args.args[1]["variant"], "medium")
+        self.assertEqual(generate.call_args.args[1]["variant"], "none")
 
-    def test_long_generation_sends_medium_in_the_model_payload(self):
-        responses = [(200, b'{}'), (200, b'{"data":{"text":"Only the edited message."}}')]
-        with patch.object(rewrite, "read_history", return_value=[]), patch.object(rewrite, "service_registration", return_value=("127.0.0.1", 1, None)), patch.object(rewrite, "request", side_effect=responses) as request:
-            self.assertEqual(rewrite.rewrite(long_text(), {}), "Only the edited message.")
-        self.assertEqual(request.call_args_list[1].args[5]["model"], {
-            "providerID": "opencode-go", "id": "claude-haiku-5-5", "variant": "medium",
-        })
-
-    def test_refused_connection_retries_with_new_registration_and_same_effort(self):
-        registrations = [("127.0.0.1", 1, None), ("127.0.0.1", 2, None)]
-        responses = [ConnectionRefusedError(), (200, b'{}'), (200, b'{"data":{"text":"Edited."}}')]
+    def test_missing_api_key_http_error_and_empty_content_preserve_exact_input(self):
+        text = long_text("um keep the original")
         with (
             patch.object(rewrite, "read_history", return_value=[]),
-            patch.object(rewrite, "service_registration", side_effect=registrations),
-            patch.object(rewrite, "request", side_effect=responses) as request,
-            patch.object(rewrite.subprocess, "run") as start,
+            patch.object(rewrite, "openrouter_api_key", return_value=""),
+            patch.object(rewrite, "openrouter_request") as request,
             patch.object(rewrite.subprocess, "Popen") as notify,
         ):
-            self.assertEqual(rewrite.rewrite(long_text(), {}), "Edited.")
-        notify.assert_not_called()
-        start.assert_called_once()
-        self.assertEqual(start.call_args.args[0], [str(rewrite.OPENCODE_PATH), "service", "start"])
-        self.assertGreater(start.call_args.kwargs["timeout"], 0)
-        self.assertLessEqual(start.call_args.kwargs["timeout"], 27)
-        first, second, generation = [call.args for call in request.call_args_list]
-        self.assertEqual([first[1], second[1], generation[1]], [1, 2, 2])
-        self.assertEqual(first[-1], generation[-1])
-        self.assertEqual(generation[5]["model"], {
-            "providerID": "opencode-go", "id": "claude-haiku-5-5", "variant": "medium",
-        })
+            self.assertEqual(rewrite.rewrite(text, {}), text)
+            request.assert_not_called()
+            notify.assert_called_once()
 
-    def test_missing_service_registration_starts_service(self):
-        registrations = [FileNotFoundError(), ("127.0.0.1", 2, None)]
-        responses = [(200, b'{}'), (200, b'{"data":{"text":"Edited."}}')]
-        with (
-            patch.object(rewrite, "read_history", return_value=[]),
-            patch.object(rewrite, "service_registration", side_effect=registrations),
-            patch.object(rewrite, "request", side_effect=responses),
-            patch.object(rewrite.subprocess, "run") as start,
+        for response in (
+            (500, b"{}"),
+            (200, json.dumps({"choices": [{"message": {"content": "   "}}]}).encode("utf-8")),
         ):
-            self.assertEqual(rewrite.rewrite(long_text("Original."), {}), "Edited.")
-        start.assert_called_once()
-
-    def test_refused_retry_and_request_timeout_preserve_exact_input(self):
-        text = long_text("um keep the original")
-        for error, attempts in ((ConnectionRefusedError, 2), (TimeoutError, 1)):
             with (
-                self.subTest(error=error),
+                self.subTest(response=response),
                 patch.object(rewrite, "read_history", return_value=[]),
-                patch.object(rewrite, "service_registration", return_value=("127.0.0.1", 1, None)),
-                patch.object(rewrite, "request", side_effect=error) as request,
-                patch.object(rewrite.subprocess, "run") as start,
+                patch.object(rewrite, "openrouter_api_key", return_value="sk-or-fixture"),
+                patch.object(rewrite, "openrouter_request", return_value=response),
                 patch.object(rewrite.subprocess, "Popen") as notify,
             ):
                 self.assertEqual(rewrite.rewrite(text, {}), text)
-                self.assertEqual(request.call_count, attempts)
-                self.assertEqual(start.call_count, attempts - 1)
                 notify.assert_called_once()
+
+    def test_generate_from_agy_accepts_custom_model_and_effort(self):
+        class FakeProcess:
+            pid = 42425
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return json.dumps({"response": '{"vocabulary_review": []}'}), ""
+
+            def wait(self, timeout=None):
+                return 0
+
+        with patch.object(rewrite.subprocess, "Popen", return_value=FakeProcess()) as popen:
+            result = rewrite.generate_from_agy(
+                "review body", time.monotonic() + 45, model="gemini-4-hydrogen-low", effort="low"
+            )
+        self.assertEqual(result, '{"vocabulary_review": []}')
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-hydrogen-low")
+        self.assertEqual(argv[argv.index("--effort") + 1], "low")
 
     def test_ultra_long_dictations_route_to_antigravity_with_extended_deadline(self):
         boundary = rewrite.ULTRA_LONG_DICTATION_WORDS
@@ -381,7 +401,7 @@ class ShortDictationPassthroughTests(unittest.TestCase):
         self.assertTrue(hung.waited)
         self.assertEqual(popen.call_args_list[1].args[0][0], "notify-send")
 
-    def test_refusal_retries_automatically_with_qwen4_max_none(self):
+    def test_refusal_retries_automatically_with_haiku_none(self):
         text = long_text("dark humor brainstorm about world wars")
         refusal = (
             "I can't rewrite this one. It describes harm, and I won't polish that.\n\n"
@@ -395,6 +415,7 @@ class ShortDictationPassthroughTests(unittest.TestCase):
             self.assertEqual(rewrite.rewrite(text, {}), "Clean fallback rewrite.")
         self.assertEqual(gen.call_count, 2)
         self.assertEqual(gen.call_args_list[1].args[1], rewrite.REFUSAL_FALLBACK_PROFILE)
+        self.assertEqual(rewrite.REFUSAL_FALLBACK_PROFILE, {"model": "anthropic/claude-haiku-5.5", "variant": "none"})
         notify.assert_not_called()
 
     def test_double_refusal_preserves_original_transcript_and_notifies(self):
@@ -494,7 +515,7 @@ class VocabularyLearningTests(unittest.TestCase):
     def test_live_cli_update_uses_no_aliases_and_records_only_the_added_name(self):
         reply = subprocess.CompletedProcess([], 0, '{"status":"done","changed":true}', '')
         with patch.object(rewrite.subprocess, "run", return_value=reply) as run:
-            added = rewrite.remember_terms([self.candidate("Syncthing")], "Use Syncthing.", "Use Syncthing.", [], {"model": "opencode-go/claude-haiku-5-5"}, time.monotonic() + 5, ["Use Syncthing."])
+            added = rewrite.remember_terms([self.candidate("Syncthing")], "Use Syncthing.", "Use Syncthing.", [], {"model": "agy/gemini-4-hydrogen-low"}, time.monotonic() + 5, ["Use Syncthing."])
         self.assertEqual(added, ["Syncthing"])
         self.assertEqual(run.call_args.args[0], [str(rewrite.HEX_PATH), "vocabulary", "add", "Syncthing", "--json"])
         self.assertNotIn("shell", run.call_args.kwargs)

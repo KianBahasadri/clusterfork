@@ -5,23 +5,21 @@
 # ///
 """Write a cached Kokoro-82M recording of the notification text to stdout."""
 
-import base64
 from contextlib import closing
 from hashlib import file_digest, sha256
 import http.client
 from importlib.metadata import version
 from io import BytesIO
-import ipaddress
 import json
 import os
 from pathlib import Path
 import random
 import re
+import shlex
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import time
-from urllib.parse import urlsplit
 import urllib.request
 import wave
 
@@ -58,16 +56,18 @@ PRONUNCIATIONS = {
     "k3s": "K 3 S",
 }
 
-PHONETIC_MODEL = ("opencode-go", "claude-haiku-5-5")
-PHONETIC_VARIANT = "none"
+DOTENV_PATH = Path.home() / ".config/clusterfork/.env"
+OPENROUTER_HOST = "openrouter.ai"
+OPENROUTER_PATH = "/api/v1/chat/completions"
+PHONETIC_MODEL = "deepseek/deepseek-v4.1-flash"
+PHONETIC_PROVIDERS = {"order": ["Wafer", "Fireworks", "BaseTen"], "allow_fallbacks": True}
 PHONETIC_TIMEOUT_SECONDS = 2.5
 PHONETIC_MAX_RESPONSE_BYTES = 4096
 PHONETIC_PROMPT = (
     "Rewrite the following short workspace or repository name so an English text-to-speech engine "
     "pronounces it naturally. Keep normal English words and numbers as-is, keep any already-respelled "
     "words exactly as given, and phonetically respell only unusual names, coined terms, or acronyms. "
-    "Return ONLY the spoken phrase on one line with no quotes, markdown, or extra commentary.\n\n"
-    "Name: "
+    "Return ONLY the spoken phrase on one line with no quotes, markdown, or extra commentary."
 )
 
 
@@ -108,60 +108,80 @@ def _clean_phonetic_reply(raw: object, original: str, fallback: str) -> str | No
     return None
 
 
-def phoneticize_with_opencode(
+def _openrouter_api_key() -> str:
+    if "OPENROUTER_API_KEY" in os.environ:
+        return os.environ["OPENROUTER_API_KEY"].strip()
+    env_file = Path(os.environ.get("CLUSTERFORK_ENV_FILE") or DOTENV_PATH)
+    try:
+        if not env_file.is_file():
+            return ""
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"^\s*(?:export\s+)?OPENROUTER_API_KEY\s*=(.*)$", line)
+            if match:
+                parts = shlex.split(match[1], comments=True)
+                if len(parts) > 1:
+                    return ""
+                return parts[0].strip() if parts else ""
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+def _openrouter_connection(timeout: float) -> http.client.HTTPConnection:
+    return http.client.HTTPSConnection(OPENROUTER_HOST, 443, timeout=timeout)
+
+
+def phoneticize_with_openrouter(
     original: str, normalized: str, timeout: float = PHONETIC_TIMEOUT_SECONDS
 ) -> str | None:
-    """Optionally ask local OpenCode Haiku to phonetically respell unfamiliar repo tokens."""
+    """Optionally ask OpenRouter DeepSeek Flash to phonetically respell unfamiliar repo tokens."""
     if _all_tokens_explicit(original):
         return None
     deadline = time.monotonic() + timeout
     try:
-        state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        registration = json.loads((state_root / "opencode/service.json").read_text(encoding="utf-8"))
-        parsed = urlsplit(registration["url"])
-        if (
-            parsed.scheme != "http"
-            or not ipaddress.ip_address(parsed.hostname).is_loopback
-            or parsed.username or parsed.password or parsed.query or parsed.fragment
-            or parsed.path not in ("", "/")
-        ):
+        api_key = _openrouter_api_key()
+        if not api_key:
             return None
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        password = registration.get("password")
-        if password:
-            credentials = base64.b64encode(("opencode:" + password).encode()).decode()
-            headers["Authorization"] = "Basic " + credentials
-        provider_id, model_id = PHONETIC_MODEL
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        headers = {
+            "Accept": "application/json",
+            "Authorization": "Bearer " + api_key,
+            "Content-Type": "application/json",
+        }
         payload = json.dumps(
             {
-                "prompt": PHONETIC_PROMPT + normalized[:120],
-                "model": {"providerID": provider_id, "id": model_id, "variant": PHONETIC_VARIANT},
+                "model": PHONETIC_MODEL,
+                "messages": [
+                    {"role": "system", "content": PHONETIC_PROMPT},
+                    {"role": "user", "content": f"Name: {normalized[:120]}"},
+                ],
+                "reasoning": {"enabled": False},
+                "provider": PHONETIC_PROVIDERS,
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        for path in ("/api/experimental/generate", "/api/generate"):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=remaining)
-            try:
-                connection.request("POST", path, body=payload, headers=headers)
-                response = connection.getresponse()
-                body = response.read(PHONETIC_MAX_RESPONSE_BYTES + 1)
-            finally:
-                connection.close()
-            if response.status == 404:
-                continue
-            if response.status != 200 or len(body) > PHONETIC_MAX_RESPONSE_BYTES:
-                return None
-            parsed_body = json.loads(body)
-            data = parsed_body.get("data") if isinstance(parsed_body, dict) else None
-            return _clean_phonetic_reply(
-                data.get("text") if isinstance(data, dict) else None, original, normalized
-            )
+        connection = _openrouter_connection(remaining)
+        try:
+            connection.request("POST", OPENROUTER_PATH, body=payload, headers=headers)
+            response = connection.getresponse()
+            body = response.read(PHONETIC_MAX_RESPONSE_BYTES + 1)
+        finally:
+            connection.close()
+        if response.status != 200 or len(body) > PHONETIC_MAX_RESPONSE_BYTES:
+            return None
+        parsed_body = json.loads(body)
+        choices = parsed_body.get("choices") if isinstance(parsed_body, dict) else None
+        message = (
+            choices[0].get("message")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+            else None
+        )
+        content = message.get("content") if isinstance(message, dict) else None
+        return _clean_phonetic_reply(content, original, normalized)
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return None
-    return None
 
 
 def _download_asset(name: str, expected_sha256: str, destination: Path) -> None:
@@ -270,7 +290,7 @@ def resolve_spoken_text(cache: sqlite3.Connection, text: str) -> str:
             "normalized": normalized,
             "pronunciations": PRONUNCIATIONS,
             "model": PHONETIC_MODEL,
-            "variant": PHONETIC_VARIANT,
+            "reasoning": False,
         },
         sort_keys=True,
     )
@@ -280,7 +300,7 @@ def resolve_spoken_text(cache: sqlite3.Connection, text: str) -> str:
     ).fetchone()
     if match is not None:
         return match[0]
-    respelling = phoneticize_with_opencode(text, normalized)
+    respelling = phoneticize_with_openrouter(text, normalized)
     if respelling is not None:
         cache.execute(
             "INSERT INTO pronunciations (text, settings, spoken) VALUES (?, ?, ?) "

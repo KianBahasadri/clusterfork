@@ -39,7 +39,7 @@ allows it and the scope justifies it. Fill missing fields autonomously before
 implementation; missing metadata alone never requires human review.
 """
 
-MODEL = "opencode-go/deepseek-v4.1-flash#max"
+MODEL = "openrouter/deepseek/deepseek-v4.1-flash#max"
 AGENT = "linear-issue"
 PREVIEW_AGENT = "linear-issue-preview"
 MCP_SERVER = "linear"
@@ -521,7 +521,11 @@ def redact_diagnostic(value, secret):
         return [redact_diagnostic(item, secret) for item in value]
     if isinstance(value, str):
         text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[redacted]", value)
-        return text.replace(secret, "[redacted]") if secret else text
+        secrets_list = [secret] if isinstance(secret, str) else list(secret or ())
+        for item in secrets_list:
+            if item:
+                text = text.replace(item, "[redacted]")
+        return text
     return value
 
 
@@ -626,19 +630,27 @@ def parse_response(output, *, error=None):
     return AgentResult(text, session_id, tuple(notifications), reply, error)
 
 
-def linear_api_key():
-    if "LINEAR_API_KEY" in os.environ:
-        return os.environ["LINEAR_API_KEY"]
+def dotenv_value(name):
+    if name in os.environ:
+        return os.environ[name]
     token = ""
     if DOTENV.is_file():
         for line in DOTENV.read_text().splitlines():
-            match = re.match(r"^\s*(?:export\s+)?LINEAR_API_KEY\s*=(.*)$", line)
+            match = re.match(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=(.*)$", line)
             if match:
                 parts = shlex.split(match[1], comments=True)
                 if len(parts) > 1:
-                    raise ValueError(f"quote the value of LINEAR_API_KEY in {DOTENV}")
+                    raise ValueError(f"quote the value of {name} in {DOTENV}")
                 token = parts[0] if parts else ""
     return token
+
+
+def linear_api_key():
+    return dotenv_value("LINEAR_API_KEY")
+
+
+def openrouter_api_key():
+    return dotenv_value("OPENROUTER_API_KEY").strip()
 
 
 def run_opencode(dictation, attempt, *, dry_run=False, progress=None):
@@ -648,6 +660,9 @@ def run_opencode(dictation, attempt, *, dry_run=False, progress=None):
     token = linear_api_key()
     if token:
         environment["LINEAR_API_KEY"] = token
+    openrouter_token = openrouter_api_key()
+    if openrouter_token:
+        environment["OPENROUTER_API_KEY"] = openrouter_token
     command = [str(binary), "run", "--agent", PREVIEW_AGENT if dry_run else AGENT,
                "--model", MODEL, "--format", "json", "--title", "Hex Linear dictation", "--archived"]
     if dictation.session_id:
@@ -684,7 +699,7 @@ def run_opencode(dictation, attempt, *, dry_run=False, progress=None):
             with private_server(binary, environment) as server:
                 if progress:
                     progress(2, 4, "Connecting to Linear")
-                startup_error = wait_for_linear_mcp(server, attempt, token)
+                startup_error = wait_for_linear_mcp(server, attempt, (token, openrouter_token))
                 if startup_error:
                     return AgentResult("", None, (), error=startup_error)
                 if progress:
