@@ -43,10 +43,11 @@ accurate to the implementation.
    instructions for using docs. Keep **domain** content minimal; do not paste
    topic detail from `docs/` into AGENTS.md.
 
-   Use the structure below. Always put the KISS and fail-fast rules and all
-   their subrules verbatim first under `## Rules` and give them priority over
-   the other repo rules. Adapt the project one-liner and the remaining rules.
-   Keep the Documentation section wording stable across regenerations.
+   Use the structure below. Always put the KISS, fail-fast, and trusted
+   supply-chain rules and all their subrules verbatim first under `## Rules`
+   and give them priority over the other repo rules. Adapt the project
+   one-liner and the remaining rules. Keep the Documentation section wording
+   stable across regenerations.
 
    ```markdown
    # AGENTS.md
@@ -65,6 +66,10 @@ accurate to the implementation.
      - **Bound every external call and test:** Always set explicit timeouts on subprocesses, HTTP/network calls, locks, and test runners so broken code fails in seconds instead of hanging silently.
      - **Clean up background timers and loops:** In tests, stubs, and app code, stop or mock polling loops, intervals, child processes, and servers so nothing keeps a process alive past completion.
      - **Surface stalls early:** Never wait indefinitely on a background command or job without a timeout or progress check; if something takes far longer than expected, inspect and kill it rather than letting it burn time.
+   - **Trusted supply chain only—never download or execute unvetted third-party code on this machine or in our trusted environments.**
+     - **Allowed sources:** Only pull Docker images, GitHub repositories, binaries, scripts, plugins, and packages (npm, Python/PyPI, etc.) published by a reputable, accountable company (e.g., Google, Cloudflare, Microsoft, Anthropic) or an established governance foundation/cooperative (e.g., CNCF, Linux Foundation, Apache, Python Software Foundation, Mozilla).
+     - **No indie or unbacked third-party code:** Do not install, clone to execute, or pull containers, repos, or packages from individual or indie developers—even open-source projects—unless backed by an accountable company or major foundation, or explicitly approved by the user.
+     - **Ask before making exceptions:** If a task requires code, a package, a binary, or a container outside these trusted sources, stop and ask the user rather than downloading or executing it.
    - <repository-specific working policy>
 
    ## Documentation (read/write)
