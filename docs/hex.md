@@ -385,19 +385,20 @@ in the personal Guaranine repository reference.
 
 `hex/rewrite.json` selects Claude Haiku 5.5 on OpenCode Go, variant `medium`,
 with a 30-second deadline. The helper reads these values from the saved Global
-profile. Dictations shorter than **50 words** bypass rewriting and return the
-raw transcript immediately; dictations of **50–499 words** (and short explicit
-`typed-text` transforms) run the contextual rewrite on OpenCode Go with the
-saved `medium` reasoning profile and a 27-second helper deadline; dictations of
-**500 words or more** route to headless Antigravity (`agy --print`,
+profile. Dictations shorter than **50 words** (and empty or non-letter inputs)
+short-circuit in-process inside `hex.config.ts` and return the transcript
+immediately without spawning Python; dictations of **50–499 words** (and short
+explicit `typed-text` transforms) run the contextual rewrite on OpenCode Go with
+the saved `medium` reasoning profile and a 27-second helper deadline; dictations
+of **500 words or more** route to headless Antigravity (`agy --print`,
 `gemini-4-hydrogen-medium`, effort `medium`) in a temporary working directory
 with a 57-second helper deadline inside Hex's 60-second transformation timeout.
 Only the current text counts toward the thresholds, not history, vocabulary, or
-instructions. `LONG_DICTATION_WORDS` and `ULTRA_LONG_DICTATION_WORDS` in the
-helper own the thresholds. The helper logs skipped short dictations or the
-current word count, selected model, and variant. Built-in post-processing stays
-disabled because the `conversation-context` transformation performs the rewrite
-once.
+instructions. `LONG_DICTATION_WORDS` (mirrored in `hex.config.ts.in` and the
+helper) and `ULTRA_LONG_DICTATION_WORDS` in the helper own the thresholds. The
+helper logs the current word count, selected model, and variant (and skipped
+short dictations on direct invocation). Built-in post-processing stays disabled
+because the `conversation-context` transformation performs the rewrite once.
 
 The helper includes up to 2000 whitespace-separated words from earlier
 nonempty dictations retained in Hex History. There is no age or message-count

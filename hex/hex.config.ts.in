@@ -1,23 +1,32 @@
 import { defineHexConfig } from "@hex/commands"
 import { execFile } from "node:child_process"
 
+const LONG_DICTATION_WORDS = 50
+
 export default defineHexConfig({
   transformations: {
     "conversation-context": {
       name: "Rewrite with recent dictations",
       description: "Use recent dictations as background for Luna, within a total word limit.",
       timeout: 60000,
-      transform: (text, context) => new Promise<string>((resolve, reject) => {
-        execFile("/usr/bin/python3", [@REWRITE_HELPER@], {
-          input: JSON.stringify({ text, context }),
-          timeout: 58000,
-          maxBuffer: 262144,
-        }, (error, stdout, stderr) => {
-          if (stderr.trim()) console.log(stderr.trim())
-          if (error) reject(error)
-          else resolve(stdout || text)
+      transform: (text, context) => {
+        const trimmed = text.trim()
+        if (!trimmed || !/\p{L}/u.test(trimmed)) return text
+        if (context?.source !== "typed-text" && trimmed.split(/\s+/).length < LONG_DICTATION_WORDS) {
+          return text
+        }
+        return new Promise<string>((resolve, reject) => {
+          execFile("/usr/bin/python3", [@REWRITE_HELPER@], {
+            input: JSON.stringify({ text, context }),
+            timeout: 58000,
+            maxBuffer: 262144,
+          }, (error, stdout, stderr) => {
+            if (stderr.trim()) console.log(stderr.trim())
+            if (error) reject(error)
+            else resolve(stdout || text)
+          })
         })
-      }),
+      },
     },
     "trim-whitespace": {
       name: "Trim whitespace",

@@ -148,6 +148,28 @@ class HexInstallerTests(unittest.TestCase):
         self.assertIn("timeout: 60000,", config)
         self.assertIn("timeout: 58000,", config)
         self.assertFalse((self.config / "hex.config.ts").is_symlink())
+        probe = (
+            "const calls = [];\n"
+            "const defineHexConfig = (cfg) => cfg;\n"
+            "const execFile = (file, args, opts, cb) => { calls.push({ file, args, opts }); cb(null, 'rewritten', ''); };\n"
+            + config.replace('import { defineHexConfig } from "@hex/commands"', "")
+                    .replace('import { execFile } from "node:child_process"', "")
+                    .replace("export default ", "const cfg = ")
+                    .replace("new Promise<string>", "new Promise")
+            + "\n(async () => {\n"
+            "  const fn = cfg.transformations['conversation-context'].transform;\n"
+            "  const shortOut = fn('hello world from hex', { source: 'dictation' });\n"
+            "  if (shortOut !== 'hello world from hex' || calls.length !== 0) process.exit(11);\n"
+            "  const punctOut = fn('   ... 123 !   ', { source: 'typed-text' });\n"
+            "  if (punctOut !== '   ... 123 !   ' || calls.length !== 0) process.exit(12);\n"
+            "  const typedOut = await fn('fix this short line', { source: 'typed-text' });\n"
+            "  if (typedOut !== 'rewritten' || calls.length !== 1) process.exit(13);\n"
+            "  const longText = Array.from({ length: 50 }, (_, i) => `word${i}`).join(' ');\n"
+            "  const longOut = await fn(longText, { source: 'dictation' });\n"
+            "  if (longOut !== 'rewritten' || calls.length !== 2) process.exit(14);\n"
+            "})().catch((err) => { console.error(err); process.exit(15); });\n"
+        )
+        subprocess.run(["node", "-e", probe], check=True, timeout=10)
         workspace = self.config / "linear"
         self.assertTrue((workspace / ".opencode/agents/linear-issue.md").is_file())
         plugin = workspace / ".opencode/plugins/linear-search.js"
