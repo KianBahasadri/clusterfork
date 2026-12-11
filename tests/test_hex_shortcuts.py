@@ -879,6 +879,11 @@ class TypedRequestTests(unittest.TestCase):
 
 
 class AudioMuteTests(unittest.TestCase):
+    def setUp(self):
+        shortcut._audio_mute_gen = 0
+        shortcut._audio_muted_by_us = False
+        self.addCleanup(setattr, shortcut, "_audio_muted_by_us", False)
+
     def test_mutes_unmuted_sink_and_restores_once(self):
         calls = []
 
@@ -937,18 +942,47 @@ class AudioMuteTests(unittest.TestCase):
 
         self.assertEqual(calls, [["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]])
 
+    def test_back_to_back_capture_supersedes_delayed_unmute(self):
+        calls = []
+        stopping = Event()
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["wpctl", "get-volume"]:
+                return CompletedProcess(cmd, 0, stdout="Volume: 0.58\n", stderr="")
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch.object(shortcut.subprocess, "run", side_effect=fake_run):
+            first = shortcut.start_audio_mute()
+            first._thread.join(timeout=2)
+            first.restore(delay=0.05, stopping=stopping)
+            second = shortcut.start_audio_mute()
+            self.assertIsNone(second._thread)
+            stopping.set()
+            # Give the first delayed timer thread time to observe superseding generation.
+            import time
+            time.sleep(0.05)
+            self.assertTrue(shortcut._audio_muted_by_us)
+            second.restore()
+
+        self.assertEqual(calls, [
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+        ])
+
     def test_missing_wpctl_fails_open(self):
         with patch.object(shortcut.subprocess, "run", side_effect=FileNotFoundError):
             mute = shortcut.start_audio_mute()
             mute._thread.join(timeout=2)
             mute.restore()
 
-    def test_capture_and_capture_paste_restore_audio_before_stop_and_on_error(self):
+    def test_capture_paste_delays_unmute_on_release_and_restores_immediately_on_error(self):
         events = []
 
         def make_mute():
             events.append("mute-start")
-            return SimpleNamespace(restore=lambda: events.append("mute-restore"))
+            return SimpleNamespace(restore=lambda **kw: events.append(("mute-restore", kw.get("delay", 0.0))))
 
         def fake_hex(*args, **_kwargs):
             events.append(args)
@@ -965,14 +999,15 @@ class AudioMuteTests(unittest.TestCase):
             shortcut.capture_paste(released, Event(), Event(), terminal=False)
 
         self.assertEqual(events[0], "mute-start")
-        self.assertLess(events.index("mute-restore"), events.index(("dictation", "stop")))
+        self.assertIn(("mute-restore", shortcut.AUDIO_UNMUTE_DELAY_SECONDS), events)
+        self.assertNotIn(("mute-restore", 0.0), events)
 
         events.clear()
         with (patch.object(shortcut, "start_audio_mute", side_effect=make_mute),
               patch.object(shortcut, "hex_command", side_effect=shortcut.FilingError("busy")),
               patch.object(shortcut, "notify")):
             shortcut.capture_paste(Event(), Event(), Event(), terminal=False)
-        self.assertEqual(events, ["mute-start", "mute-restore"])
+        self.assertEqual(events, ["mute-start", ("mute-restore", 0.0)])
 
 
 if __name__ == "__main__":

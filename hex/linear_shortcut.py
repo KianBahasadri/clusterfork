@@ -48,9 +48,13 @@ PASTE_SHIFT_SETTLE_SECONDS = 0.25
 PASTE_SHIFT_POLL_SECONDS = 0.25
 PASTE_SHIFT_RESTORE_TIMEOUT_SECONDS = 90
 WPCTL_TIMEOUT_SECONDS = 2
+AUDIO_UNMUTE_DELAY_SECONDS = 0.26
 _PASTE_SHIFT_LOCK = Lock()
 _paste_shift_gen = 0
 _paste_shift_active = False
+_AUDIO_MUTE_LOCK = Lock()
+_audio_mute_gen = 0
+_audio_muted_by_us = False
 TITLE_SUMMARY_MODEL = ("opencode-go", "claude-haiku-5-5")
 TITLE_SUMMARY_VARIANT = "none"
 TITLE_SUMMARY_MIN_WORDS = 7
@@ -311,13 +315,19 @@ class _AudioMute:
     """Mute the default PipeWire sink in parallel with capture startup and restore cleanly."""
 
     def __init__(self):
-        self._lock = Lock()
-        self._muted = False
-        self._restored = False
-        self._thread = threading.Thread(target=self._mute, daemon=True)
-        self._thread.start()
+        global _audio_mute_gen
+        with _AUDIO_MUTE_LOCK:
+            _audio_mute_gen += 1
+            self._gen = _audio_mute_gen
+            already_owned = _audio_muted_by_us
+        self._done = False
+        self._thread = None
+        if not already_owned:
+            self._thread = threading.Thread(target=self._mute, daemon=True)
+            self._thread.start()
 
     def _mute(self):
+        global _audio_muted_by_us
         try:
             result = subprocess.run(
                 ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
@@ -327,8 +337,8 @@ class _AudioMute:
             return
         if result.returncode != 0 or "[MUTED]" in result.stdout:
             return
-        with self._lock:
-            if self._restored:
+        with _AUDIO_MUTE_LOCK:
+            if self._gen != _audio_mute_gen or self._done or _audio_muted_by_us:
                 return
             try:
                 muted = subprocess.run(
@@ -338,21 +348,35 @@ class _AudioMute:
             except (OSError, subprocess.SubprocessError):
                 return
             if muted.returncode == 0:
-                self._muted = True
+                _audio_muted_by_us = True
 
-    def restore(self):
-        with self._lock:
-            self._restored = True
-            should_unmute = self._muted
-            self._muted = False
-        if should_unmute:
-            try:
-                subprocess.run(
-                    ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
-                    capture_output=True, text=True, timeout=WPCTL_TIMEOUT_SECONDS,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+    def _unmute_if_current(self):
+        global _audio_muted_by_us
+        with _AUDIO_MUTE_LOCK:
+            self._done = True
+            if self._gen != _audio_mute_gen or not _audio_muted_by_us:
+                return
+            _audio_muted_by_us = False
+        try:
+            subprocess.run(
+                ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                capture_output=True, text=True, timeout=WPCTL_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def restore(self, *, delay=0.0, stopping=None):
+        if delay > 0 and (stopping is None or not stopping.is_set()):
+            def delayed():
+                if stopping is not None:
+                    stopping.wait(delay)
+                else:
+                    time.sleep(delay)
+                self._unmute_if_current()
+
+            threading.Thread(target=delayed, daemon=True).start()
+            return
+        self._unmute_if_current()
 
 
 def start_audio_mute():
@@ -365,6 +389,7 @@ def capture(released, stopping, playback, *, linear_jobs=None):
     if stopping.is_set():
         return
     audio_mute = start_audio_mute()
+    unmute_scheduled = False
     try:
         status = hex_command("status")
         if status["capture"]["state"] not in {"idle", "transcribing"}:
@@ -383,17 +408,20 @@ def capture(released, stopping, playback, *, linear_jobs=None):
             while not released.wait(0.25):
                 if stopping.is_set():
                     break
-            audio_mute.restore()
             if stopping.is_set():
+                audio_mute.restore()
                 print(f"Hex {label} {dictation_id} saving recording during shutdown.")
                 submitted = True
                 hex_command("dictation", "stop", timeout=15)
                 return
+            audio_mute.restore(delay=AUDIO_UNMUTE_DELAY_SECONDS, stopping=stopping)
+            unmute_scheduled = True
             print(f"Hex {label} {dictation_id} requested transcription after release.")
             submitted = True
             result = hex_command("dictation", "stop", "--print", timeout=STOP_PRINT_TIMEOUT_SECONDS)
         finally:
-            audio_mute.restore()
+            if not unmute_scheduled:
+                audio_mute.restore()
             if not submitted:
                 try:
                     hex_command("dictation", "stop", timeout=15)
@@ -413,7 +441,8 @@ def capture(released, stopping, playback, *, linear_jobs=None):
         print(f"Hex {label} {dictation_id} capture failed ({type(error).__name__}).")
         notify(label, "Could not capture or transcribe audio. Check that Hex is running.")
     finally:
-        audio_mute.restore()
+        if not unmute_scheduled:
+            audio_mute.restore()
 
 
 def _set_paste_with_shift(enabled):
@@ -470,6 +499,7 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
     if stopping.is_set():
         return
     audio_mute = start_audio_mute()
+    unmute_scheduled = False
     try:
         status = hex_command("status")
         if status["capture"]["state"] not in {"idle", "transcribing"}:
@@ -488,10 +518,15 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
             while not released.wait(0.25):
                 if stopping.is_set():
                     break
-            audio_mute.restore()
             if cancelled.is_set() and not stopping.is_set():
+                audio_mute.restore()
                 discarded = True
                 return
+            if stopping.is_set():
+                audio_mute.restore()
+            else:
+                audio_mute.restore(delay=AUDIO_UNMUTE_DELAY_SECONDS, stopping=stopping)
+                unmute_scheduled = True
             reason = "during shutdown" if stopping.is_set() else "after release"
             print(f"Hex {label} {dictation_id} requested transcription {reason}.")
             submitted = True
@@ -499,7 +534,8 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
             if terminal and shift_gen is not None and not stopping.is_set():
                 Thread(target=_restore_paste_with_shift, args=(shift_gen, stopping), daemon=True).start()
         finally:
-            audio_mute.restore()
+            if not unmute_scheduled:
+                audio_mute.restore()
             if discarded:
                 try:
                     hex_command("dictation", "cancel")
@@ -523,7 +559,8 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
         print(f"Hex {label} {dictation_id} capture failed ({type(error).__name__}).")
         notify("Hex dictation", "Could not capture or transcribe audio. Check that Hex is running.")
     finally:
-        audio_mute.restore()
+        if not unmute_scheduled:
+            audio_mute.restore()
 
 
 def process_jobs(jobs, dry_run, stopping):
