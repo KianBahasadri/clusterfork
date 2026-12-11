@@ -403,6 +403,9 @@ class TypedDictationTests(unittest.TestCase):
     def setUp(self):
         shortcut._paste_shift_active = False
         self.addCleanup(setattr, shortcut, "_paste_shift_active", False)
+        mute_patch = patch.object(shortcut, "start_audio_mute", side_effect=lambda: Mock())
+        self.audio_mute_factory = mute_patch.start()
+        self.addCleanup(mute_patch.stop)
 
     def test_linear_capture_submits_the_transcript_to_the_normal_request_queue(self):
         jobs, released, stopping = SimpleQueue(), Event(), Event()
@@ -873,6 +876,103 @@ class TypedRequestTests(unittest.TestCase):
         with patch.object(shortcut, "progress_title") as push:
             self.assertIsNone(shortcut.start_title_summary("req-43", long_text, stopped))
         push.assert_not_called()
+
+
+class AudioMuteTests(unittest.TestCase):
+    def test_mutes_unmuted_sink_and_restores_once(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["wpctl", "get-volume"]:
+                return CompletedProcess(cmd, 0, stdout="Volume: 0.58\n", stderr="")
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch.object(shortcut.subprocess, "run", side_effect=fake_run):
+            mute = shortcut.start_audio_mute()
+            mute._thread.join(timeout=2)
+            self.assertFalse(mute._thread.is_alive())
+            mute.restore()
+            mute.restore()
+
+        self.assertEqual(calls, [
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+        ])
+
+    def test_already_muted_sink_is_left_alone(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return CompletedProcess(cmd, 0, stdout="Volume: 0.58 [MUTED]\n", stderr="")
+
+        with patch.object(shortcut.subprocess, "run", side_effect=fake_run):
+            mute = shortcut.start_audio_mute()
+            mute._thread.join(timeout=2)
+            mute.restore()
+
+        self.assertEqual(calls, [["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]])
+
+    def test_restore_before_mute_completes_prevents_stray_mute(self):
+        entered = Event()
+        release_probe = Event()
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["wpctl", "get-volume"]:
+                entered.set()
+                release_probe.wait(timeout=2)
+                return CompletedProcess(cmd, 0, stdout="Volume: 0.58\n", stderr="")
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch.object(shortcut.subprocess, "run", side_effect=fake_run):
+            mute = shortcut.start_audio_mute()
+            self.assertTrue(entered.wait(timeout=2))
+            mute.restore()
+            release_probe.set()
+            mute._thread.join(timeout=2)
+
+        self.assertEqual(calls, [["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]])
+
+    def test_missing_wpctl_fails_open(self):
+        with patch.object(shortcut.subprocess, "run", side_effect=FileNotFoundError):
+            mute = shortcut.start_audio_mute()
+            mute._thread.join(timeout=2)
+            mute.restore()
+
+    def test_capture_and_capture_paste_restore_audio_before_stop_and_on_error(self):
+        events = []
+
+        def make_mute():
+            events.append("mute-start")
+            return SimpleNamespace(restore=lambda: events.append("mute-restore"))
+
+        def fake_hex(*args, **_kwargs):
+            events.append(args)
+            if args == ("status",):
+                return {"capture": {"state": "idle"}}
+            if args[:2] == ("dictation", "stop"):
+                return {"text": ""}
+            return {}
+
+        released = Event()
+        released.set()
+        with (patch.object(shortcut, "start_audio_mute", side_effect=make_mute),
+              patch.object(shortcut, "hex_command", side_effect=fake_hex)):
+            shortcut.capture_paste(released, Event(), Event(), terminal=False)
+
+        self.assertEqual(events[0], "mute-start")
+        self.assertLess(events.index("mute-restore"), events.index(("dictation", "stop")))
+
+        events.clear()
+        with (patch.object(shortcut, "start_audio_mute", side_effect=make_mute),
+              patch.object(shortcut, "hex_command", side_effect=shortcut.FilingError("busy")),
+              patch.object(shortcut, "notify")):
+            shortcut.capture_paste(Event(), Event(), Event(), terminal=False)
+        self.assertEqual(events, ["mute-start", "mute-restore"])
 
 
 if __name__ == "__main__":

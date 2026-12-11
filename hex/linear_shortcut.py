@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryFile
+import threading
 from threading import Event, Lock, Thread
 import time
 from urllib.parse import urlsplit
@@ -46,6 +47,7 @@ STOP_PRINT_TIMEOUT_SECONDS = 600
 PASTE_SHIFT_SETTLE_SECONDS = 0.25
 PASTE_SHIFT_POLL_SECONDS = 0.25
 PASTE_SHIFT_RESTORE_TIMEOUT_SECONDS = 90
+WPCTL_TIMEOUT_SECONDS = 2
 _PASTE_SHIFT_LOCK = Lock()
 _paste_shift_gen = 0
 _paste_shift_active = False
@@ -305,12 +307,65 @@ def submit_typing(playback, stopping, text, destination, *, restore):
         notify("Hex typing", "Could not replay the text. Check the Hex service journal.")
 
 
+class _AudioMute:
+    """Mute the default PipeWire sink in parallel with capture startup and restore cleanly."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._muted = False
+        self._restored = False
+        self._thread = threading.Thread(target=self._mute, daemon=True)
+        self._thread.start()
+
+    def _mute(self):
+        try:
+            result = subprocess.run(
+                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                capture_output=True, text=True, timeout=WPCTL_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if result.returncode != 0 or "[MUTED]" in result.stdout:
+            return
+        with self._lock:
+            if self._restored:
+                return
+            try:
+                muted = subprocess.run(
+                    ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+                    capture_output=True, text=True, timeout=WPCTL_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return
+            if muted.returncode == 0:
+                self._muted = True
+
+    def restore(self):
+        with self._lock:
+            self._restored = True
+            should_unmute = self._muted
+            self._muted = False
+        if should_unmute:
+            try:
+                subprocess.run(
+                    ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                    capture_output=True, text=True, timeout=WPCTL_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def start_audio_mute():
+    return _AudioMute()
+
+
 def capture(released, stopping, playback, *, linear_jobs=None):
     dictation_id = str(uuid4())
     label = "Typed dictation" if linear_jobs is None else "Linear dictation"
+    if stopping.is_set():
+        return
+    audio_mute = start_audio_mute()
     try:
-        if stopping.is_set():
-            return
         status = hex_command("status")
         if status["capture"]["state"] not in {"idle", "transcribing"}:
             raise FilingError("Hex is already recording or is not ready. Release that shortcut and try again.")
@@ -328,6 +383,7 @@ def capture(released, stopping, playback, *, linear_jobs=None):
             while not released.wait(0.25):
                 if stopping.is_set():
                     break
+            audio_mute.restore()
             if stopping.is_set():
                 print(f"Hex {label} {dictation_id} saving recording during shutdown.")
                 submitted = True
@@ -337,6 +393,7 @@ def capture(released, stopping, playback, *, linear_jobs=None):
             submitted = True
             result = hex_command("dictation", "stop", "--print", timeout=STOP_PRINT_TIMEOUT_SECONDS)
         finally:
+            audio_mute.restore()
             if not submitted:
                 try:
                     hex_command("dictation", "stop", timeout=15)
@@ -355,6 +412,8 @@ def capture(released, stopping, playback, *, linear_jobs=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Hex {label} {dictation_id} capture failed ({type(error).__name__}).")
         notify(label, "Could not capture or transcribe audio. Check that Hex is running.")
+    finally:
+        audio_mute.restore()
 
 
 def _set_paste_with_shift(enabled):
@@ -408,9 +467,10 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
     dictation_id = str(uuid4())
     label = "Terminal paste dictation" if terminal else "Paste dictation"
     shift_gen = None
+    if stopping.is_set():
+        return
+    audio_mute = start_audio_mute()
     try:
-        if stopping.is_set():
-            return
         status = hex_command("status")
         if status["capture"]["state"] not in {"idle", "transcribing"}:
             raise FilingError("Hex is already recording or is not ready. Release that shortcut and try again.")
@@ -428,6 +488,7 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
             while not released.wait(0.25):
                 if stopping.is_set():
                     break
+            audio_mute.restore()
             if cancelled.is_set() and not stopping.is_set():
                 discarded = True
                 return
@@ -438,6 +499,7 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
             if terminal and shift_gen is not None and not stopping.is_set():
                 Thread(target=_restore_paste_with_shift, args=(shift_gen, stopping), daemon=True).start()
         finally:
+            audio_mute.restore()
             if discarded:
                 try:
                     hex_command("dictation", "cancel")
@@ -460,6 +522,8 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Hex {label} {dictation_id} capture failed ({type(error).__name__}).")
         notify("Hex dictation", "Could not capture or transcribe audio. Check that Hex is running.")
+    finally:
+        audio_mute.restore()
 
 
 def process_jobs(jobs, dry_run, stopping):

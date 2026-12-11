@@ -71,8 +71,11 @@ so Hex pastes with `Ctrl+Shift+V`) are both handled by `hex-linear-issue.service
 so holding through `Alt+Tab` and other keys never triggers Hex's 1-second repeat
 timeout; each runs `hex dictation start` / `stop`, and **double-tapping** either
 key locks recording until pressed again. `hex-linear-issue.service` imposes no
-recording duration cap and saves in-progress dictations via `hex dictation stop`
-on service shutdown or unexpected error rather than cancelling them.
+recording duration cap, mutes `@DEFAULT_AUDIO_SINK@` via `wpctl` in parallel
+with recording startup (when not already muted) and unmutes immediately on
+release, cancel, error, or shutdown, and saves in-progress dictations via
+`hex dictation stop` on service shutdown or unexpected error rather than
+cancelling them.
 
 The tabs share one draft. Press numpad `9` or double-tap numpad `/` while the
 dialog is open to select the corresponding tab in the same window. In the
