@@ -1,11 +1,17 @@
 ---
 name: guaranine
-description: Reference context for Kian's Guaranine K3s cluster (Kairos nodes over Tailscale, default ~/.kube/config access, OpenEBS local PVC storage, PodSecurity restricted rules, disabled/installed components, and networking constraints). Use when deploying workloads, configuring services, debugging cluster issues, or answering questions about the Guaranine cluster, or when invoked with /guaranine.
+description: Reference context for Kian's Guaranine K3s cluster and existing self-hosted infrastructure/services (Kairos nodes over Tailscale, default ~/.kube/config access, OpenEBS local PVC and OVH S3 storage, PodSecurity restricted rules, disabled/installed components, networking constraints, @klever.lol Stalwart mail server, VPN, monitoring, ntfy notifications, and deployed apps). Use when deploying workloads, configuring services, debugging cluster issues, sending email, adding notifications/VPN/storage, or building apps/automations that might overlap with Kian's existing services, or when invoked with /guaranine.
 ---
 
 # Guaranine Cluster Reference
 
-Guaranine is Kian's personal K3s cluster: a single cloud control-plane VM plus Linux laptop worker nodes connected exclusively over Tailscale. This skill provides cluster context so you can work with it accurately from any application repository.
+Guaranine is Kian's personal K3s cluster: a single cloud control-plane VM plus Linux laptop worker nodes connected exclusively over Tailscale. This skill provides cluster context and an inventory of Kian's existing infrastructure and services so you can work with it accurately from any repository.
+
+## Reuse Existing Infrastructure (Standing Rule)
+
+- **Reuse before adding:** When building apps, automations, alerts, or services for Kian, reuse the existing infrastructure and services below rather than introducing new third-party SaaS providers or duplicate self-hosted services.
+- **Email rule:** Any time email is sent, it must go through Kian's existing `@klever.lol` mail server (`stalwart` in the `mail` namespace) instead of setting up another mail provider or separate mail server.
+- **Freshness & availability caveat:** This inventory changes over time and services run on personal/laptop hardware that can sleep, move, or be temporarily down. When unsure whether a service still exists, has updated config/endpoints, or is currently reachable, double-check live state (`./guaranine status`, `kubectl`, or the owning repo's docs) rather than assuming the list is exhaustive or currently up.
 
 ## Cluster Topology & Versions
 
@@ -68,3 +74,25 @@ Implications:
   - Outbound-only workloads (e.g., bots, workers, cron jobs) need no `Service` or exposure.
   - Private tailnet exposure uses a Tailscale Serve sidecar/gateway tagged `tag:guaranine-app-gateway` (`AllowFunnel` disabled), or `kubectl port-forward` for temporary local testing.
   - Public HTTPS exposure requires either a dedicated Funnel-permitted admin tag in `tailscale/policy.json` (e.g., `tag:guaranine-jellyfin`, `tag:guaranine-webhook-gateway`; general app gateways and ordinary members do not have Funnel permission) or a Cloudflare Tunnel (`cloudflared`) pod.
+
+## Existing Infrastructure & Services
+
+Concise inventory of verified infrastructure and services (point to owning repos for setup manuals and operator commands; never store secrets here):
+
+- **Email (`klever.lol` Mail — `mail` namespace, `klever-lab/self-hosted` `apps/mail`):**
+  - Self-hosted Stalwart Mail Server + Roundcube webmail behind private Tailscale HTTPS (`https://mail.tail3a78b9.ts.net` Roundcube `:443`; `:8443/admin` Stalwart Admin/JMAP). Inbound via Cloudflare Email Routing + HMAC-signed Cloudflare Tunnel bridge (`^/inbound$`, zero open SMTP ports); outbound relayed via Resend (`smtp.resend.com:465`) with DKIM/SPF/DMARC for `klever.lol`.
+  - **Workload integration:** Mint a dedicated `@klever.lol` address (`./mail mint <name>` in `self-hosted`), store credentials in a Kubernetes `Secret`, label caller pods `mail.klever.lol/client: "true"`, and send via in-cluster `stalwart.mail.svc.cluster.local:587` (authenticated SMTP submission) or `http://stalwart.mail.svc.cluster.local:8080/jmap` (authenticated JMAP).
+- **VPN & Private Networking:**
+  - **Tailscale tailnet (`tail3a78b9.ts.net`):** Private encrypted overlay connecting operator machines, cluster nodes, and private app gateways (`tag:guaranine-app-gateway`).
+  - **Friends VPN (`friends-vpn` namespace, `klever-lab/self-hosted` `apps/friends-vpn`):** Public WireGuard VPN on the OVH controller's public IPv4 UDP `31820` backed by a dedicated Windscribe tunnel, with self-service enrollment at `https://vpn.klever.lol` (managed via `./friends-vpn`).
+- **Monitoring & Kiosk (`monitoring` namespace, `klever-lab/guaranine`):**
+  - Prometheus, Grafana (`https://monitoring.tail3a78b9.ts.net`), `kube-state-metrics`, worker battery readers, and standalone Raspberry Pi display (`grafana-pi`, outside Kubernetes, which also proxies Roku ECP). Update the Grafana Services panel in `kubernetes/monitoring.yaml` when adding/retiring cluster web apps.
+- **Object & Cluster Storage:**
+  - In-cluster PVCs via `openebs-hostpath` (already detailed in Application Storage) plus OVH Public Cloud Object Storage (S3-compatible in `bhs`, provisioned via `klever-lab/guaranine` `infra/ovh-storage`, e.g., the versioned/encrypted Books bucket).
+- **Phone Push Notifications (off-cluster, operator laptop over Tailscale — `kianbahasadri/clusterfork` `notify/`):**
+  - Private `ntfy` server bound to localhost and the laptop's Tailscale IP (`http://100.123.102.71:2586`, topic `clusterfork`, see `clusterfork/docs/notifications-ntfy.md`).
+- **Deployed Applications (avoid duplicating or colliding with namespaces/hostnames):**
+  - **Symphony** (`symphony` namespace, `https://symphony.tail3a78b9.ts.net`, `kianbahasadri/symphony`) — Linear coding orchestrator & web UI (Prometheus scrapes `:8081`).
+  - **KLEVER Academy** (`https://academy.klever.lol` via Cloudflare Tunnel, `klever-lab/klever-academy`) & **Argument Arena** (`argument-arena` namespace, `klever-lab/argument-arena`).
+  - **Media & Books** (`klever-lab/self-hosted` + separate Jellyfin repo): **Jellyfin** (`https://streams.tail3a78b9.ts.net`, `tag:guaranine-jellyfin`), **Calibre-Web / K Books** (`https://books.tail3a78b9.ts.net`), **qBittorrent / VueTorrent** (`https://qbittorrent.tail3a78b9.ts.net`, behind Windscribe WireGuard + read-only Jellyfin file gateway), and **SABnzbd** (`https://usenet.tail3a78b9.ts.net`, plus `./althub` indexer CLI).
+  - **TV Control Deck** (`https://tv.tail3a78b9.ts.net`, `klever-lab/self-hosted` `apps/tv`) — Roku TV web/API/CLI controller & alarm/timer scheduler via `grafana-pi`.

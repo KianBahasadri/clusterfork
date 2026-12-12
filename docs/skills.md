@@ -81,7 +81,7 @@ The links below open the complete rules, including any approval requirements.
 | [ask-cursor](../skills/ask-cursor/SKILL.md) | Gets headless help from Cursor Agent on difficult work; `/ask-cursor` |
 | [ask-antigravity](../skills/ask-antigravity/SKILL.md) | Gets headless help from Antigravity, including image work; `/ask-antigravity` |
 | [decide](../skills/decide/SKILL.md) | Forms and explains an independent recommendation when asked to decide |
-| [guaranine](../skills/guaranine/SKILL.md) | Reference context for the Guaranine K3s cluster (kubeconfig, PodSecurity, disabled components, and networking); `/guaranine` |
+| [guaranine](../skills/guaranine/SKILL.md) | Reference context for the Guaranine K3s cluster and existing self-hosted infrastructure/services reuse (kubeconfig, PodSecurity, networking, `@klever.lol` mail, VPN, storage, notifications, and deployed apps); `/guaranine` |
 | [dev-box](../skills/dev-box/SKILL.md) | Reference for Kian's `node-dev` Incus container, including entry, shared checkouts, networking, Wayland and GPU access. Invoke with `/dev-box`. |
 | [linear](../skills/linear/SKILL.md) | Reference for Kian's Linear workspace, workflow states, priority/estimate scales, MCP access, Hex capture, and Symphony integration; `/linear` |
 | [code-simplifier](../skills/code-simplifier/SKILL.md) | Anthropic's upstream prompt for refining recently changed code while preserving behavior; `/code-simplifier` |
