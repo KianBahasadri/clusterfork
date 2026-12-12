@@ -95,16 +95,6 @@ def get_line_specs(_repo: Path) -> list[dict]:
             "preview_html": render_preview_claude("Claude 3.7 Sonnet", "high", claude_acct or "default", 14, h5, wk),
         },
         {
-            "name": "Claude Code (occ)",
-            "mode": "OpenCode Go (occ)",
-            "format": "model · go · account · ctx% · 5h% · wk% · mo%",
-            "source": "statusline/claude/statusline.sh",
-            "dest": "~/.claude/statusline-command.sh",
-            "wiring": "Inherited from occ launcher via ANTHROPIC_BASE_URL",
-            "summary": "Renders model name, 'go' tag, selected OpenCode profile, context %, and 5h ($12), weekly ($30), monthly ($60) spend percentages from dashboard cache.",
-            "preview_html": render_preview_occ("Claude 3.7 Sonnet", "go", claude_acct or "sepehr", 18, 22, 41, 65),
-        },
-        {
             "name": "Cursor Agent",
             "mode": "Cursor CLI",
             "format": "model · params/max · account · ctx% · auto% · api%",
@@ -296,18 +286,6 @@ def render_preview_claude(model: str, effort: str, acct: str, ctx: int, h5: int,
         pct_span(ctx, "ctx"),
         pct_span(h5, "5h"),
         pct_span(wk, "wk"),
-    )
-
-
-def render_preview_occ(model: str, tag: str, acct: str, ctx: int, h5: int, wk: int, mo: int) -> str:
-    return _preview_line(
-        f'<span class="term-model">{esc(model)}</span>',
-        f'<span class="term-dim">{esc(tag)}</span>',
-        f'<span class="term-tag">{esc(acct)}</span>',
-        pct_span(ctx, "ctx"),
-        pct_span(h5, "5h"),
-        pct_span(wk, "wk"),
-        pct_span(mo, "mo"),
     )
 
 

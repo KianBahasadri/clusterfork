@@ -49,12 +49,11 @@ class CustomModulesTests(unittest.TestCase):
         names = {r["name"] for r in data["launchers"]}
         self.assertIn("cl", names)
         self.assertIn("cc", names)
-        self.assertIn("occ", names)
+        self.assertNotIn("occ", names)
         self.assertIn("rotate-claude", names)
         self.assertNotIn("_cf_tmux", names)
         by_name = {r["name"]: r["runs"] for r in data["launchers"]}
         self.assertIn("rotate_auth.py", by_name["rotate-claude"])
-        self.assertIn("OpenCode Go", by_name["occ"])
         self.assertTrue(by_name["cl"].startswith("claude "))
         self.assertIn("codex resume", by_name["cc"])
         self.assertEqual("codex", by_name["codex"])
@@ -63,8 +62,6 @@ class CustomModulesTests(unittest.TestCase):
         self.assertIn("--effort max", flags["cl"])
         self.assertIn("--yolo", flags["cc"])
         self.assertIn("--list", flags["rotate-claude"])
-        self.assertIn("--effort", flags["occ"])
-        self.assertNotIn("--agent", flags["occ"])
         bins = {r["name"] for r in data["bins"]}
         self.assertIn("codeview", bins)
         self.assertIn("notify", bins)
@@ -125,7 +122,7 @@ class CustomModulesTests(unittest.TestCase):
         self.assertIn("charset=utf-8", ctype)
         self.assertIn("commit_and_push", body)
         self.assertIn("ask-codex", body)
-        for name in ("ask-claude", "ask-grok", "ask-opencode"):
+        for name in ("ask-claude", "ask-grok"):
             self.assertNotIn(name, body)
         self.assertIn(">Skills</h2>", body)
         self.assertIn("skills-board", body)
@@ -142,7 +139,7 @@ class CustomModulesTests(unittest.TestCase):
         self.assertIn("statusline/cursor/usage-fetch.py", files)
         line_names = {l["name"] for l in data["lines"]}
         self.assertIn("Claude Code", line_names)
-        self.assertIn("Claude Code (occ)", line_names)
+        self.assertNotIn("Claude Code (occ)", line_names)
         self.assertIn("Cursor Agent", line_names)
         self.assertIn("Codex CLI", line_names)
         codex_line = next(l for l in data["lines"] if l["name"] == "Codex CLI")

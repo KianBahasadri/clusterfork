@@ -162,7 +162,7 @@ class RealpathMsTests(unittest.TestCase):
 
 
 class DeleteProfileTests(unittest.TestCase):
-    AGENTS = ("claude", "codex", "cursor", "grok", "opencode", "antigravity")
+    AGENTS = ("claude", "codex", "cursor", "grok", "antigravity")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -176,7 +176,6 @@ class DeleteProfileTests(unittest.TestCase):
             ("codex", "ROTATE_CODEX_CODEX_DIR", "ROTATE_CODEX_AUTH_STORE_DIR"),
             ("cursor", "ROTATE_CURSOR_DIR", "ROTATE_CURSOR_AUTH_STORE_DIR"),
             ("grok", "ROTATE_GROK_DIR", "ROTATE_GROK_AUTH_STORE_DIR"),
-            ("opencode", "ROTATE_OPENCODE_DIR", "ROTATE_OPENCODE_AUTH_STORE_DIR"),
         ):
             env[agent_env] = str(self.root / agent / "agent")
             env[store_env] = str(self.root / agent / "store")
@@ -394,7 +393,7 @@ class DeleteProfileTests(unittest.TestCase):
         self.answer.assert_not_called()
 
     def test_shared_store_preserves_new_regular_file_login(self):
-        for agent in ("codex", "cursor", "grok", "opencode"):
+        for agent in ("codex", "cursor", "grok"):
             with self.subTest(agent=agent):
                 backend = self.backends[agent]
                 backend.unhook()
@@ -423,7 +422,7 @@ class DeleteProfileTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
 
     def test_file_profile_symlink_is_removed_without_deleting_target(self):
-        for agent in ("claude", "codex", "cursor", "grok", "opencode"):
+        for agent in ("claude", "codex", "cursor", "grok"):
             with self.subTest(agent=agent):
                 backend = self.backends[agent]
                 profile = self._profile_path(backend, "beta")
@@ -453,7 +452,7 @@ class DeleteProfileTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
 
     def test_file_profile_directory_is_never_deleted(self):
-        for agent in ("claude", "codex", "cursor", "grok", "opencode"):
+        for agent in ("claude", "codex", "cursor", "grok"):
             with self.subTest(agent=agent):
                 backend = self.backends[agent]
                 profile = self._profile_path(backend, "beta")
@@ -622,15 +621,15 @@ class CursorBackendTests(unittest.TestCase):
 class SharedStoreBackendTests(unittest.TestCase):
     """Exercise SharedStoreBackend through its env-var overrides."""
 
-    AGENT_ENV = "ROTATE_OPENCODE_DIR"
-    STORE_ENV = "ROTATE_OPENCODE_AUTH_STORE_DIR"
+    AGENT_ENV = "ROTATE_GROK_DIR"
+    STORE_ENV = "ROTATE_GROK_AUTH_STORE_DIR"
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         home = Path(self._tmp.name)
-        self.agent_dir = home / ".local/share/opencode"
-        self.store_dir = home / ".local/share/clusterfork-auth/opencode"
+        self.agent_dir = home / ".grok"
+        self.store_dir = home / ".local/share/clusterfork-auth/grok"
         os.environ[self.AGENT_ENV] = str(self.agent_dir)
         os.environ[self.STORE_ENV] = str(self.store_dir)
 
@@ -640,12 +639,12 @@ class SharedStoreBackendTests(unittest.TestCase):
 
     def _backend(self) -> rotate_auth.SharedStoreBackend:
         return rotate_auth.SharedStoreBackend(
-            command="rotate-opencode",
-            label="OpenCode",
+            command="rotate-grok",
+            label="Grok",
             agent_dir_env=self.AGENT_ENV,
             store_dir_env=self.STORE_ENV,
-            default_agent=Path(".local/share/opencode"),
-            default_store=Path(".local/share/clusterfork-auth/opencode"),
+            default_agent=Path(".grok"),
+            default_store=Path(".local/share/clusterfork-auth/grok"),
         )
 
     def _write_profile(self, name: str, token: str) -> None:
@@ -653,10 +652,10 @@ class SharedStoreBackendTests(unittest.TestCase):
         (self.store_dir / f"auth.json.{name}").write_text(token, encoding="utf-8")
 
     def _fake_ping(self, exit_code: int = 0) -> str:
-        """Put a fake `opencode` first on PATH; returns its bin dir."""
+        """Put a fake `grok` first on PATH; returns its bin dir."""
         bin_dir = Path(self._tmp.name) / "fakebin"
         bin_dir.mkdir(exist_ok=True)
-        script = bin_dir / "opencode"
+        script = bin_dir / "grok"
         script.write_text(
             "#!/bin/sh\n"
             'printf "%s\\n" "$@" >> "$FAKE_PING_LOG"\n'
@@ -681,14 +680,7 @@ class SharedStoreBackendTests(unittest.TestCase):
     def test_save_creates_profile_and_link_chain(self):
         self.agent_dir.mkdir(parents=True)
         (self.agent_dir / "auth.json").write_text('{"k": 1}', encoding="utf-8")
-        backend = rotate_auth.SharedStoreBackend(
-            command="rotate-opencode",
-            label="OpenCode",
-            agent_dir_env=self.AGENT_ENV,
-            store_dir_env=self.STORE_ENV,
-            default_agent=Path(".local/share/opencode"),
-            default_store=Path(".local/share/clusterfork-auth/opencode"),
-        )
+        backend = self._backend()
         rc = backend.save("work")
         self.assertEqual(rc, 0)
         profile = self.store_dir / "auth.json.work"
@@ -702,14 +694,7 @@ class SharedStoreBackendTests(unittest.TestCase):
     def test_select_installs_the_profile_chosen_by_quota(self):
         self._write_profile("alpha", '{"t": 1}')
         self._write_profile("beta", '{"t": 2}')
-        backend = rotate_auth.SharedStoreBackend(
-            command="rotate-opencode",
-            label="OpenCode",
-            agent_dir_env=self.AGENT_ENV,
-            store_dir_env=self.STORE_ENV,
-            default_agent=Path(".local/share/opencode"),
-            default_store=Path(".local/share/clusterfork-auth/opencode"),
-        )
+        backend = self._backend()
         with patch("rotate_usage.choose_profile", return_value="beta") as choose:
             self.assertEqual(backend.select(None), 0)
         choose.assert_called_once_with(backend, ["alpha", "beta"])
@@ -717,14 +702,7 @@ class SharedStoreBackendTests(unittest.TestCase):
 
     def test_select_unknown_profile_fails(self):
         self._write_profile("alpha", "{}")
-        backend = rotate_auth.SharedStoreBackend(
-            command="rotate-opencode",
-            label="OpenCode",
-            agent_dir_env=self.AGENT_ENV,
-            store_dir_env=self.STORE_ENV,
-            default_agent=Path(".local/share/opencode"),
-            default_store=Path(".local/share/clusterfork-auth/opencode"),
-        )
+        backend = self._backend()
         with self.assertRaises(rotate_auth.RotateError):
             backend.select("nope")
 
@@ -740,9 +718,9 @@ class SharedStoreBackendTests(unittest.TestCase):
         self.assertEqual(backend.kickoff(), 0)
 
         lines = log.read_text(encoding="utf-8").splitlines()
-        # Each blocking call logs the argv ("run", "hi") plus a "called" marker.
+        # Each blocking call logs the argv ("-p", "hi") plus a "called" marker.
         self.assertEqual(lines.count("called"), 2)
-        self.assertEqual(lines.count("run"), 2)
+        self.assertEqual(lines.count("-p"), 2)
         self.assertIn("hi", lines)
         self.assertEqual(
             rotate_auth.readlink_text(self.store_dir / "current"), "auth.json.beta"
@@ -782,20 +760,13 @@ class SharedStoreBackendTests(unittest.TestCase):
 
     def test_unhook_without_symlink_reports_already(self):
         self._write_profile("alpha", "{}")
-        backend = rotate_auth.SharedStoreBackend(
-            command="rotate-opencode",
-            label="OpenCode",
-            agent_dir_env=self.AGENT_ENV,
-            store_dir_env=self.STORE_ENV,
-            default_agent=Path(".local/share/opencode"),
-            default_store=Path(".local/share/clusterfork-auth/opencode"),
-        )
+        backend = self._backend()
         self.assertEqual(backend.unhook(), 0)
 
-    def test_run_dispatches_list_for_opencode(self):
+    def test_run_dispatches_list_for_grok(self):
         self._write_profile("alpha", "{}")
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / "rotate_auth.py"), "opencode", "--list"],
+            [sys.executable, str(REPO_ROOT / "scripts" / "rotate_auth.py"), "grok", "--list"],
             capture_output=True,
             text=True,
             env={**os.environ},
@@ -807,7 +778,10 @@ class SharedStoreBackendTests(unittest.TestCase):
         self.assertIn("alpha", proc.stdout)
 
     def test_make_backend_grok(self):
-        backend = rotate_auth.make_backend("grok")
+        with patch.dict(os.environ):
+            os.environ.pop(self.AGENT_ENV, None)
+            os.environ.pop(self.STORE_ENV, None)
+            backend = rotate_auth.make_backend("grok")
         self.assertIsInstance(backend, rotate_auth.SharedStoreBackend)
         self.assertEqual(backend.command, "rotate-grok")
         self.assertEqual(backend.label, "Grok")

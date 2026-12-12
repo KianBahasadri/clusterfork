@@ -1,7 +1,6 @@
 # Agent notifications
 
-Claude, Grok, Command Code, Codex, Antigravity and Cursor Stop hooks and the
-native OpenCode completion plugin call
+Claude, Grok, Command Code, Codex, Antigravity and Cursor Stop hooks call
 `~/.config/clusterfork/bin/clusterfork-notify <agent>`. The `bell` channel uses Kokoro-82M (randomly rotating among `af_heart`,
 `af_bella`, `am_michael`, and `bm_george`) and `mpv` to say the Git checkout's
 name. If Git cannot find the
@@ -66,8 +65,6 @@ pronunciation settings change, the next request regenerates the affected entry.
 - Cursor ignores canceled and failed Stops. Stops with the same conversation,
   generation and loop count are claimed once across user and workspace hooks.
   The project comes from `CURSOR_PROJECT_DIR` or `workspace_roots[0]`.
-- OpenCode uses its native successful execution event for root, unarchived
-  sessions. The notifier runs in the session checkout.
 
 ## `notify` command
 
@@ -89,8 +86,8 @@ notify log              # newest 50
 notify log 100          # 1–200
 ```
 
-Agents include `claude`, `codex`, `command-code`, `grok`, `antigravity`,
-`cursor`, and `opencode`. Tests bypass local
+Agents include `claude`, `codex`, `command-code`, `grok`, `antigravity`, and
+`cursor`. Tests bypass local
 switches without changing them; relay host switches still apply. Audio tests
 return on playback start. Phone tests wait for server acceptance, exiting nonzero on
 missing config/failure. Acceptance does not confirm phone receipt. Interactive

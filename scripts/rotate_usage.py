@@ -26,7 +26,6 @@ CACHE_FILENAMES = {
     "cursor": "cursor-usage.json",
     "claude": "claude-usage.json",
     "grok": "grok-usage.json",
-    "opencode": "opencode-usage.json",
     "antigravity": "gemini-usage.json",
 }
 
@@ -63,8 +62,6 @@ def identity(provider, auth):
     elif provider == "grok":
         login = grok_login(auth)
         token = login.get("email") or login["key"]
-    elif provider == "opencode":
-        token = auth["opencode-go"]["key"]
     else:
         token = auth["token"]["access_token"]
     if not isinstance(token, str) or not token:

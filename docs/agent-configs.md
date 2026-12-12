@@ -22,12 +22,6 @@ false, which is what keeps the plugin from starting. Tools look like
 `mcp__plugin_<plugin>_<server>__<tool>` and appear in `/mcp` under Built-in MCPs.
 See the [disable-mechanism investigation](archive/mcp-disable-probes.md).
 
-## OpenCode
-
-`opencode.json` selects `build`, allowing tools by default; `plan` denies `bash`
-and `edit`. Top-level `ask-opencode` denial prevents self-delegation. Model/auth
-remain native choices. [`occ`](opencode-go.md) is the separate Claude Go launcher.
-
 ## Qwen Code
 
 `qwen.json` leaves model/auth native. Usage statistics, managed auto-memory,
@@ -109,7 +103,7 @@ CLI looks in a different place.
 | Agent | Installed control |
 | --- | --- |
 | Claude Code | Enabled servers are user MCP entries in `~/.claude.json`. A disabled server is a skills-directory plugin with `enabledPlugins["<name>@skills-dir"]` false |
-| OpenCode, Grok, Codex, Command Code | Per-server `enabled` |
+| Grok, Codex, Command Code | Per-server `enabled` |
 | Antigravity | Per-server `disabled`, or `agy mcp enable <name>` until the next install |
 | Qwen Code | Disabled names in `mcp.excluded` |
 | Cursor | Disabled servers are omitted. Cursor has no off switch in the config file |
@@ -121,9 +115,9 @@ skipped them; see [probe notes](archive/mcp-disable-probes.md).
 ### Secret resolution
 
 Installation expands Cursor/Command Code/Antigravity `${ENV}` from installed `.env`.
-Codex uses launch-environment `env_http_headers`/`bearer_token_env_var`, and OpenCode uses
-`{env:NAME}`. Claude, Grok, and Qwen resolve `${NAME}` natively. The shell profile
-exports installed `.env`; GUI clients using native references must inherit it.
+Codex uses launch-environment `env_http_headers`/`bearer_token_env_var`. Claude,
+Grok, and Qwen resolve `${NAME}` natively. The shell profile exports installed
+`.env`; GUI clients using native references must inherit it.
 
 ### Shared Linear API key
 
@@ -136,7 +130,6 @@ it to central `~/.config/clusterfork/.env` and renders all shipped Linear entrie
 | --- | --- |
 | Codex | `bearer_token_env_var = "LINEAR_API_KEY"` |
 | Antigravity, Command Code | Expanded `headers.Authorization` bearer value |
-| OpenCode | `headers.Authorization = "Bearer {env:LINEAR_API_KEY}"` |
 | Claude, Grok, Qwen | `headers.Authorization = "Bearer ${LINEAR_API_KEY}"` |
 
 The roster contains references only; installed `.env` and expanded MCP files are

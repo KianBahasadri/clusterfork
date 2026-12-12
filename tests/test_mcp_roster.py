@@ -56,7 +56,7 @@ class MCPRosterTests(unittest.TestCase):
             self.assertFalse(self.enabled(name), name)
         self.assertFalse(self.enabled("chrome-devtools"))
         self.assertFalse(self.enabled("pixellab"))
-        for agent in ("command-code", "opencode", "grok", "codex"):
+        for agent in ("command-code", "grok", "codex"):
             rendered = self.render(agent)
             for server in self.roster:
                 entry = self.server(agent, rendered, server["name"])
@@ -118,8 +118,8 @@ class MCPRosterTests(unittest.TestCase):
             self.render("cursor", values)
         self.assertIn("CONTEXT7_API_KEY", str(caught.exception))
         self.assertNotIn("fixture-pixellab", str(caught.exception))
-        opencode = self.server("opencode", self.render("opencode", values), "context7")
-        self.assertEqual(opencode["headers"]["CONTEXT7_API_KEY"], "{env:CONTEXT7_API_KEY}")
+        qwen = self.server("qwen", self.render("qwen", values), "context7")
+        self.assertEqual(qwen["headers"]["CONTEXT7_API_KEY"], "${CONTEXT7_API_KEY}")
 
     def render(self, agent, values=None):
         values = self.values if values is None else values
@@ -131,7 +131,7 @@ class MCPRosterTests(unittest.TestCase):
             return parsed
         if agent == "claude-settings":
             template = (REPO_ROOT / "agents" / "claude.json").read_text(encoding="utf-8")
-        elif agent in ("opencode", "qwen"):
+        elif agent == "qwen":
             template = (REPO_ROOT / "agents" / f"{agent}.json").read_text(encoding="utf-8")
         else:
             template = None
@@ -142,8 +142,6 @@ class MCPRosterTests(unittest.TestCase):
         return mcp_config.inject_toml(template, mcp_config.render_toml(agent, self.roster, values))
 
     def server(self, agent, rendered, name):
-        if agent == "opencode":
-            return rendered["mcp"][name]
         if agent == "qwen":
             return rendered["mcpServers"][name]
         if agent in ("grok", "codex"):

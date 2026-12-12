@@ -14,7 +14,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AMBIENT_CONFIG_VARS = {
     "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
-    "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "QWEN_HOME", "GROK_HOME",
+    "QWEN_HOME", "GROK_HOME",
 }
 
 

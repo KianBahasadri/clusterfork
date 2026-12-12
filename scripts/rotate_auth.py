@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Rotate saved accounts for Claude, Codex, Cursor, Grok, OpenCode, and Antigravity.
+"""Rotate saved accounts for Claude, Codex, Cursor, Grok, and Antigravity.
 
 Shell wrappers (`rotate-claude`, `rotate-codex`, …) call this script. The
-backends use copies (Claude and Cursor), shared-store symlinks (Codex, Grok
-and OpenCode), or GNOME Keyring (Antigravity).
+backends use copies (Claude and Cursor), shared-store symlinks (Codex and Grok),
+or GNOME Keyring (Antigravity).
 """
 
 from __future__ import annotations
@@ -45,7 +45,6 @@ KICKOFF_PINGS = {
     ],
     "rotate-cursor-cli": ["cursor-agent", "-p", KICKOFF_MESSAGE],
     "rotate-grok": ["grok", "-p", KICKOFF_MESSAGE],
-    "rotate-opencode": ["opencode", "run", KICKOFF_MESSAGE],
     "rotate-antigravity": ["agy", "--print", KICKOFF_MESSAGE],
 }
 
@@ -1219,14 +1218,6 @@ SHARED_BACKENDS = {
         default_agent=Path(".grok"),
         default_store=Path(".local/share/clusterfork-auth/grok"),
     ),
-    "opencode": dict(
-        command="rotate-opencode",
-        label="OpenCode",
-        agent_dir_env="ROTATE_OPENCODE_DIR",
-        store_dir_env="ROTATE_OPENCODE_AUTH_STORE_DIR",
-        default_agent=Path(".local/share/opencode"),
-        default_store=Path(".local/share/clusterfork-auth/opencode"),
-    ),
 }
 
 
@@ -1241,14 +1232,14 @@ def make_backend(agent: str) -> ClaudeBackend | SharedStoreBackend | Antigravity
         return SharedStoreBackend(**SHARED_BACKENDS[agent])
     fail(
         f"rotate-auth: unknown agent: {agent}",
-        "  agents: claude, codex, cursor, grok, opencode, antigravity",
+        "  agents: claude, codex, cursor, grok, antigravity",
     )
 
 
 def run(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(
-            "usage: rotate_auth.py <claude|codex|cursor|grok|opencode|antigravity> "
+            "usage: rotate_auth.py <claude|codex|cursor|grok|antigravity> "
             "[name | --save name | --delete name | --unhook | --list | --kickoff [names]]",
             file=sys.stderr,
         )

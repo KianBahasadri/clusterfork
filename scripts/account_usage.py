@@ -142,18 +142,6 @@ def grok(auth, model):
     return (QuotaWindow(percent, reset, "grok/billing", duration),)
 
 
-def opencode(auth, model):
-    data = request_json("https://opencode.ai/inference/go/v1/usage", auth["opencode-go"]["key"])
-    windows = []
-    for name, duration in (("rolling", 300), ("weekly", 10080), ("monthly", None)):
-        window = data["usage"][name]
-        if window.get("status") != "ok":
-            raise UsageError("Go quota is unavailable or exhausted")
-        windows.append(QuotaWindow(window.get("percent"), timestamp(window.get("resetsAt")),
-                                   "opencode/" + name, duration))
-    return tuple(windows)
-
-
 def antigravity(auth, model):
     token = auth["token"]["access_token"]
     endpoint = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
@@ -186,4 +174,4 @@ def antigravity(auth, model):
 
 
 READERS = {"codex": codex, "claude": claude, "cursor": cursor, "grok": grok,
-           "opencode": opencode, "antigravity": antigravity}
+           "antigravity": antigravity}

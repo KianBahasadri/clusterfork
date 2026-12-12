@@ -14,13 +14,10 @@ CLI flags, component rules, and templates stay in the skill that uses them.
 | Grok | `~/.grok/skills/` | Unchanged |
 | Command Code | `~/.commandcode/skills/` | Underscores normalized to hyphens |
 | Antigravity CLI | `~/.gemini/antigravity-cli/skills/` | Underscores normalized to hyphens |
-| OpenCode | Discovers `~/.claude/skills/`; compatibility aliases in `~/.config/opencode/skills/` | Aliases only for incompatible underscore names |
 
 Thus `commit_and_push` and `generate_docs` retain their source names in the
 first four agents and become `commit-and-push` and `generate-docs` in the
-normalized copies. OpenCode requires a lowercase hyphenated skill name matching
-its directory and loads skills with its native `skill` tool. See the
-[OpenCode discovery reference](https://opencode.ai/docs/skills).
+normalized copies.
 
 Work on this repository's `skills/`, then reinstall to distribute edits.
 Disabled definitions are kept in `disabled-skills/`, outside the installer's
@@ -97,7 +94,6 @@ Disabled skills:
 | --- | --- |
 | [ask-claude](../disabled-skills/ask-claude/SKILL.md) | Gets headless help from Claude on difficult work |
 | [ask-grok](../disabled-skills/ask-grok/SKILL.md) | Gets headless help from Grok, including image work |
-| [ask-opencode](../disabled-skills/ask-opencode/SKILL.md) | Gets headless help from OpenCode with a self-delegation guard |
 | [codebase-design](../disabled-skills/codebase-design/SKILL.md) | Vocabulary and principles for deep modules, interfaces, seams, and testability |
 | [domain-modeling](../disabled-skills/domain-modeling/SKILL.md) | Sharpens terminology and maintains `CONTEXT.md` and ADRs during design |
 | [grilling](../disabled-skills/grilling/SKILL.md) | Reusable interview loop for stress-testing plans and decisions |

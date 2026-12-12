@@ -28,7 +28,7 @@ code.
 
 ## MCP access
 
-- **Local coding agents** (Claude Code, Codex, Cursor, Command Code, Antigravity CLI, OpenCode): Clusterfork's MCP roster (`agents/mcp-servers.json`) enables the `linear` server (`https://mcp.linear.app/mcp`, bearer `$LINEAR_API_KEY` when set). Use `list_projects`, `get_project`, `list_issues`, `get_issue`, `save_issue`, `save_comment`, `list_issue_statuses`, `list_issue_labels`, and `extract_images`.
+- **Local coding agents** (Claude Code, Codex, Cursor, Command Code, Antigravity CLI): Clusterfork's MCP roster (`agents/mcp-servers.json`) enables the `linear` server (`https://mcp.linear.app/mcp`, bearer `$LINEAR_API_KEY` when set). Use `list_projects`, `get_project`, `list_issues`, `get_issue`, `save_issue`, `save_comment`, `list_issue_statuses`, `list_issue_labels`, and `extract_images`.
 - **Symphony coordinator** (in-cluster): uses the official `linear` MCP server (`https://mcp.linear.app/mcp`, bearer `$LINEAR_API_KEY`) for reading/searching issues, projects, milestones, labels, comments, relations, and editing issue fields. It uses the Symphony-coupled `symphony` MCP tools for queue and workflow mutations (`list_repos`, `create_issue`, `set_issue_state`, `set_plan`, `enqueue_task`, `worker_status`, `retry_task`, repo buttons, and `render_diagram`). For mutations the MCP server does not expose (such as updating or deleting a project external link via `entityExternalLinkUpdate`), fall back to `https://api.linear.app/graphql` with `$LINEAR_API_KEY`; never print or log the token.
 
 ## Symphony integration

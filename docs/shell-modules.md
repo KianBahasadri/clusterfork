@@ -10,8 +10,6 @@
 | `cmd` | Resolved binary with `--trust --resume --yolo`. Supplying `--yolo` or `--dangerously-skip-permissions` drops the default resume and permission flags |
 | `cc` | Run `rotate-codex`, share saved local history, then `codex resume --yolo` with shared statusline; a failed preparation stops launch |
 | `ca` | `cursor-agent --yolo` |
-| `oc` | `opencode` without continue |
-| `occ` | Claude Code on [OpenCode Go](opencode-go.md) |
 | `ag` | `agy --dangerously-skip-permissions` with the current directory trusted for this session; adds `--continue` (scoped by Antigravity CLI to `$PWD`) when called with no arguments |
 | `gk` | Resolved Grok CLI; [config](agent-configs.md#grok) controls approvals |
 
@@ -40,8 +38,8 @@ overrides but runs directly; `command codex` bypasses it. `cl` adds Opus 4.8 via
 launch-scoped `ANTHROPIC_CUSTOM_MODEL_OPTION*`; sourcing `shell/claude.sh` exports
 `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1`. For `cmd` without existing sessions, use
 `command cmd`; see [retained resume bug](archive/cmd-resume-bug.md).
-The six rotation wrappers (`rotate-claude`, `rotate-codex`, `rotate-cursor-cli`,
-`rotate-grok`, `rotate-opencode`, `rotate-antigravity`) call the shared [rotator](auth-rotation.md).
+The five rotation wrappers (`rotate-claude`, `rotate-codex`, `rotate-cursor-cli`,
+`rotate-grok`, `rotate-antigravity`) call the shared [rotator](auth-rotation.md).
 
 ## tmux sessions and account labels
 
@@ -58,9 +56,8 @@ existing `$TMUX`, non-TTY stdin or missing tmux runs directly; internal
 `bin/clusterfork-tmux-label` names windows `<agent> - <account>` using Claude token
 matches, shared auth links, the [verified Cursor profile](auth-rotation.md#rotate-cursor-cli),
 the Antigravity marker or Command Code `userName`.
-Claude/Grok may fall back to single-account email; `occ` matches an overriding
-`OPENCODE_API_KEY` to saved profiles. Missing/detached means `unknown`. Overrides
-include `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `OCC_OPENCODE_AUTH_FILE` and rotation
+Claude/Grok may fall back to single-account email. Missing/detached means `unknown`. Overrides
+include `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and rotation
 directories. Labels are launch snapshots; rotation does not rename windows.
 Automatic/terminal renaming is disabled; direct launches have no label.
 

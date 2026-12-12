@@ -624,14 +624,6 @@ class NotifierTests(NotifyFixture):
         self.assertEqual([row.split("\t")[1] for row in logged], ["cursor", "cursor"])
         self.assertEqual(self.run_cli("log").stdout.count("cursor"), 2)
 
-    def test_opencode_dispatch_is_named_and_switchable(self):
-        self.run_notifier("opencode", dotenv=f"CLUSTERFORK_NTFY_URL={PHONE_URL}\n")
-        self.assertIn("X-Title: OpenCode finished", self.curl_log.read_text())
-        self.assertIn("\topencode\tbell,phone\n", self.notify_history.read_text())
-        self.run_cli("opencode", "off")
-        self.run_notifier("opencode", dotenv=f"CLUSTERFORK_NTFY_URL={PHONE_URL}\n")
-        self.assertEqual(len(self.notify_history.read_text().splitlines()), 1)
-
     def test_gate_edge_cases_match_with_and_without_jq(self):
         project = self.root / "edge-proj"
         project.mkdir()
@@ -907,7 +899,6 @@ class NotifyCommandTests(NotifyFixture):
             "       grok           on\n"
             "       antigravity    on\n"
             "       cursor         on\n"
-            "       opencode       on\n"
             "\n"
             "  recent notifications  ›  last 5\n"
             "\n"
@@ -926,7 +917,7 @@ class NotifyCommandTests(NotifyFixture):
         self.assertEqual(first.stdout, "  ✓  bell  off\n")
         self.assertEqual(
             (self.cf_dir / "notify-prefs").read_text(),
-            "bell=0\nphone=1\nclaude=1\ncodex=1\ncommand-code=1\ngrok=1\nantigravity=1\ncursor=1\nopencode=1\nvolume=100\nturn-bell=0\n",
+            "bell=0\nphone=1\nclaude=1\ncodex=1\ncommand-code=1\ngrok=1\nantigravity=1\ncursor=1\nvolume=100\nturn-bell=0\n",
         )
 
         silent = self.run_notifier(dotenv=f"CLUSTERFORK_NTFY_URL={PHONE_URL}\n")
@@ -957,7 +948,7 @@ class NotifyCommandTests(NotifyFixture):
         self.assertEqual(off.stdout, "  ✓  all  off\n")
         self.assertEqual(
             (self.cf_dir / "notify-prefs").read_text(),
-            "bell=0\nphone=0\nclaude=0\ncodex=0\ncommand-code=0\ngrok=0\nantigravity=0\ncursor=0\nopencode=0\nvolume=100\nturn-bell=0\n",
+            "bell=0\nphone=0\nclaude=0\ncodex=0\ncommand-code=0\ngrok=0\nantigravity=0\ncursor=0\nvolume=100\nturn-bell=0\n",
         )
         status = self.run_cli()
         self.assertTrue(status.stdout.startswith("  notify  ›  off\n"))
@@ -983,7 +974,7 @@ class NotifyCommandTests(NotifyFixture):
         self.assertIn("notify all requires on or off", missing.stderr)
 
     def test_all_agents_off_status_is_off(self):
-        for agent in ("claude", "codex", "command-code", "grok", "antigravity", "cursor", "opencode"):
+        for agent in ("claude", "codex", "command-code", "grok", "antigravity", "cursor"):
             proc = self.run_cli(agent, "off")
             self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = self.run_cli()
@@ -1225,7 +1216,7 @@ class NotifyCommandTests(NotifyFixture):
         self.assertIn("       none yet\n", proc.stdout)
 
     def test_colored_status_off_state(self):
-        self.write_prefs("bell=0\nphone=0\nclaude=0\ncodex=0\ncommand-code=0\ngrok=0\nantigravity=0\ncursor=0\nopencode=0\nvolume=50\n")
+        self.write_prefs("bell=0\nphone=0\nclaude=0\ncodex=0\ncommand-code=0\ngrok=0\nantigravity=0\ncursor=0\nvolume=50\n")
         proc = self.run_cli(extra_env={"CLICOLOR_FORCE": "1"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("\033[1mnotify\033[0m  \033[90m›\033[0m  \033[1;31moff\033[0m\n", proc.stdout)

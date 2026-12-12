@@ -32,7 +32,7 @@ class InstallerLinearMCPTests(unittest.TestCase):
             if not key.startswith(("LINEAR_", "ROTATE_", "OCC_"))
             and key not in {
                 "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
-                "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "QWEN_HOME", "GROK_HOME",
+                "QWEN_HOME", "GROK_HOME",
             }
         }
         self.env.update(HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"))
@@ -40,7 +40,6 @@ class InstallerLinearMCPTests(unittest.TestCase):
             "codex": ".codex/config.toml",
             "antigravity": ".gemini/config/mcp_config.json",
             "command-code": ".commandcode/mcp.json",
-            "opencode": ".config/opencode/opencode.json",
             "qwen": ".qwen/settings.json",
             "grok": ".grok/config.toml",
             "claude": ".claude.json",
@@ -86,8 +85,6 @@ class InstallerLinearMCPTests(unittest.TestCase):
         for name, config in data.items():
             with self.subTest(client=name):
                 root = "mcp_servers" if name in ("codex", "grok") else "mcpServers"
-                if name == "opencode":
-                    root = "mcp"
                 server = config[root]["linear"]
                 url_field = {"antigravity": "serverUrl", "qwen": "httpUrl"}.get(name, "url")
                 self.assertEqual(server[url_field], LINEAR_URL)
@@ -97,17 +94,14 @@ class InstallerLinearMCPTests(unittest.TestCase):
                 else:
                     expected = None
                     if key:
-                        reference = "{env:LINEAR_API_KEY}" if name == "opencode" else "${LINEAR_API_KEY}"
-                        expected = "Bearer " + (key if name in ("antigravity", "command-code") else reference)
+                        expected = "Bearer " + (key if name in ("antigravity", "command-code") else "${LINEAR_API_KEY}")
                     self.assertEqual(server.get("headers", {}).get("Authorization"), expected)
-                if name in ("opencode", "command-code", "grok", "codex"):
+                if name in ("command-code", "grok", "codex"):
                     self.assertTrue(server["enabled"])
                 elif name == "antigravity":
                     self.assertNotIn("disabled", server)
                 elif name == "qwen":
                     self.assertNotIn("linear", config["mcp"]["excluded"])
-                if name == "opencode":
-                    self.assertTrue(config["mcp"]["ElevenLabs"]["enabled"])
         settings = json.loads((self.home / ".claude/settings.json").read_text())
         self.assertNotIn("linear@skills-dir", settings["enabledPlugins"])
         self.assertNotIn("context7@claude-plugins-official", settings["enabledPlugins"])
@@ -217,7 +211,7 @@ class InstallerLinearMCPTests(unittest.TestCase):
         self.assertEqual(self.exported_key(), key)
         self.assertFalse((self.root / "EXECUTED").exists())
         self.assertFalse((self.repo / "EXECUTED").exists())
-        for name in ("codex", "grok", "opencode", "qwen", "claude"):
+        for name in ("codex", "grok", "qwen", "claude"):
             self.assertNotIn(key, (self.home / self.paths[name]).read_text())
         for relative in (".config/clusterfork/.env", ".gemini/config/mcp_config.json", ".commandcode/mcp.json", ".cursor/mcp.json"):
             self.assertEqual(stat.S_IMODE((self.home / relative).stat().st_mode), 0o600)

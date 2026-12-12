@@ -14,7 +14,6 @@ CLAUDE_PREFIX = ".credentials.json."
 SHARED_STORES = {
     "codex": ("ROTATE_CODEX_CODEX_DIR", "ROTATE_CODEX_AUTH_STORE_DIR", ".codex", ".local/share/clusterfork-auth/codex"),
     "grok": ("ROTATE_GROK_DIR", "ROTATE_GROK_AUTH_STORE_DIR", ".grok", ".local/share/clusterfork-auth/grok"),
-    "opencode": ("ROTATE_OPENCODE_DIR", "ROTATE_OPENCODE_AUTH_STORE_DIR", ".local/share/opencode", ".local/share/clusterfork-auth/opencode"),
 }
 
 
@@ -92,23 +91,12 @@ def account_name(agent):
         name = raw[0] if raw else ""
         return name if SUFFIX_RE.fullmatch(name) else None
 
-    store_key = "opencode" if agent == "occ" else agent
-    if store_key not in SHARED_STORES:
+    if agent not in SHARED_STORES:
         return None
-    agent_env, store_env, default_agent, default_store = SHARED_STORES[store_key]
+    agent_env, store_env, default_agent, default_store = SHARED_STORES[agent]
     agent_dir = env_path(agent_env, home / default_agent)
     store_dir = env_path(store_env, home / default_store)
     auth = env_path("CODEX_HOME", agent_dir) / "auth.json" if agent == "codex" else agent_dir / "auth.json"
-    if agent == "occ":
-        auth = env_path("OCC_OPENCODE_AUTH_FILE", auth)
-        key = os.environ.get("OPENCODE_API_KEY")
-        if key:
-            for name in _prefixed_names(store_dir, PROFILE_PREFIX):
-                saved = read_json(store_dir / f"{PROFILE_PREFIX}{name}")
-                go = saved.get("opencode-go")
-                if isinstance(go, dict) and go.get("key") == key:
-                    return name
-            return None
     # Follow the credentials the agent will read. The store's current link
     # may still name an old account after --unhook or a fresh login.
     if auth.is_symlink():

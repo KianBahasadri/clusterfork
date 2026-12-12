@@ -21,7 +21,7 @@ if (( relayed )); then
   # The host relay has already validated metadata and the guest has applied
   # the Stop-event gates. Keep host switches as an additional veto.
   case "$agent" in
-    claude|codex|command-code|grok|antigravity|cursor|opencode|agent|test) ;;
+    claude|codex|command-code|grok|antigravity|cursor|agent|test) ;;
     *) exit 0 ;;
   esac
   case "${3:-}" in
@@ -42,7 +42,6 @@ case "$agent" in
   grok) label="Grok" ;;
   antigravity) label="Antigravity" ;;
   cursor) label="Cursor" ;;
-  opencode) label="OpenCode" ;;
   test) label="Clusterfork test" ;;
   *) label="Agent" ;;
 esac

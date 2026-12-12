@@ -13,22 +13,6 @@ to saved copies, so refresh can temporarily remove the label.
 when absent (including fast mode), it probes quota headers. API refresh uses a
 nonblocking lock and `CLAUDE_USAGE_TTL` (120 seconds); failures retain old cache.
 
-### OpenCode Go
-
-Base URLs containing `opencode.ai` add `go`/monthly usage, retain effort and replace
-Anthropic limits with dashboard usage. Label follows the OpenCode `current` suffix,
-with `ROTATE_OPENCODE_AUTH_STORE_DIR` override; it does not match an overriding
-billing key. Usage takes the external cache's first account, also independent of key:
-
-| Variable | Default |
-| --- | --- |
-| `OCC_USAGE_CACHE` | `~/conky-linear-HUP/cache/opencode-usage.json` |
-| `OCC_USAGE_FETCHER` | `~/conky-linear-HUP/scripts/fetch_opencode_usage.py` |
-| `OCC_USAGE_TTL` | 300 seconds |
-
-Clusterfork does not install this scraper. If available it refreshes old caches;
-`staleCache` adds `~`, missing/failed data shows `—`. See [launcher](opencode-go.md).
-
 ## Cursor
 
 Layout: `model · params/max · account · ctx% · auto% · api%`. The account label

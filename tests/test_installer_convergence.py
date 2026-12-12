@@ -16,11 +16,8 @@ INPUTS = {
     "CODEX_HOME": "profiles/codex",
     "CLAUDE_CONFIG_DIR": "profiles/claude",
     "CURSOR_CONFIG_DIR": "profiles/cursor",
-    "OPENCODE_CONFIG_DIR": "profiles/opencode",
-    "OPENCODE_CONFIG": "profiles/explicit.jsonc",
     "GROK_HOME": "profiles/grok",
     "QWEN_HOME": "profiles/qwen",
-    "OCC_CLAUDE_CONFIG_DIR": "profiles/occ",
     "XDG_CONFIG_HOME": "xdg",
 }
 
@@ -39,7 +36,7 @@ class InstallerConvergenceTests(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("ROTATE_", "OCC_")) and key not in INPUTS}
         self.env.update({key: str(self.home / path) for key, path in INPUTS.items()})
-        self.env.update(HOME=str(self.home), OCC_MODEL="deepseek-v4-flash")
+        self.env.update(HOME=str(self.home))
 
     def put(self, path, content="fixture drift\n", mode=0o644):
         destination = self.home / path
@@ -94,9 +91,10 @@ class InstallerConvergenceTests(unittest.TestCase):
         runtime_files = (
             ".codex/auth.json", ".codex/sessions/chat.jsonl", ".codex/archived_sessions/chat.jsonl",
             "profiles/codex/auth.json", ".claude/.credentials.json", ".claude/projects/foo/session.jsonl",
-            "profiles/claude/.credentials.json", "profiles/occ/projects/foo/transcript.jsonl",
+            "profiles/claude/.credentials.json",
             ".cursor/chats/history.jsonl", ".cursor/projects/foo/agent-transcripts/chat.jsonl",
-            "xdg/cursor/auth.json", ".local/share/opencode/auth.json", ".local/share/opencode/opencode.db",
+            "xdg/cursor/auth.json", ".config/opencode/opencode.json",
+            ".local/share/opencode/auth.json", ".local/share/opencode/opencode.db",
             ".qwen/oauth_creds.json", "profiles/qwen/projects/threads.jsonl", ".grok/auth.json",
             ".grok/sessions/chat.jsonl", ".grok/mcp_credentials.json", "profiles/grok/auth.json",
             ".commandcode/auth.json", ".commandcode/projects/foo/session.jsonl",
@@ -109,7 +107,6 @@ class InstallerConvergenceTests(unittest.TestCase):
         claude_runtime = {"oauthAccount": {"emailAddress": "fixture@example.test"},
                           "projects": {"/fixture/repo": {"lastSessionId": "transcript"}}}
         self.put_json(".claude.json", claude_runtime)
-        self.put_json("profiles/occ/.claude.json", claude_runtime)
         self.put_json(".cursor/cli-config.json", {"authInfo": {"token": "fixture-private-credential"}})
         self.put_json(".commandcode/config.json", {"provider": "anthropic"})
         self.put_json(".gemini/antigravity-cli/settings.json", {"gcp": {"projectId": "test-auth"}})
@@ -123,22 +120,19 @@ class InstallerConvergenceTests(unittest.TestCase):
             json.loads(clean[".gemini/config/projects/default-cli-project.json"][1]),
             {"id": "default-cli-project", "name": "CLI Project", "projectResources": {}},
         )
-        self.assertEqual(clean["profiles/occ/skills"][1], "../../.claude/skills")
         self.assertIn("clusterfork-auth/codex/statusline.config.toml", clean["profiles/codex/clusterfork-statusline.toml"][1])
 
         stale = (
             "AGENTS.md", ".mcp.json", ".agents/skills/evil/SKILL.md", ".config/agents/commands/task.md",
             ".claude/CLAUDE.md", ".claude/settings.local.json", ".claude/plugins/custom/plugin.json",
             ".claude/skills/foreign/SKILL.md", ".claude/projects/foo/memory/MEMORY.md",
-            "profiles/claude/agents/stale.md", "profiles/occ/CLAUDE.md", "profiles/occ/rules/extra.md",
+            "profiles/claude/agents/stale.md", ".config/clusterfork/occ-claude/settings.json",
             ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/memories_1.sqlite",
             ".codex/skills/.system/stale/SKILL.md", "profiles/codex/rules/default.rules",
             "profiles/codex/old.config.toml", ".codex/plugins/old/manifest.json", ".codex/hooks.json",
             ".cursor/rules/user.mdc", ".cursor/skills/extra/SKILL.md", "profiles/cursor/plugins/stale.json",
             ".cursor/trusted-workspaces.json", ".cursor/projects/foo/memories/old.md",
-            ".config/opencode/opencode.jsonc", ".config/opencode/AGENTS.md", ".config/opencode/plugin/add.js",
-            "xdg/opencode/config.json", "xdg/opencode/tui.json", "profiles/opencode/agents/user.md",
-            "profiles/opencode/skills/stale/SKILL.md", ".qwen/QWEN.md", ".qwen/trustedFolders.json",
+            ".qwen/QWEN.md", ".qwen/trustedFolders.json",
             ".qwen/skills/old/SKILL.md", ".qwen/extensions/plugin/qwen-extension.json",
             "profiles/qwen/memory/old.md", ".grok/CLAUDE.local.md", ".grok/hooks/stop.json",
             ".grok/hooks-paths", ".grok/trusted_folders.toml", ".grok/memory-v2/user.md",
@@ -155,10 +149,10 @@ class InstallerConvergenceTests(unittest.TestCase):
             self.put(path)
         for path in (".codex/config.toml", "profiles/codex/config.toml", ".grok/config.toml", "profiles/grok/config.toml"):
             self.put(path, 'model = "drift"\n[projects."/untrusted"]\ntrust_level = "untrusted"\n')
-        for path in (".claude/settings.json", "profiles/claude/settings.json", "profiles/occ/settings.json",
+        for path in (".claude/settings.json", "profiles/claude/settings.json",
                      ".cursor/hooks.json", "profiles/cursor/mcp.json", ".gemini/config/hooks.json",
                      ".gemini/config/mcp_config.json", ".commandcode/settings.json", ".commandcode/mcp.json",
-                     ".config/opencode/opencode.json", "profiles/explicit.jsonc", "profiles/qwen/settings.json"):
+                     "profiles/qwen/settings.json"):
             self.put_json(path, {"model": "drift", "hooks": {"Stop": ["drift"]}, "mcpServers": {"drift": {}},
                                  "enabledPlugins": {"drift": True}})
         self.put_json(".claude.json", {**claude_runtime, "mcpServers": {"old": {}}, "autoUpdates": False,
@@ -181,8 +175,6 @@ class InstallerConvergenceTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), clean)
         for path in runtime_files:
             self.assertEqual(clean[path][1], b"fixture-private-credential\n")
-        cli = json.loads(clean["profiles/occ/settings.json"][1])
-        self.assertEqual(cli["model"], "deepseek-v4-flash")
         self.assertFalse(json.loads(clean["profiles/qwen/settings.json"][1])["security"]["folderTrust"]["enabled"])
         self.assertNotIn("projects", tomllib.loads(clean["profiles/codex/config.toml"][1].decode()))
         before = self.snapshot(timestamps=True)
@@ -210,10 +202,9 @@ class InstallerConvergenceTests(unittest.TestCase):
     def test_symlink_and_unwritable_paths_fail_before_changing_managed_files(self):
         outside = self.root / "outside"
         outside.mkdir()
-        sentinel = outside / "opencode.json"
+        sentinel = outside / "settings.json"
         sentinel.write_text("foreign config")
-        config = self.home / ".config/opencode"
-        config.parent.mkdir()
+        config = self.home / ".qwen"
         config.symlink_to(outside, target_is_directory=True)
         result = self.install(expect_success=False)
         self.assertIn("symlink", result.stderr)
@@ -235,7 +226,7 @@ class InstallerConvergenceTests(unittest.TestCase):
         self.assertEqual(sentinel.read_text(), "foreign config")
 
     def test_alternate_config_root_cannot_overlap_another_clients_managed_tree(self):
-        self.env["OCC_CLAUDE_CONFIG_DIR"] = str(self.home / ".codex/skills/occ")
+        self.env["QWEN_HOME"] = str(self.home / ".codex/skills/qwen")
         result = self.install(expect_success=False)
         self.assertIn("configuration roots must be separate", result.stderr)
         self.assertFalse((self.home / ".codex/config.toml").exists())

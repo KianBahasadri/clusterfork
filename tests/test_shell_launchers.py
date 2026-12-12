@@ -60,7 +60,7 @@ class SourcingTests(unittest.TestCase):
         script = (
             "source bash_profile.sh; "
             "type _cf_tmux >/dev/null; "
-            'for fn in cl cc ca oc occ cmd ag gk grok; do type "$fn" >/dev/null; done; '
+            'for fn in cl cc ca cmd ag gk grok; do type "$fn" >/dev/null; done; '
             'echo ok'
         )
         proc = run_bash(script)
@@ -76,7 +76,7 @@ class SourcingTests(unittest.TestCase):
     def test_rotate_helpers_exist(self):
         proc = run_bash(
             "source bash_profile.sh; "
-            "for fn in rotate-claude rotate-codex rotate-cursor-cli rotate-grok rotate-opencode rotate-antigravity; "
+            "for fn in rotate-claude rotate-codex rotate-cursor-cli rotate-grok rotate-antigravity; "
             "do type \"$fn\" >/dev/null; done; echo ok"
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -284,7 +284,7 @@ class MockTmuxTests(unittest.TestCase):
         )
         (self.mock_bin / "tmux").chmod(0o755)
 
-        for name in ("claude", "codex", "cursor-agent", "opencode", "agy", "cmd", "grok"):
+        for name in ("claude", "codex", "cursor-agent", "agy", "cmd", "grok"):
             (self.fake_bin / name).write_text(
                 f'#!/bin/bash\necho "FAKE:{name} $*"\n'
             )
@@ -340,7 +340,7 @@ class MockTmuxTests(unittest.TestCase):
     def _save_account_fixtures(self):
         for agent, directory in (
             ("codex", ".codex"), ("cursor", ".config/cursor"),
-            ("grok", ".grok"), ("opencode", ".local/share/opencode"),
+            ("grok", ".grok"),
         ):
             store = self.tmp_path / ".local/share/clusterfork-auth" / agent
             store.mkdir(parents=True)
@@ -349,7 +349,7 @@ class MockTmuxTests(unittest.TestCase):
                     payload = base64.urlsafe_b64encode(json.dumps({"sub": name}).encode()).decode()
                     credentials = {"accessToken": f"test.{payload}.test", "refreshToken": "fixture"}
                 else:
-                    credentials = {"opencode-go": {"key": f"test-key-{name}"}}
+                    credentials = {"key": f"test-key-{name}"}
                 (store / f"auth.json.{name}").write_text(json.dumps(credentials))
             (store / "current").symlink_to("auth.json.kian")
             active = self.tmp_path / directory / "auth.json"
@@ -375,14 +375,13 @@ class MockTmuxTests(unittest.TestCase):
         self._save_account_fixtures()
         cases = (
             ("cc", "codex"), ("cl", "claude"), ("ca", "cursor"),
-            ("oc", "opencode"), ("ag", "antigravity"), ("gk", "grok"),
-            ("cmd", "cmd"), ("occ", "occ"),
+            ("ag", "antigravity"), ("gk", "grok"), ("cmd", "cmd"),
         )
         for launcher, label in cases:
             with self.subTest(launcher=launcher):
                 self.log.unlink(missing_ok=True)
                 proc = self._script_run(
-                    f"'source bash_profile.sh; unset OPENCODE_API_KEY; PWD=/tmp/proj {launcher} --help'"
+                    f"'source bash_profile.sh; PWD=/tmp/proj {launcher} --help'"
                 )
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 log = self._log()
@@ -428,14 +427,6 @@ class MockTmuxTests(unittest.TestCase):
         proc = self._script_run("'source bash_profile.sh; cc --help'")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("-n codex - unknown", self._log())
-
-    def test_occ_label_matches_overriding_api_key(self):
-        self._save_account_fixtures()
-        proc = self._script_run(
-            "'source bash_profile.sh; OPENCODE_API_KEY=test-key-ida occ --help'"
-        )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("-n occ - ida", self._log())
 
     def test_single_account_logins_use_stored_identity(self):
         self._save_account_fixtures()
@@ -488,23 +479,12 @@ class MockTmuxTests(unittest.TestCase):
                 proc = run_bash(script)
                 self.assertEqual(proc.stdout.strip(), want)
 
-    def test_oc_forwards_via_mock(self):
-        self.log.unlink(missing_ok=True)
-        self._script_run("'source bash_profile.sh; PWD=/tmp/my.project oc --help'")
-        log = self._log()
-        self.assertIn("TMUX_CALL:", log)
-        self.assertIn("-s my-project", log)
-        self.assertIn("-c /tmp/my.project", log)
-        self.assertIn("opencode --help", log)
-        self.assertNotIn("--continue", log)
-        self.assertNotIn("MOCK_TMUX_ERROR", log)
-
     def test_git_repo_session_name_includes_branch(self):
         repo_dir = self.tmp_path / "my-repo"
         repo_dir.mkdir()
         subprocess.run(["git", "init", "-b", "feature-x", str(repo_dir)], check=True, capture_output=True, timeout=15)
         self.log.unlink(missing_ok=True)
-        self._script_run(f"'source bash_profile.sh; PWD={repo_dir} oc --help'")
+        self._script_run(f"'source bash_profile.sh; PWD={repo_dir} ca --help'")
         log = self._log()
         self.assertIn("-s my-repo - feature-x", log)
         self.assertIn(f"-c {repo_dir}", log)
@@ -514,7 +494,7 @@ class MockTmuxTests(unittest.TestCase):
         repo_dir.mkdir()
         subprocess.run(["git", "init", "-b", "release.1.0", str(repo_dir)], check=True, capture_output=True, timeout=15)
         self.log.unlink(missing_ok=True)
-        self._script_run(f"'source bash_profile.sh; PWD={repo_dir} oc --help'")
+        self._script_run(f"'source bash_profile.sh; PWD={repo_dir} ca --help'")
         log = self._log()
         self.assertIn("-s dotted-repo - release-1-0", log)
 
@@ -524,7 +504,7 @@ class MockTmuxTests(unittest.TestCase):
         subprocess.run(["git", "init", "-b", "main", str(repo_dir)], check=True, capture_output=True, timeout=15)
         self.log.unlink(missing_ok=True)
         env = {**self.base_env, "MOCK_TMUX_EXISTING_SESSIONS": "colliding-repo - main|other"}
-        self._script_run(f"'source bash_profile.sh; PWD={repo_dir} oc --help'", env=env)
+        self._script_run(f"'source bash_profile.sh; PWD={repo_dir} ca --help'", env=env)
         log = self._log()
         self.assertIn("-s colliding-repo - main-1", log)
 
@@ -585,16 +565,6 @@ class MockTmuxTests(unittest.TestCase):
         log = self._log()
         self.assertIn("-- claude --dangerously-skip-permissions --effort max --model claude-opus-4-8", log)
         self.assertNotIn("--continue", log)
-        self.assertNotIn("MOCK_TMUX_ERROR", log)
-
-    def test_occ_env_forwarding(self):
-        self.log.unlink(missing_ok=True)
-        env = {**self.base_env, "OPENCODE_API_KEY": "test-key-123"}
-        self._script_run("'source bash_profile.sh; PWD=/tmp/proj occ --help'", env=env)
-        log = self._log()
-        self.assertIn("-e ANTHROPIC_BASE_URL=", log)
-        self.assertIn("-e ANTHROPIC_API_KEY=test-key-123", log)
-        self.assertIn("-- claude --dangerously-skip-permissions", log)
         self.assertNotIn("MOCK_TMUX_ERROR", log)
 
     def test_gk_forwards_via_mock(self):
@@ -731,7 +701,6 @@ class MockTmuxTests(unittest.TestCase):
 
     def test_all_launchers_binary_resolvable(self):
         cases = [
-            ("oc --help", "opencode"),
             ("cc --help", "codex"),
             ("ca --help", "cursor-agent"),
             ("ag --help", "agy"),
@@ -742,13 +711,7 @@ class MockTmuxTests(unittest.TestCase):
         for invocation, _ in cases:
             with self.subTest(invocation=invocation):
                 self.log.unlink(missing_ok=True)
-                env = self.base_env
-                if invocation.startswith("occ") or invocation.startswith("cl "):
-                    pass
-                if "occ" in invocation:
-                    env = {**self.base_env, "OPENCODE_API_KEY": "test-key-123"}
-                    invocation = "occ --help"
-                self._script_run(f"'source bash_profile.sh; PWD=/tmp/proj {invocation}'", env=env)
+                self._script_run(f"'source bash_profile.sh; PWD=/tmp/proj {invocation}'", env=self.base_env)
                 log = self._log()
                 self.assertIn("TMUX_CALL:", log, invocation)
                 self.assertNotIn("MOCK_TMUX_ERROR", log, f"{invocation}: {log}")
@@ -756,34 +719,28 @@ class MockTmuxTests(unittest.TestCase):
     def test_bypass_cf_no_tmux(self):
         self.log.unlink(missing_ok=True)
         env = {**self.base_env, "CF_NO_TMUX": "1"}
-        proc = run_bash("source bash_profile.sh; oc --help", env=env)
+        proc = run_bash("source bash_profile.sh; ca --help", env=env)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("FAKE:opencode", proc.stdout)
+        self.assertIn("FAKE:cursor-agent", proc.stdout)
         self.assertEqual(self._log(), "")
 
     def test_bypass_tmux_env(self):
         self.log.unlink(missing_ok=True)
         env = {**self.base_env, "TMUX": "1"}
-        proc = run_bash("source bash_profile.sh; oc --help", env=env)
+        proc = run_bash("source bash_profile.sh; ca --help", env=env)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("FAKE:opencode", proc.stdout)
+        self.assertIn("FAKE:cursor-agent", proc.stdout)
         self.assertEqual(self._log(), "")
 
     def test_bypass_non_tty(self):
         self.log.unlink(missing_ok=True)
-        proc = run_bash("source bash_profile.sh; echo piped | oc --help", env=self.base_env)
+        proc = run_bash("source bash_profile.sh; echo piped | ca --help", env=self.base_env)
         self.assertEqual(self._log(), "")
 
-    def test_bypass_cl_occ_without_pty(self):
+    def test_bypass_cl_without_pty(self):
         self.log.unlink(missing_ok=True)
         proc = run_bash(
             "source bash_profile.sh; cl --help 2>&1 | head -n 1", env=self.base_env
-        )
-        self.assertEqual(self._log(), "")
-        self.log.unlink(missing_ok=True)
-        env = {**self.base_env, "OPENCODE_API_KEY": "test-key-123"}
-        proc = run_bash(
-            "source bash_profile.sh; occ --help 2>&1 | head -n 1", env=env
         )
         self.assertEqual(self._log(), "")
 
@@ -803,7 +760,7 @@ class MockTmuxTests(unittest.TestCase):
     def test_second_launch_gets_suffixed_name(self):
         self.log.unlink(missing_ok=True)
         env = {**self.base_env, "MOCK_TMUX_EXISTING_SESSIONS": "my-project"}
-        self._script_run("'source bash_profile.sh; PWD=/tmp/my.project oc --help'", env=env)
+        self._script_run("'source bash_profile.sh; PWD=/tmp/my.project ca --help'", env=env)
         log = self._log()
         self.assertIn("-s my-project-1", log)
         self.assertNotIn("-A", log)
@@ -811,7 +768,7 @@ class MockTmuxTests(unittest.TestCase):
     def test_third_launch_suffix_increments(self):
         self.log.unlink(missing_ok=True)
         env = {**self.base_env, "MOCK_TMUX_EXISTING_SESSIONS": "my-project my-project-1"}
-        self._script_run("'source bash_profile.sh; PWD=/tmp/my.project oc --help'", env=env)
+        self._script_run("'source bash_profile.sh; PWD=/tmp/my.project ca --help'", env=env)
         log = self._log()
         self.assertIn("-s my-project-2", log)
         self.assertNotIn("-A", log)
@@ -831,14 +788,6 @@ class MockTmuxTests(unittest.TestCase):
         self.log.unlink(missing_ok=True)
         env = {**self.base_env, "MOCK_TMUX_EXISTING_SESSIONS": "proj"}
         self._script_run("'source bash_profile.sh; PWD=/tmp/proj cl hello'", env=env)
-        log = self._log()
-        self.assertIn("-s proj-1", log)
-        self.assertNotIn("-A", log)
-
-    def test_occ_second_launch_suffixed(self):
-        self.log.unlink(missing_ok=True)
-        env = {**self.base_env, "OPENCODE_API_KEY": "test-key-123", "MOCK_TMUX_EXISTING_SESSIONS": "proj"}
-        self._script_run("'source bash_profile.sh; PWD=/tmp/proj occ --help'", env=env)
         log = self._log()
         self.assertIn("-s proj-1", log)
         self.assertNotIn("-A", log)

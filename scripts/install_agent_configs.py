@@ -125,15 +125,13 @@ def _read_regular_tree(source, label):
     return files
 
 
-def read_skills(source, *, normalize=False, aliases_only=False):
+def read_skills(source, *, normalize=False):
     if not source.is_dir():
         raise ValueError(f"missing skill source: {source}")
     files = {}
     for skill in sorted(source.glob("*/SKILL.md")):
         directory = skill.parent
         name = directory.name.replace("_", "-") if normalize else directory.name
-        if aliases_only and directory.name == name:
-            continue
         for relative, (content, mode) in _read_regular_tree(directory, "skill source").items():
             if relative == Path("SKILL.md") and name != directory.name:
                 text = content.decode()
@@ -220,12 +218,9 @@ def install(repo):
     claudes = dict.fromkeys((home / ".claude", input_path("CLAUDE_CONFIG_DIR", home / ".claude")))
     cursors = dict.fromkeys((home / ".cursor", home / ".config/cursor", xdg / "cursor",
                             input_path("CURSOR_CONFIG_DIR", home / ".cursor")))
-    opencodes = dict.fromkeys((home / ".config/opencode", xdg / "opencode",
-                               input_path("OPENCODE_CONFIG_DIR", xdg / "opencode")))
     qwens = dict.fromkeys((home / ".qwen", input_path("QWEN_HOME", home / ".qwen")))
     groks = dict.fromkeys((home / ".grok", input_path("GROK_HOME", home / ".grok")))
-    occ = input_path("OCC_CLAUDE_CONFIG_DIR", root / "occ-claude")
-    roots = [*codexes, *claudes, *cursors, *opencodes, *qwens, *groks, occ,
+    roots = [*codexes, *claudes, *cursors, *qwens, *groks,
              home / ".commandcode", home / ".gemini/config", home / ".gemini/antigravity-cli"]
     root_set = set(roots)
     forbidden_parents = root_set | directories
@@ -236,30 +231,24 @@ def install(repo):
         raise ValueError("agent configuration roots must be separate from one another and the Clusterfork install root")
 
     qwen = render_json("qwen", roster, dotenv, template("qwen.json"))
-    opencode = render_json("opencode", roster, dotenv, template("opencode.json"))
     grok = inject_toml(template("grok.toml"), render_toml("grok", roster, dotenv))
     tomllib.loads(grok)
     shared = read_skills(repo / "skills")
     normalized = read_skills(repo / "skills", normalize=True)
-    aliases = read_skills(repo / "skills", normalize=True, aliases_only=True)
     claude_skill_files = {**shared, **{Path(path): (data.encode(), 0o644)
                           for path, data in claude_plugin_files(roster, dotenv).items()}}
 
     reset(home, INSTRUCTIONS + " .mcp.json")
+    drops.add(root / "occ-claude")
     for directory in {home / ".agents", xdg / "agents", home / ".config/agents"}:
         reset(directory, INSTRUCTIONS + " .mcp.json agents commands hooks plugins rules skills")
 
-    for directory in (*claudes, occ):
+    for directory in claudes:
         reset(directory, INSTRUCTIONS + " settings.local.json mcp.json .mcp.json agents commands hooks "
               "memory memories plugins rules output-styles hooks.json")
         reset_projects(directory / "projects", "memory memories instructions")
         settings = json.loads(render_json("claude-settings", roster, dotenv, template("claude.json")))
-        if directory == occ:
-            settings["model"] = dotenv.get("OCC_MODEL", os.environ.get("OCC_MODEL", "")) or "deepseek-v4-pro"
-            links[directory / "skills"] = home / ".claude/skills"
-            reset(directory / "cache", "gateway-models.json")
-        else:
-            plan_tree(home, directory / "skills", claude_skill_files, files, directories, drops)
+        plan_tree(home, directory / "skills", claude_skill_files, files, directories, drops)
         write(directory / "settings.json", json_bytes(settings))
         state = home / ".claude.json" if directory == home / ".claude" else directory / ".claude.json"
         check_path(home, state, "file")
@@ -301,20 +290,6 @@ def install(repo):
         mixed(directory / "cli-config.json", json.loads(template("cursor-cli.json")), ("authInfo",))
         write(directory / "hooks.json", template("cursor-hooks.json"))
         write(directory / "mcp.json", render_json("cursor", roster, dotenv))
-
-    for directory in opencodes:
-        reset(directory, INSTRUCTIONS + " config.json opencode.jsonc tui.json tui.jsonc cli.jsonc "
-              "agents agent commands command plugins plugin modes tools tool memory memories mcp.json package.json "
-              "bun.lock bun.lockb package-lock.json")
-        write(directory / "opencode.json", opencode)
-        write(directory / "cli.json", json_bytes({}))
-        plan_tree(home, directory / "skills", aliases, files, directories, drops)
-    opencode_file = input_path("OPENCODE_CONFIG", xdg / "opencode/opencode.json")
-    if (opencode_file.suffix not in {".json", ".jsonc"} or opencode_file.name in {"auth.json", ".credentials.json"}
-            or any(opencode_file.is_relative_to(directory) for directory in roots if directory not in opencodes)
-            or (opencode_file in files and files[opencode_file] != (opencode.encode(), 0o600))):
-        raise ValueError("OPENCODE_CONFIG must name a JSON or JSONC file separate from other managed settings and credentials")
-    write(opencode_file, opencode)
 
     for directory in qwens:
         reset(directory, INSTRUCTIONS + " trust.json trustedFolders.json settings.local.json mcp.json hooks.json "
@@ -390,7 +365,7 @@ def install(repo):
     for path in sorted(files):
         check_path(home, path, "file")
     for path in sorted(links):
-        check_path(home, path, "drop" if path == occ / "skills" else "link")
+        check_path(home, path, "link")
 
     print("\n  Cleanup")
     for path in sorted(drops):

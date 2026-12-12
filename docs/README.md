@@ -15,13 +15,12 @@ Complete documentation before this prune: parent commit [`f5642f9103c77727752316
 - [Notifications](notifications.md) — Stop events, switches, tests, and trigger history
 - [Notification relay](notifications-relay.md) — devbox-to-host socket and user service
 - [Private ntfy](notifications-ntfy.md) — Tailnet phone service setup and troubleshooting
-- [OpenCode Go](opencode-go.md) — shipped `occ` profile, overrides, and model discovery
 - [Hex dictation](hex.md) — concise rewriting, conversation context, vocabulary, and optional microphone profile
 
 ## Development
 
 - [Conventions and validation](conventions.md) — repository ownership and local checks
-- [Scripts](scripts.md) — rotation, auth conversion, gateway probes, and hook trust
+- [Scripts](scripts.md) — rotation and hook trust
 - [Skills](skills.md) — installation, discovery, invocation, and skill catalog
 - [Dashboard](dashboard.md) — codeview commands, views, caches, and shipped tabs
 - [Codeview modules](codeview-modules.md) — drop-in API, frames, theme, and reload behavior
@@ -43,7 +42,7 @@ Dated records establish neither current health nor compatibility; recheck upstre
 - [Cadmus writing analytics, Nov 2026](archive/cadmus-writing-analytics-2026-11.md) — transcription evidence and limits of the Hex benchmark
 - [Hex rewrite effort, Nov 2026](archive/hex-rewrite-effort-2026-11.md) — DeepSeek Flash vs. Haiku latency and adaptive `low`-vs-`medium` prompt experiments
 - [Hex Mutter fast-paste, Dec 2026](archive/hex-mutter-fast-paste-2026-12.md) — deferred `wl-copy` + Mutter key-injection paste prototype (~110 ms saved) and A/B benchmark
-- [Retired integrations](archive/retired-integrations.md) — removed Aerolink and Pioneer gateways
+- [Retired integrations](archive/retired-integrations.md) — removed Aerolink, Pioneer, and OpenCode / OpenCode Go integrations
 
 Current topics describe implemented behavior, not a proposed specification.
 Keep each fact in one owning topic, each file under about 400 lines, and dated

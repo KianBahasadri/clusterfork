@@ -1,7 +1,7 @@
 # Auth Rotation
 
-The six `rotate-*` functions call `scripts/rotate_auth.py`. Claude and Cursor use
-credential copies, Codex, Grok and OpenCode use shared-store symlinks, and
+The five `rotate-*` functions call `scripts/rotate_auth.py`. Claude and Cursor use
+credential copies, Codex and Grok use shared-store symlinks, and
 Antigravity uses GNOME Keyring.
 
 | Command | Behavior |
@@ -30,7 +30,7 @@ unhooked: installer repair can reconnect the previous profile.
 
 ## Automatic account selection
 
-All six bare commands rank saved profiles using live quota and provider-specific
+All five bare commands rank saved profiles using live quota and provider-specific
 eligibility rules. `scripts/rotate_usage.py` holds the local model and quota policy.
 The current account participates and can remain selected when it is best; one
 saved profile is sufficient. Aliases with
@@ -73,7 +73,6 @@ idle. This does not reserve accounts against simultaneous launches.
 | `rotate-codex` | ChatGPT Codex usage and applicable model limits |
 | `rotate-cursor-cli` | Dashboard included quota for the configured Cursor model |
 | `rotate-grok` | Grok CLI billing credits |
-| `rotate-opencode` | OpenCode Go's per-key rolling, weekly and monthly usage |
 | `rotate-antigravity` | Code Assist quota groups, falling back to raw model buckets |
 
 Quota requests read each saved login directly without temporarily activating it,
@@ -85,11 +84,10 @@ independent accounts are probed concurrently via live HTTP with 15-second timeou
 Codex checks coverage separately for idle and busy accounts and also requires the
 snapshot age limit (currently 60 seconds); incomplete Codex windows
 trigger a live probe instead of establishing fresh capacity.
-OpenCode profiles need an `opencode-go` API key to establish Go capacity.
 
 Automatic selection excludes the personal profile `kian` and any alias sharing its
 account identity (`ROTATE_EXCLUDE_PROFILES`), reserving it for explicit offline
-choice. For the other five providers, unknown, rejected, stale, reset or depleted
+choice. For the other four providers, unknown, rejected, stale, reset or depleted
 readings are ineligible. If none qualifies with the required reserve, the command
 exits 1 and retains the current credentials/selection. Codex uses the local ladder
 above.
@@ -108,7 +106,6 @@ Each sends `hi` with detached stdin and a 120-second timeout:
 | Codex | `codex exec --skip-git-repo-check -m gpt-6-luna` |
 | Cursor | `cursor-agent -p` |
 | Grok | `grok -p` |
-| OpenCode | `opencode run` |
 | Antigravity | `agy --print` |
 
 Only Codex pins a small model; others use configured defaults. Unknown/duplicate
@@ -184,8 +181,7 @@ Shell modules resolve the shared implementation from `BASH_SOURCE`; installation
 migration is separate from selection. Empty/unset overrides use defaults:
 `ROTATE_CLAUDE_DIR`, `ROTATE_CODEX_CODEX_DIR`, `ROTATE_CODEX_AUTH_STORE_DIR`,
 `ROTATE_CURSOR_DIR`, `ROTATE_CURSOR_AUTH_STORE_DIR`, `ROTATE_GROK_DIR`,
-`ROTATE_GROK_AUTH_STORE_DIR`, `ROTATE_OPENCODE_DIR`,
-`ROTATE_OPENCODE_AUTH_STORE_DIR`, `ROTATE_ANTIGRAVITY_STATE_DIR`.
+`ROTATE_GROK_AUTH_STORE_DIR`, `ROTATE_ANTIGRAVITY_STATE_DIR`.
 Shared-store save chmods the store itself to `700`, never its parent.
 
 ## rotate-claude
@@ -224,7 +220,6 @@ rotate-cursor-cli --save NAME
 | --- | --- | --- |
 | `rotate-codex` | `~/.codex/auth.json` | `codex/` |
 | `rotate-grok` | `~/.grok/auth.json` | `grok/` |
-| `rotate-opencode` | `~/.local/share/opencode/auth.json` | `opencode/` |
 
 Each agent file links relatively to its store's `current`, which links to
 `auth.json.NAME`. Rotation changes only `current`. Save copies the active login,

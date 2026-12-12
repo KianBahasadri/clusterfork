@@ -35,11 +35,10 @@ Paths below are relative to the repository unless prefixed with `~`.
 | `systemd/clusterfork-codex-kickoff.{service,timer}` | `~/.config/clusterfork/systemd/`; activation is covered in [Auth Rotation](auth-rotation.md#scheduled-codex-kickoff) |
 | `scripts/{rotate_auth,rotate_usage,account_selection,account_sessions,account_usage}.py`, `scripts/codeview/` | Matching paths in `~/.config/clusterfork/scripts/` |
 | `tmux.conf` | `~/.tmux.conf` |
-| `agents/opencode.json` | `~/.config/opencode/opencode.json` |
 | `agents/qwen.json` | `~/.qwen/settings.json` |
 | `agents/grok.toml` | `~/.grok/config.toml` |
 | `agents/claude.json` | `~/.claude/settings.json` |
-| `agents/mcp-servers.json` | `~/.cursor/mcp.json`, `~/.commandcode/mcp.json`, `~/.gemini/config/mcp_config.json`, the MCP sections of OpenCode, Qwen, Grok, and Codex settings, and the enabled MCP list and disabled plugins for Claude and `occ` |
+| `agents/mcp-servers.json` | `~/.cursor/mcp.json`, `~/.commandcode/mcp.json`, `~/.gemini/config/mcp_config.json`, the MCP sections of Qwen, Grok, and Codex settings, and the enabled MCP list and disabled plugins for Claude |
 | `agents/antigravity.json` | `~/.gemini/antigravity-cli/settings.json` |
 | `agents/antigravity-hooks.json` | `~/.gemini/config/hooks.json` |
 | `agents/cursor-hooks.json` | `~/.cursor/hooks.json` |
@@ -60,8 +59,7 @@ Paths below are relative to the repository unless prefixed with `~`.
 
 The installer also installs the shared skills and compatibility aliases;
 [Skills](skills.md#installation-and-discovery) owns their destinations and names.
-It does not install all of `scripts/`: the auth converter and gateway probes run
-from the checkout. Copied `bin/` and codeview trees have Python bytecode caches
+It does not install all of `scripts/`: copied `bin/` and codeview trees have Python bytecode caches
 removed.
 
 ## Replacement and preservation
@@ -75,10 +73,9 @@ instruction text. Keep intentional project instructions in the repository.
 
 | Agent | Additional user-level paths reset |
 | --- | --- |
-| Claude and `occ` | Global `CLAUDE.md` and overrides, `settings.local.json`, alternate MCP files, rules, agents, commands, hooks, output styles, plugins, and memory including `projects/*/memory/`. The installer gives `occ` separate settings and MCP, links its skills to `~/.claude/skills`, and resets its generated gateway model cache. |
+| Claude | Global `CLAUDE.md` and overrides, `settings.local.json`, alternate MCP files, rules, agents, commands, hooks, output styles, plugins, and memory including `projects/*/memory/`. |
 | Codex | Global `AGENTS.md` and `AGENTS.override.md`, rules, hooks, alternate `*.config.toml` and `config.*.toml` profiles, plugin and marketplace installs, memory files and the memory database. Hook trust is generated from the shipped hooks. |
 | Cursor CLI | User rules, commands, agents, skills, plugins, alternate CLI/MCP configuration, saved trust state, and project memory under `projects/`. |
-| OpenCode | Alternative `opencode.jsonc`, `config.json`, and legacy TUI settings. User agents, commands, modes, tools, plugins, and their installation manifests are reset. The per-user `cli.json` returns to defaults. |
 | Qwen | Global instructions, `trustedFolders.json`, local settings, workflows, extensions, agents, commands, hooks, and memory. |
 | Grok | Global instructions and memory, `trusted_folders.toml`, hook directories and `hooks-paths`, user agents, commands, rules, and installed plugin and marketplace state. |
 | Antigravity CLI | Settings and customizations in `~/.gemini/`, including `trustedWorkspaces`, extra projects and permission overrides in `config/projects/` (`default-cli-project.json` resets to a clean baseline so `--continue` can resume), discovery manifests, shared skills, rules, non-allowlisted plugins (only the six official Google Workspace plugins in `config/plugins/` and their entries in `config/config.json` are preserved), and global knowledge. |
@@ -86,9 +83,8 @@ instruction text. Keep intentional project instructions in the repository.
 | Shared discovery | Home-level `AGENTS.md`, `CLAUDE.md`, related global instruction names and `.mcp.json`. Global rules, skills, commands, and plugins in `~/.agents/` and XDG `agents/` are reset so compatibility discovery uses the installed baseline. |
 
 The installer also normalizes paths selected by `CODEX_HOME`,
-`CLAUDE_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `XDG_CONFIG_HOME` (Cursor and
-OpenCode), `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `QWEN_HOME`, `GROK_HOME`,
-and `OCC_CLAUDE_CONFIG_DIR`. Set these at installation when you use alternate
+`CLAUDE_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `XDG_CONFIG_HOME` (Cursor),
+`QWEN_HOME`, and `GROK_HOME`. Set these at installation when you use alternate
 roots. Paths must resolve under `HOME` through real directories. The installer
 rejects overlapping or unwritable managed paths and symlinked file destinations.
 It removes symlinks at retired paths without following their targets. A

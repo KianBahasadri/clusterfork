@@ -34,13 +34,11 @@ def credentials(provider, name):
         return {"claudeAiOauth": {"accessToken": access}}
     if provider == "grok":
         return {"grok": {"key": access, "email": name}}
-    if provider == "opencode":
-        return {"opencode-go": {"type": "api", "key": access}}
     return {"token": {"access_token": access}}
 
 
 class QuotaRotationTests(unittest.TestCase):
-    PROVIDERS = ("claude", "codex", "cursor", "grok", "opencode", "antigravity")
+    PROVIDERS = ("claude", "codex", "cursor", "grok", "antigravity")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -53,7 +51,6 @@ class QuotaRotationTests(unittest.TestCase):
             ("codex", "ROTATE_CODEX_CODEX_DIR", "ROTATE_CODEX_AUTH_STORE_DIR"),
             ("cursor", "ROTATE_CURSOR_DIR", "ROTATE_CURSOR_AUTH_STORE_DIR"),
             ("grok", "ROTATE_GROK_DIR", "ROTATE_GROK_AUTH_STORE_DIR"),
-            ("opencode", "ROTATE_OPENCODE_DIR", "ROTATE_OPENCODE_AUTH_STORE_DIR"),
         ):
             env[agent], env[store] = str(self.root / provider / "agent"), str(self.root / provider / "store")
         keyring = self.keyring
@@ -682,18 +679,6 @@ class ProviderQuotaTests(unittest.TestCase):
             snapshot, selected = self.read("grok", {"config": config})
             self.assertEqual(selected.remaining_percent, 90)
             self.assertEqual(snapshot.windows[0].resets_at, NOW + 10000)
-
-    def test_opencode_requires_all_three_go_windows(self):
-        payload = {"usage": {name: {"status": "ok", "percent": used, "resetsAt": NOW + 10000}
-                             for name, used in (("rolling", 10), ("weekly", 20), ("monthly", 35))}}
-        snapshot, selected = self.read("opencode", payload)
-        self.assertEqual(len(snapshot.windows), 3)
-        self.assertEqual(selected.remaining_percent, 65)
-        del payload["usage"]["monthly"]
-        with patch.object(account_usage, "request_json", return_value=payload):
-            snapshot, error = rotate_usage.measure("opencode", credentials("opencode", "fixture"), "a", "")
-        self.assertIsNone(snapshot)
-        self.assertIn("invalid", error)
 
     def test_antigravity_preserves_every_bucket_without_averaging_exhaustion_away(self):
         responses = [{"cloudaicompanionProject": "fixture"}, {"groups": [{"buckets": [

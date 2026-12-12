@@ -21,8 +21,6 @@ CODEX_AUTH_STORE_DIR="$SHARED_AUTH_ROOT/codex"
 CURSOR_AUTH_STORE_DIR="${ROTATE_CURSOR_AUTH_STORE_DIR:-$SHARED_AUTH_ROOT/cursor}"
 GROK_AUTH_DIR="$HOME/.grok"
 GROK_AUTH_STORE_DIR="$SHARED_AUTH_ROOT/grok"
-OPENCODE_AUTH_DIR="$HOME/.local/share/opencode"
-OPENCODE_AUTH_STORE_DIR="$SHARED_AUTH_ROOT/opencode"
 BASHRC="$HOME/.bashrc"
 
 # Replace a leading $HOME with ~ for shorter display paths.
@@ -297,7 +295,6 @@ else
 fi
 
 apply_shared_auth "Grok" "grok auth" "$GROK_AUTH_DIR" "$GROK_AUTH_STORE_DIR"
-apply_shared_auth "OpenCode" "opencode auth" "$OPENCODE_AUTH_DIR" "$OPENCODE_AUTH_STORE_DIR"
 
 # Activate only after the helper, dependencies and auth links are installed.
 # A disposable HOME must never change the real user's systemd configuration.
@@ -341,8 +338,6 @@ printf '    %-5s %-18s %s\n' cl "claude" "--dangerously-skip-permissions --effor
 printf '    %-5s %-18s %s\n' cmd "cmd" "--trust --resume --yolo (explicit yolo flags skip --resume)"
 printf '    %-5s %-18s %s\n' cc "codex resume" "--yolo"
 printf '    %-5s %-18s %s\n' ca "cursor-agent" "--yolo"
-printf '    %-5s %-18s %s\n' oc "opencode" ""
-printf '    %-5s %-18s %s\n' occ "claude (Go)" "--dangerously-skip-permissions --effort \$OCC_EFFORT (max)"
 printf '    %-5s %-18s %s\n' ag "agy" "--dangerously-skip-permissions; trusts \$PWD and adds --continue when bare"
 printf '    %-5s %-18s %s\n' gk "grok" ""
 printf '    %-5s %-18s %s\n' chrome "prime-run google-chrome" "--ozone-platform=x11 --remote-debugging-port=9222 (background)"

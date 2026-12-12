@@ -128,8 +128,6 @@ def summarize_fn(body: str) -> str:
     m = re.search(r"_cl_cmd=\(([^)]+)\)", body)
     if m:
         return collapse(m.group(1))
-    if "OPENCODE_GO_BASE_URL" in body or "opencode.ai/zen/go" in body:
-        return "claude via OpenCode Go"
     hits = re.findall(r"_cf_tmux\s+(.+?)(?:\s+\"\$@\"|;|\n|$)", body)
     if hits:
         picked = next((h for h in hits if "--resume" in h or "--yolo" in h),

@@ -17,13 +17,12 @@ from pathlib import Path
 
 
 EXPAND_AGENTS = {"cursor", "command-code", "antigravity"}
-TEMPLATE_AGENTS = {"opencode", "qwen", "grok", "codex", "claude-settings"}
+TEMPLATE_AGENTS = {"qwen", "grok", "codex", "claude-settings"}
 PRIVATE_AGENTS = EXPAND_AGENTS
 AGENTS = (
     "cursor",
     "command-code",
     "antigravity",
-    "opencode",
     "qwen",
     "grok",
     "codex",
@@ -144,8 +143,6 @@ def _present(values: dict[str, str], env_name: str) -> bool:
 
 
 def _reference(agent: str, env_name: str) -> str:
-    if agent == "opencode":
-        return "{env:" + env_name + "}"
     if agent == "codex":
         return env_name
     return "${" + env_name + "}"
@@ -187,9 +184,7 @@ def _headers(agent: str, server: dict, values: dict[str, str]) -> list[tuple[str
     return items
 
 
-def _stdio(server: dict, *, command_list: bool = False) -> dict:
-    if command_list:
-        return {"command": [server["command"], *server["args"]]}
+def _stdio(server: dict) -> dict:
     return {"command": server["command"], "args": server["args"]}
 
 
@@ -217,14 +212,6 @@ def _json_entry(agent: str, server: dict, values: dict[str, str]) -> dict:
         entry = _with_headers(entry, headers)
         if not server["enabled"]:
             entry["disabled"] = True
-        return entry
-    if agent == "opencode":
-        if remote:
-            entry = {"type": "remote", "url": server["url"]}
-        else:
-            entry = {"type": "local", **_stdio(server, command_list=True)}
-        entry = _with_headers(entry, headers)
-        entry["enabled"] = server["enabled"]
         return entry
     if agent == "qwen":
         entry = {"httpUrl": server["url"]} if remote else _stdio(server)
@@ -369,11 +356,7 @@ def render_json(agent: str, roster: list[dict], values: dict[str, str], template
         _fail(f"template is not valid JSON: {exc}")
     if not isinstance(data, dict):
         _fail("template must be a JSON object")
-    if agent == "opencode":
-        data["mcp"] = {
-            server["name"]: _json_entry(agent, server, values) for server in roster
-        }
-    elif agent == "qwen":
+    if agent == "qwen":
         data["mcp"] = {"excluded": [server["name"] for server in roster if not server["enabled"]]}
         data["mcpServers"] = {
             server["name"]: _json_entry(agent, server, values) for server in roster
