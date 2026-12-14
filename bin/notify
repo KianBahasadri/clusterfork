@@ -486,11 +486,21 @@ notify_play_bell() {
 }
 
 notify_speak_alert() {
-  local dir="$1" text="$2"
+  local dir="$1" text="$2" bell_pid=""
+  local -i i
   if [[ "${NOTIFY_TURN_BELL:-0}" == 1 ]]; then
-    notify_play_bell "$dir" || true
+    notify_play_bell "$dir" &
+    bell_pid="$!"
+    # Overlap the quiet tail of bell.mp3 (~2.05s trimmed) so speech starts ~1s sooner.
+    for ((i = 0; i < 10; i++)); do
+      kill -0 "$bell_pid" 2>/dev/null || break
+      sleep 0.1
+    done
   fi
   notify_speak "$text"
+  if [[ -n "$bell_pid" ]]; then
+    wait "$bell_pid" 2>/dev/null || true
+  fi
 }
 
 notify_relay() {
