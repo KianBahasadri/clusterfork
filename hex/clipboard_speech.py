@@ -410,6 +410,7 @@ class ClipboardSpeech:
                 if self._stream_gen != gen:
                     return
                 self._text = text
+            started_at = time.monotonic()
             print(f"Clipboard speech started ({voice}, {len(text)} chars).", flush=True)
             connection = http.client.HTTPSConnection(GEMINI_HOST, 443, timeout=STREAM_TIMEOUT_SECONDS)
             with self._lock:
@@ -427,6 +428,7 @@ class ClipboardSpeech:
             if response.status != 200:
                 raise RuntimeError(f"Gemini TTS returned HTTP {response.status}")
             started_playback = False
+            chunk_count = 0
             while not cancel.is_set():
                 raw_line = response.readline()
                 if not raw_line:
@@ -445,11 +447,22 @@ class ClipboardSpeech:
                         return
                     for pcm in chunks:
                         self._pcm.extend(pcm)
+                    chunk_count += len(chunks)
                     self._data_ready.notify_all()
                 if not started_playback:
                     started_playback = True
+                    ttfa_ms = round((time.monotonic() - started_at) * 1000)
+                    print(f"Clipboard speech first audio chunk in {ttfa_ms}ms.", flush=True)
                     self.play_from(0.0)
-            if not started_playback and not cancel.is_set():
+            if started_playback and not cancel.is_set():
+                total_ms = round((time.monotonic() - started_at) * 1000)
+                with self._lock:
+                    audio_s = self._duration_locked()
+                print(
+                    f"Clipboard speech stream finished ({chunk_count} chunks, {audio_s:.1f}s audio in {total_ms}ms).",
+                    flush=True,
+                )
+            elif not started_playback and not cancel.is_set():
                 self._notify("Clipboard speech", "Gemini TTS returned no audio.")
         except Exception as error:
             if not cancel.is_set():
