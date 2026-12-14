@@ -312,8 +312,26 @@ def submit_typing(playback, stopping, text, destination, *, restore):
         notify("Hex typing", "Could not replay the text. Check the Hex service journal.")
 
 
+def _is_headphone_sink(inspect_output):
+    for line in inspect_output.splitlines():
+        key, sep, raw_value = line.lstrip(" *").partition("=")
+        if not sep:
+            continue
+        key = key.strip().casefold()
+        value = raw_value.strip().strip('"').casefold()
+        if key == "device.api" and value.startswith("bluez"):
+            return True
+        if key == "node.name" and value.startswith("bluez_output."):
+            return True
+        if key in {"device.form-factor", "device.icon-name", "device.profile.name"} and (
+            "headphone" in value or "headset" in value
+        ):
+            return True
+    return False
+
+
 class _AudioMute:
-    """Mute the default PipeWire sink in parallel with capture startup and restore cleanly."""
+    """Mute the default PipeWire speaker sink in parallel with capture startup and restore cleanly."""
 
     def __init__(self):
         global _audio_mute_gen
@@ -330,6 +348,12 @@ class _AudioMute:
     def _mute(self):
         global _audio_muted_by_us
         try:
+            inspected = subprocess.run(
+                ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
+                capture_output=True, text=True, timeout=WPCTL_TIMEOUT_SECONDS,
+            )
+            if inspected.returncode == 0 and _is_headphone_sink(inspected.stdout):
+                return
             result = subprocess.run(
                 ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
                 capture_output=True, text=True, timeout=WPCTL_TIMEOUT_SECONDS,

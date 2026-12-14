@@ -882,11 +882,19 @@ class AudioMuteTests(unittest.TestCase):
         shortcut._audio_muted_by_us = False
         self.addCleanup(setattr, shortcut, "_audio_muted_by_us", False)
 
+    SPEAKER_INSPECT = (
+        '    device.api = "alsa"\n'
+        '    device.form-factor = "internal"\n'
+        '  * node.name = "alsa_output.pci-0000_00_1f.3.analog-stereo"\n'
+    )
+
     def test_mutes_unmuted_sink_and_restores_once(self):
         calls = []
 
         def fake_run(cmd, **_kwargs):
             calls.append(cmd)
+            if cmd[:2] == ["wpctl", "inspect"]:
+                return CompletedProcess(cmd, 0, stdout=self.SPEAKER_INSPECT, stderr="")
             if cmd[:2] == ["wpctl", "get-volume"]:
                 return CompletedProcess(cmd, 0, stdout="Volume: 0.58\n", stderr="")
             return CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -899,16 +907,41 @@ class AudioMuteTests(unittest.TestCase):
             mute.restore()
 
         self.assertEqual(calls, [
+            ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
             ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
             ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
             ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
         ])
+
+    def test_bluetooth_and_headphone_sinks_are_left_unmuted(self):
+        samples = (
+            '    device.api = "bluez5"\n  * node.name = "bluez_output.41_42_63_B3_38_E9.1"\n',
+            '    device.api = "alsa"\n    device.form-factor = "headset"\n',
+            '    device.api = "alsa"\n    device.icon-name = "audio-headphones-usb"\n',
+        )
+        for inspect_out in samples:
+            with self.subTest(inspect_out=inspect_out):
+                calls = []
+
+                def fake_run(cmd, **_kwargs):
+                    calls.append(cmd)
+                    return CompletedProcess(cmd, 0, stdout=inspect_out, stderr="")
+
+                with patch.object(shortcut.subprocess, "run", side_effect=fake_run):
+                    mute = shortcut.start_audio_mute()
+                    mute._thread.join(timeout=2)
+                    mute.restore()
+
+                self.assertEqual(calls, [["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"]])
+                self.assertFalse(shortcut._audio_muted_by_us)
 
     def test_already_muted_sink_is_left_alone(self):
         calls = []
 
         def fake_run(cmd, **_kwargs):
             calls.append(cmd)
+            if cmd[:2] == ["wpctl", "inspect"]:
+                return CompletedProcess(cmd, 0, stdout=self.SPEAKER_INSPECT, stderr="")
             return CompletedProcess(cmd, 0, stdout="Volume: 0.58 [MUTED]\n", stderr="")
 
         with patch.object(shortcut.subprocess, "run", side_effect=fake_run):
@@ -916,7 +949,10 @@ class AudioMuteTests(unittest.TestCase):
             mute._thread.join(timeout=2)
             mute.restore()
 
-        self.assertEqual(calls, [["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]])
+        self.assertEqual(calls, [
+            ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+        ])
 
     def test_restore_before_mute_completes_prevents_stray_mute(self):
         entered = Event()
@@ -925,6 +961,8 @@ class AudioMuteTests(unittest.TestCase):
 
         def fake_run(cmd, **_kwargs):
             calls.append(cmd)
+            if cmd[:2] == ["wpctl", "inspect"]:
+                return CompletedProcess(cmd, 0, stdout=self.SPEAKER_INSPECT, stderr="")
             if cmd[:2] == ["wpctl", "get-volume"]:
                 entered.set()
                 release_probe.wait(timeout=2)
@@ -938,7 +976,10 @@ class AudioMuteTests(unittest.TestCase):
             release_probe.set()
             mute._thread.join(timeout=2)
 
-        self.assertEqual(calls, [["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]])
+        self.assertEqual(calls, [
+            ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+        ])
 
     def test_back_to_back_capture_supersedes_delayed_unmute(self):
         calls = []
@@ -946,6 +987,8 @@ class AudioMuteTests(unittest.TestCase):
 
         def fake_run(cmd, **_kwargs):
             calls.append(cmd)
+            if cmd[:2] == ["wpctl", "inspect"]:
+                return CompletedProcess(cmd, 0, stdout=self.SPEAKER_INSPECT, stderr="")
             if cmd[:2] == ["wpctl", "get-volume"]:
                 return CompletedProcess(cmd, 0, stdout="Volume: 0.58\n", stderr="")
             return CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -964,6 +1007,7 @@ class AudioMuteTests(unittest.TestCase):
             second.restore()
 
         self.assertEqual(calls, [
+            ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
             ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
             ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
             ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
