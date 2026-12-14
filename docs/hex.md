@@ -453,9 +453,10 @@ Names belong in vocabulary. Fixed substitutions and deletions belong in
 replacements; this integration does not add any.
 
 The separate vocabulary worker polls saved History once per second, after Hex
-has delivered the text. It invokes headless Antigravity (`agy --print`,
-`gemini-4-hydrogen-low`, effort `low`, 45-second deadline) cleanly in the
-background. A new name must appear in both the current original and
+has delivered the text. It calls Google AI Studio HTTPS
+(`gemini-3.5-flash-lite`, `thinkingLevel: "low"`, 25-second deadline, reading
+`GEMINI_API_KEY` from the environment or `~/.config/clusterfork/.env`) cleanly
+in the background. A new name must appear in both the current original and
 rewritten text and in an earlier, separate original dictation. Repeating a
 word within one message does not qualify. Only high-confidence uncommon, custom,
 or easily-misheard proper names and technical terms qualify (everyday English

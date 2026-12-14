@@ -674,22 +674,49 @@ class MockTmuxTests(unittest.TestCase):
         self.assertIn(f'{{"trustedWorkspaces": ["{REPO_ROOT}"]}}', log)
         self.assertNotIn("--continue", log)
 
-    def test_ag_bare_resumes_last_directory_session(self):
+    def test_ag_bare_resumes_only_exact_directory_session(self):
         target = self.tmp_path / "proj"
+        other = self.tmp_path / "other"
         target.mkdir()
+        other.mkdir()
+        ag_root = self.tmp_path / ".gemini/antigravity-cli"
+        (ag_root / "cache").mkdir(parents=True, exist_ok=True)
+        (ag_root / "brain" / "conv-other").mkdir(parents=True, exist_ok=True)
+        (ag_root / "cache/last_conversations.json").write_text(
+            json.dumps({str(other): "conv-other"})
+        )
+        # Directory without a saved conversation starts fresh (never falls back to another dir's chat).
         self.log.unlink(missing_ok=True)
         self._script_run(f"'source bash_profile.sh; cd {target} && ag'")
         log = self._log()
         self.assertIn(
-            f'agy --dangerously-skip-permissions --settings {{"trustedWorkspaces": ["{target}"]}} --continue',
+            f'agy --dangerously-skip-permissions --settings {{"trustedWorkspaces": ["{target}"]}}',
             log,
         )
+        self.assertNotIn("--continue", log)
+        self.assertNotIn("--resume", log)
+
+        # Directory with an existing saved conversation resumes that exact ID.
+        (ag_root / "brain" / "conv-proj").mkdir(parents=True, exist_ok=True)
+        (ag_root / "cache/last_conversations.json").write_text(
+            json.dumps({str(other): "conv-other", str(target): "conv-proj"})
+        )
+        self.log.unlink(missing_ok=True)
+        self._script_run(f"'source bash_profile.sh; cd {target} && ag'")
+        log = self._log()
+        self.assertIn(
+            f'agy --dangerously-skip-permissions --settings {{"trustedWorkspaces": ["{target}"]}} --resume conv-proj',
+            log,
+        )
+
+        # Explicit arguments never resume.
         self.log.unlink(missing_ok=True)
         self._script_run(f"'source bash_profile.sh; cd {target} && ag models'")
         log = self._log()
         self.assertIn("agy --dangerously-skip-permissions --settings", log)
         self.assertIn("models", log)
         self.assertNotIn("--continue", log)
+        self.assertNotIn("--resume", log)
 
     def test_tmux_failure_propagates(self):
         self.log.unlink(missing_ok=True)

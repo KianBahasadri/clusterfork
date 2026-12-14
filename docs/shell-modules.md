@@ -10,7 +10,7 @@
 | `cmd` | Resolved binary with `--trust --resume --yolo`. Supplying `--yolo` or `--dangerously-skip-permissions` drops the default resume and permission flags |
 | `cc` | Run `rotate-codex`, share saved local history, then `codex resume --yolo` with shared statusline; a failed preparation stops launch |
 | `ca` | `cursor-agent --yolo` |
-| `ag` | `agy --dangerously-skip-permissions` with the current directory trusted for this session; adds `--continue` (scoped by Antigravity CLI to `$PWD`) when called with no arguments |
+| `ag` | `agy --dangerously-skip-permissions` with the current directory trusted for this session; when called with no arguments, resumes only the saved conversation mapped to `$PWD` in `~/.gemini/antigravity-cli/cache/last_conversations.json` (if its brain directory exists) and otherwise starts fresh |
 | `gk` | Resolved Grok CLI; [config](agent-configs.md#grok) controls approvals |
 
 All use `_cf_tmux` and forward arguments. `cc --profile NAME` (also

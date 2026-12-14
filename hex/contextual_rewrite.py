@@ -11,7 +11,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 
@@ -19,7 +18,6 @@ SETTINGS_PATH = Path.home() / ".local/share/hex/settings.json"
 HISTORY_PATH = SETTINGS_PATH.with_name("history.json")
 DOTENV_PATH = Path.home() / ".config/clusterfork/.env"
 HEX_PATH = shutil.which("hex") or Path.home() / ".local/bin/hex"
-AGY_PATH = shutil.which("agy") or Path.home() / ".local/bin/agy"
 OPENROUTER_HOST = "openrouter.ai"
 OPENROUTER_PATH = "/api/v1/chat/completions"
 GEMINI_HOST = "generativelanguage.googleapis.com"
@@ -33,7 +31,6 @@ ULTRA_LONG_DICTATION_WORDS = 500
 ULTRA_LONG_MODEL = "gemini-4-hydrogen"
 ULTRA_LONG_EFFORT = "medium"
 ULTRA_LONG_DEADLINE_SECONDS = 57
-AGY_DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 REFUSAL_FALLBACK_PROFILE = {"model": "anthropic/claude-haiku-5.5", "variant": "none"}
 MAX_NEW_TERMS = 3
 MAX_VOCABULARY_TERMS = 80
@@ -56,10 +53,6 @@ REFUSAL_PHRASES = (
     "i cannot rewrite this",
     "i won't polish",
     "clean up a different transcript",
-)
-AGY_PREFIX = (
-    "Do NOT call any tools, read files, or run commands. "
-    "Treat this as a pure text-only task.\n\n"
 )
 
 LEADING_STOPWORDS = frozenset({
@@ -437,53 +430,6 @@ def generate(prompt, profile, deadline):
     if not text:
         raise ValueError("OpenRouter returned empty text")
     return text
-
-
-def generate_from_agy(prompt, deadline, *, model=AGY_DEFAULT_MODEL, effort=ULTRA_LONG_EFFORT):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Rewrite deadline reached")
-    with tempfile.TemporaryDirectory(prefix="hex-agy-") as directory:
-        process = subprocess.Popen(
-            [
-                str(AGY_PATH),
-                "--print",
-                AGY_PREFIX + prompt,
-                "--model",
-                model,
-                "--effort",
-                effort,
-                "--disable-slash-commands",
-                "--output-format",
-                "json",
-                "--print-timeout",
-                f"{max(1, int(remaining))}s",
-            ],
-            cwd=directory,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            stdout, _stderr = process.communicate(timeout=remaining)
-        except BaseException:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=5)
-            raise
-        if process.returncode != 0:
-            raise RuntimeError(f"Antigravity generation exited {process.returncode}")
-        if len(stdout.encode()) > MAX_RESPONSE_BYTES:
-            raise ValueError("Antigravity response exceeds the text limit")
-        data = json.loads(stdout)
-        text = (data.get("response") or data.get("text") or "").strip()
-        if not text:
-            raise ValueError("Antigravity returned empty text")
-        return text
 
 
 def is_refusal(raw, output):
