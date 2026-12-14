@@ -76,7 +76,12 @@ with recording startup (when not already muted and not a Bluetooth or
 headphone/headset sink) and unmutes after Hex's post-release tail (or
 immediately on cancel, error, or shutdown), and saves in-progress dictations via
 `hex dictation stop` on service shutdown or unexpected error rather than
-cancelling them.
+cancelling them. **Press numpad `8`** (`speak-clipboard`, `KP_Up` / `KP_8`,
+working with Num Lock on or off) to stream the current Wayland clipboard text
+aloud via Google AI Studio `gemini-3.8-flash-lite-tts` (`hex/clipboard_speech.py`,
+rotating randomly among the 6 core voices `Puck`, `Charon`, `Kore`, `Fenrir`,
+`Aoede`, `Zephyr` into `pw-cat` at 24 kHz s16le mono); press numpad `8` again
+to stop playback immediately.
 
 The tabs share one draft. Press numpad `9` or double-tap numpad `/` while the
 dialog is open to select the corresponding tab in the same window. In the

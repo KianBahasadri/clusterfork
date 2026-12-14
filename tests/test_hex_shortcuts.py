@@ -48,12 +48,14 @@ class ShortcutTests(unittest.TestCase):
                 self.assertEqual(bindings[shortcut.SHORTCUT]["preferred_trigger"].unpack(), "KP_Divide")
                 self.assertEqual(bindings[shortcut.PASTE_SHORTCUT]["preferred_trigger"].unpack(), "KP_Subtract")
                 self.assertEqual(bindings[shortcut.TERMINAL_PASTE_SHORTCUT]["preferred_trigger"].unpack(), "KP_Multiply")
+                self.assertEqual(bindings[shortcut.SPEAK_CLIPBOARD_SHORTCUT]["preferred_trigger"].unpack(), "KP_Up")
                 self.assertIn("Hold to dictate", bindings[shortcut.SHORTCUT]["description"].unpack())
             result = {"session_handle": "/fixture/session"} if method == "CreateSession" else {
                 "shortcuts": [(shortcut.SHORTCUT, {"trigger_description": "KP_Divide"}),
                               (shortcut.TYPING_SHORTCUT, {"trigger_description": "KP_Page_Up or KP_9"}),
                               (shortcut.PASTE_SHORTCUT, {"trigger_description": "KP_Subtract"}),
-                              (shortcut.TERMINAL_PASTE_SHORTCUT, {"trigger_description": "KP_Multiply"})]}
+                              (shortcut.TERMINAL_PASTE_SHORTCUT, {"trigger_description": "KP_Multiply"}),
+                              (shortcut.SPEAK_CLIPBOARD_SHORTCUT, {"trigger_description": "KP_Up or KP_8"})]}
             self.handlers[path](None, None, None, None, None, variant(None, (0, result)))
 
         def schedule(_delay, callback):
@@ -395,6 +397,16 @@ class ShortcutTests(unittest.TestCase):
                 self.emit("Deactivated", 1600, name=shortcut.TYPING_SHORTCUT)
             cancel.assert_called_once()
             self.assertFalse(self.timers)
+            self.assertFalse(self.calls(shortcut.capture))
+        self.run_shortcuts(scenario)
+
+    def test_num8_toggles_clipboard_speech_on_press_only(self):
+        def scenario():
+            with patch.object(shortcut.ClipboardSpeech, "toggle") as toggle:
+                self.emit("Activated", 1000, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
+                self.emit("Deactivated", 1080, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
+                self.emit("Activated", 1500, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
+            self.assertEqual(toggle.call_count, 2)
             self.assertFalse(self.calls(shortcut.capture))
         self.run_shortcuts(scenario)
 

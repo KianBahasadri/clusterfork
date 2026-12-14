@@ -1,0 +1,200 @@
+import base64
+import io
+import json
+from pathlib import Path
+from subprocess import CompletedProcess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hex"))
+
+import clipboard_speech as speech
+
+
+class ClipboardSpeechTests(unittest.TestCase):
+    def test_choose_voice_rotates_within_core_six_without_repeating_previous(self):
+        for prev in speech.VOICES:
+            for _ in range(15):
+                picked = speech.choose_voice(prev)
+                self.assertIn(picked, speech.VOICES)
+                self.assertNotEqual(picked, prev)
+
+    def test_build_payload_requests_audio_and_prebuilt_voice(self):
+        payload = speech.build_payload("Hello world.", "Charon")
+        self.assertEqual(payload["contents"], [{"role": "user", "parts": [{"text": "Hello world."}]}])
+        self.assertEqual(payload["generationConfig"]["responseModalities"], ["AUDIO"])
+        self.assertEqual(
+            payload["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
+            "Charon",
+        )
+
+    def test_extract_pcm_chunks_decodes_inline_audio_parts(self):
+        pcm1 = b"\x01\x02\x03\x04"
+        pcm2 = b"\x05\x06"
+        event = json.dumps({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(pcm1).decode()}},
+                        {"inline_data": {"mime_type": "audio/pcm;rate=24000", "data": base64.b64encode(pcm2).decode()}},
+                    ]
+                }
+            }]
+        })
+        self.assertEqual(speech.extract_pcm_chunks(event), [pcm1, pcm2])
+
+    def test_gemini_api_key_reads_env_and_dotenv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dotenv = Path(tmp) / ".env"
+            dotenv.write_text('export GEMINI_API_KEY="AIza-tts-file" # comment\n', encoding="utf-8")
+            with (
+                patch.object(speech, "DOTENV_PATH", dotenv),
+                patch.dict(speech.os.environ, {}, clear=True),
+            ):
+                self.assertEqual(speech.gemini_api_key(), "AIza-tts-file")
+            with (
+                patch.object(speech, "DOTENV_PATH", dotenv),
+                patch.dict(speech.os.environ, {"GEMINI_API_KEY": " AIza-tts-env "}, clear=True),
+            ):
+                self.assertEqual(speech.gemini_api_key(), "AIza-tts-env")
+
+    def test_toggle_streams_sse_pcm_to_player_and_second_toggle_stops(self):
+        pcm = b"\x00\x01" * 16
+        sse_lines = [
+            ("data: " + json.dumps({
+                "candidates": [{"content": {"parts": [{"inlineData": {"data": base64.b64encode(pcm).decode()}}]}}]
+            }) + "\n").encode("utf-8"),
+            b"\n",
+            b"data: [DONE]\n",
+            b"",
+        ]
+
+        class FakeResponse:
+            status = 200
+
+            def __init__(self):
+                self._iter = iter(sse_lines)
+
+            def readline(self):
+                return next(self._iter, b"")
+
+        class FakeConnection:
+            def __init__(self):
+                self.requests = []
+                self.closed = False
+
+            def request(self, method, path, body=None, headers=None):
+                self.requests.append((method, path, body, headers))
+
+            def getresponse(self):
+                return FakeResponse()
+
+            def close(self):
+                self.closed = True
+
+        class FakePlayer:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.waited = False
+
+            def poll(self):
+                return 0 if self.waited else None
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return 0
+
+            def terminate(self):
+                self.waited = True
+
+            def kill(self):
+                self.waited = True
+
+        conn = FakeConnection()
+        player = FakePlayer()
+        notifications = []
+        reader = speech.ClipboardSpeech(notify=lambda t, b: notifications.append((t, b)))
+
+        with (
+            patch.object(speech, "read_clipboard", return_value="Read this clipboard text."),
+            patch.object(speech, "gemini_api_key", return_value="AIza-fixture"),
+            patch.object(speech, "choose_voice", return_value="Zephyr"),
+            patch.object(speech.http.client, "HTTPSConnection", return_value=conn),
+            patch.object(speech, "_open_player", return_value=player),
+        ):
+            self.assertTrue(reader.toggle())
+            reader._thread.join(timeout=3)
+
+        self.assertEqual(notifications, [])
+        self.assertTrue(conn.closed)
+        self.assertTrue(player.waited)
+        self.assertEqual(len(conn.requests), 1)
+        method, path, body, headers = conn.requests[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, speech.TTS_STREAM_PATH)
+        self.assertEqual(headers["x-goog-api-key"], "AIza-fixture")
+        self.assertEqual(
+            json.loads(body)["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
+            "Zephyr",
+        )
+
+    def test_second_toggle_cancels_active_stream_and_terminates_player(self):
+        started = threading.Event()
+        unblock = threading.Event()
+
+        class BlockingResponse:
+            status = 200
+
+            def readline(self):
+                started.set()
+                unblock.wait(timeout=3)
+                return b""
+
+        class FakeConnection:
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                return BlockingResponse()
+
+            def close(self):
+                unblock.set()
+
+        notifications = []
+        reader = speech.ClipboardSpeech(notify=lambda t, b: notifications.append((t, b)))
+        with (
+            patch.object(speech, "read_clipboard", return_value="Long text."),
+            patch.object(speech, "gemini_api_key", return_value="AIza-fixture"),
+            patch.object(speech.http.client, "HTTPSConnection", return_value=FakeConnection()),
+        ):
+            self.assertTrue(reader.toggle())
+            self.assertTrue(started.wait(timeout=2))
+            self.assertFalse(reader.toggle())
+            reader._thread.join(timeout=2)
+        self.assertEqual(notifications, [])
+
+    def test_empty_clipboard_notifies_without_calling_api(self):
+        notifications = []
+        reader = speech.ClipboardSpeech(notify=lambda t, b: notifications.append((t, b)))
+        with (
+            patch.object(speech, "read_clipboard", return_value=""),
+            patch.object(speech.http.client, "HTTPSConnection") as conn,
+        ):
+            reader.toggle()
+            reader._thread.join(timeout=2)
+        conn.assert_not_called()
+        self.assertEqual(len(notifications), 1)
+        self.assertIn("no text", notifications[0][1].lower())
+
+    def test_read_clipboard_handles_wl_paste_success_and_failure(self):
+        with patch.object(speech.subprocess, "run", return_value=CompletedProcess([], 0, stdout="  hi \n", stderr="")):
+            self.assertEqual(speech.read_clipboard(), "hi")
+        with patch.object(speech.subprocess, "run", return_value=CompletedProcess([], 1, stdout="", stderr="no selection")):
+            self.assertEqual(speech.read_clipboard(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

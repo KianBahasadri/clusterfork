@@ -18,6 +18,7 @@ from threading import Event, Lock, Thread
 import time
 from uuid import uuid4
 
+from clipboard_speech import ClipboardSpeech
 from linear_images import MAX_IMAGES, MAX_TOTAL_BYTES, ImageContextError, validate_image
 
 from linear_issue import (
@@ -36,6 +37,7 @@ TYPING_SHORTCUT = "type-dictation"
 PASTE_SHORTCUT = "paste-dictation"
 TERMINAL_PASTE_SHORTCUT = "terminal-paste-dictation"
 PASTE_SHORTCUTS = (PASTE_SHORTCUT, TERMINAL_PASTE_SHORTCUT)
+SPEAK_CLIPBOARD_SHORTCUT = "speak-clipboard"
 PORTAL = "org.freedesktop.portal.Desktop"
 DESKTOP = "/org/freedesktop/portal/desktop"
 SHORTCUTS = "org.freedesktop.portal.GlobalShortcuts"
@@ -648,6 +650,7 @@ def listen(dry_run):
     jobs = SimpleQueue()
     stopping = Event()
     playback = Playback()
+    clipboard_speech = ClipboardSpeech()
     released = None
     active_shortcut = None
     recording = None
@@ -753,7 +756,11 @@ def listen(dry_run):
         nonlocal released, active_shortcut, recording, hold_timer, pressed_at, last_tap, activation_token
         nonlocal paste_cancel, paste_tap_timer, paste_locked, paste_unlocking
         handle, name, timestamp, options = parameters.unpack()
-        if handle != session or name not in (SHORTCUT, TYPING_SHORTCUT, *PASTE_SHORTCUTS):
+        if handle != session or name not in (SHORTCUT, TYPING_SHORTCUT, *PASTE_SHORTCUTS, SPEAK_CLIPBOARD_SHORTCUT):
+            return
+        if name == SPEAK_CLIPBOARD_SHORTCUT:
+            if member == "Activated":
+                clipboard_speech.toggle()
             return
         if name in PASTE_SHORTCUTS:
             if member == "Activated":
@@ -840,6 +847,7 @@ def listen(dry_run):
         nonlocal hold_timer, paste_tap_timer, paste_locked, paste_unlocking
         stopping.set()
         playback.cancel()
+        clipboard_speech.stop()
         progress_clear("")
         if hold_timer is not None:
             GLib.source_remove(hold_timer)
@@ -877,7 +885,9 @@ def listen(dry_run):
                    (PASTE_SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate and paste; double-tap to lock"),
                                      "preferred_trigger": GLib.Variant("s", "KP_Subtract")}),
                    (TERMINAL_PASTE_SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate and paste into a terminal (Ctrl+Shift+V); double-tap to lock"),
-                                              "preferred_trigger": GLib.Variant("s", "KP_Multiply")})]
+                                              "preferred_trigger": GLib.Variant("s", "KP_Multiply")}),
+                   (SPEAK_CLIPBOARD_SHORTCUT, {"description": GLib.Variant("s", "Read clipboard text aloud; press again to stop"),
+                                               "preferred_trigger": GLib.Variant("s", "KP_Up")})]
         bound = request("BindShortcuts", "(oa(sa{sv})sa{sv})", (session, binding, ""), {}, 300)
         triggers = {name: details.get("trigger_description") for name, details in (bound or {}).get("shortcuts", [])}
         if not any(triggers.values()):
@@ -895,7 +905,8 @@ def listen(dry_run):
         progress_monitors(load_toast_monitors())
         for name, label in ((SHORTCUT, "Linear dictation"), (TYPING_SHORTCUT, "Typed dictation"),
                             (PASTE_SHORTCUT, "Paste dictation"),
-                            (TERMINAL_PASTE_SHORTCUT, "Terminal paste dictation")):
+                            (TERMINAL_PASTE_SHORTCUT, "Terminal paste dictation"),
+                            (SPEAK_CLIPBOARD_SHORTCUT, "Clipboard speech")):
             print(f"{label} shortcut ready: {triggers.get(name) or 'unbound'}.")
         loop.run()
         if recording is not None and stopping.is_set():
