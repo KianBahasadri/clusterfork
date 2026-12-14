@@ -82,6 +82,9 @@ class NotifyFixture(unittest.TestCase):
             "PATH": f"{self.mock_bin}:{os.environ['PATH']}",
             "CLUSTERFORK_DIR": str(self.cf_dir),
             "CLUSTERFORK_ENV_FILE": str(self.env_file),
+            "CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0",
+            "ANTIGRAVITY_LS_ADDRESS": "",
+            "ANTIGRAVITY_CSRF_TOKEN": "",
             "FAKE_MPV_LOG": str(self.mpv_log),
             "FAKE_SPEECH_LOG": str(self.speech_log),
             "FAKE_CURL_LOG": str(self.curl_log),
@@ -471,6 +474,87 @@ class NotifierTests(NotifyFixture):
             )
             self.assertEqual(res.returncode, 0, transcript_path)
             self.assertTrue(self.mpv_log.exists(), transcript_path)
+
+    def test_antigravity_suppresses_notification_when_queued_turn_starts_after_stop(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        project = self.root / "queued-project"
+        project.mkdir()
+        transcript = self.root / "queued.jsonl"
+        initial_content = (
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "task 1"}) + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "content": "done 1"}) + "\n"
+        )
+        transcript.write_text(initial_content, encoding="utf-8")
+        payload = json.dumps({
+            "fullyIdle": True,
+            "conversationId": "conv-queued",
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(transcript),
+            "workspacePaths": [str(project)],
+        })
+
+        # 1. Queued USER_INPUT appended right after Stop exits suppresses notification.
+        self.mpv_log.unlink(missing_ok=True)
+        started = time.monotonic()
+        res = self.run_notifier(
+            "antigravity",
+            stdin=payload,
+            extra_env={"CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0.25"},
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertLess(time.monotonic() - started, 0.2)
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "task 2"}) + "\n")
+        time.sleep(0.45)
+        self.assertFalse(self.mpv_log.exists())
+
+        # 2. ConversationService reporting RUN_STATE_RUNNING suppresses notification.
+        transcript.write_text(initial_content, encoding="utf-8")
+        run_state = {"value": "RUN_STATE_RUNNING"}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = json.dumps({"id": "conv-queued", "state": {"runState": run_state["value"]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        ls_env = {
+            "CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0.15",
+            "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}",
+            "ANTIGRAVITY_CSRF_TOKEN": "fixture-csrf",
+        }
+        self.mpv_log.unlink(missing_ok=True)
+        res = self.run_notifier("antigravity", stdin=payload, extra_env=ls_env)
+        self.assertEqual(res.returncode, 0)
+        time.sleep(0.35)
+        self.assertFalse(self.mpv_log.exists())
+
+        # 3. Truly idle (unchanged transcript + RUN_STATE_IDLE) notifies cleanly after settle.
+        run_state["value"] = "RUN_STATE_IDLE"
+        self.mpv_log.unlink(missing_ok=True)
+        res = self.run_notifier("antigravity", stdin=payload, extra_env=ls_env)
+        self.assertEqual(res.returncode, 0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not self.mpv_log.exists():
+            time.sleep(0.05)
+        self.assertTrue(self.mpv_log.exists())
 
     def test_headless_cli_invocations_stay_silent(self):
         project = self.root / "secret-project"

@@ -12,11 +12,23 @@ notify_load_env "$clusterfork_dir"
 notify_load_prefs "$clusterfork_dir"
 
 relayed=0
+settled=0
 if [[ "${1:-}" == --from-devbox ]]; then
   relayed=1
   shift
+elif [[ "${1:-}" == --antigravity-settled ]]; then
+  settled=1
+  shift
+  agent="antigravity"
+  settled_workspace="${1:-}"
+  settled_conv_id="${2:-}"
+  settled_transcript="${3:-}"
+  settled_size="${4:-0}"
+  settled_delay="${5:-0.75}"
 fi
-agent="${1:-agent}"
+if (( ! settled )); then
+  agent="${1:-agent}"
+fi
 if (( relayed )); then
   # The host relay has already validated metadata and the guest has applied
   # the Stop-event gates. Keep host switches as an additional veto.
@@ -77,10 +89,15 @@ root_id = data.get("rootConversationId") if isinstance(data.get("rootConversatio
 if parent_id or (root_id and conv_id and root_id != conv_id):
     sys.exit(1)
 
+transcript_file = ""
+transcript_size = 0
 transcript = data.get("transcriptPath")
 if isinstance(transcript, str) and transcript:
     try:
-        if stat.S_ISREG(os.stat(transcript).st_mode):
+        st = os.stat(transcript)
+        if stat.S_ISREG(st.st_mode):
+            transcript_file = transcript
+            transcript_size = st.st_size
             with open(transcript, "rb") as f:
                 first_raw = f.readline(65536).decode("utf-8", "replace").strip()
                 if first_raw.startswith("{"):
@@ -117,8 +134,87 @@ if isinstance(transcript, str) and transcript:
 
 paths = data.get("workspacePaths") or []
 path = paths[0] if isinstance(paths, list) and paths else ""
-print(path)
+for value in (path, conv_id, transcript_file, str(transcript_size)):
+    print(str(value).replace("\n", " "))
 '
+}
+
+# After the Stop hook exits, Antigravity immediately dequeues any queued user
+# prompt or background wakeup. Wait briefly in a detached session and check
+# whether a new turn started before playing audio or pushing a phone alert.
+antigravity_still_idle() {
+  timeout 6s python3 -S -c '
+import json, os, stat, sys, time, urllib.request
+
+conv_id, transcript_path, raw_size, raw_delay = sys.argv[1:5]
+try:
+    delay = max(0.0, min(float(raw_delay), 5.0))
+except ValueError:
+    delay = 0.75
+try:
+    initial_size = max(0, int(raw_size))
+except ValueError:
+    initial_size = 0
+
+if delay > 0:
+    time.sleep(delay)
+
+if transcript_path:
+    try:
+        st = os.stat(transcript_path)
+        if stat.S_ISREG(st.st_mode) and st.st_size > initial_size:
+            with open(transcript_path, "rb") as f:
+                f.seek(initial_size)
+                appended = f.read(65536).decode("utf-8", "replace").splitlines()
+            for line in appended:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    step = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(step, dict) and step.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                    sys.exit(1)
+    except OSError:
+        pass
+
+addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+if addr and csrf and conv_id:
+    try:
+        req = urllib.request.Request(
+            f"http://{addr}/product.v1.ConversationService/GetConversation",
+            data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
+            info = json.loads(resp.read(65536).decode("utf-8", "replace"))
+        run_state = (info.get("state") or {}).get("runState")
+        if isinstance(run_state, str) and run_state and run_state != "RUN_STATE_IDLE":
+            sys.exit(1)
+    except Exception:
+        pass
+' "$1" "$2" "$3" "$4"
+}
+
+antigravity_detach_settled() {
+  timeout 2s python3 -S -c '
+import subprocess, sys
+subprocess.Popen(
+    [sys.argv[1], "--antigravity-settled", *sys.argv[2:]],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+' "${BASH_SOURCE[0]}" "$1" "$2" "$3" "$4" "$5"
 }
 
 # Grok Stop fires on turn completions (reason: "end_turn") and on session
@@ -371,18 +467,39 @@ for _ in range(8):
 }
 
 spoken_name=""
-if (( ! relayed )) && [[ "$agent" != test ]]; then
+if (( ! relayed && ! settled )) && [[ "$agent" != test ]]; then
   headless_invoker_gate "$agent" </dev/null >/dev/null 2>&1 || exit 0
 fi
 if (( relayed )); then
   project="${2:-workspace}"
   spoken_name="${4:-}"
+elif (( settled )); then
+  antigravity_still_idle "$settled_conv_id" "$settled_transcript" "$settled_size" "$settled_delay" >/dev/null 2>&1 || exit 0
+  workspace="${settled_workspace:-$PWD}"
+  project="$(basename -- "$workspace")"
+  if [[ "${NOTIFY_PREF[bell]}" == 1 ]]; then
+    spoken_name="$(notify_spoken_name "${workspace:-$PWD}")"
+  fi
 elif [[ "$agent" == codex && "${2:-}" == --attention ]]; then
   project="$(codex_attention_gate 2>/dev/null)" || exit 0
 else
   workspace="$PWD"
   case "$agent" in
-    antigravity) workspace="$(antigravity_gate 2>/dev/null)" || exit 0 ;;
+    antigravity)
+      ag_raw="$(antigravity_gate 2>/dev/null)" || exit 0
+      mapfile -t ag_meta <<< "$ag_raw"
+      workspace="${ag_meta[0]:-}"
+      ag_conv_id="${ag_meta[1]:-}"
+      ag_transcript="${ag_meta[2]:-}"
+      ag_size="${ag_meta[3]:-0}"
+      ag_settle="${CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE:-0.75}"
+      if [[ "$ag_settle" != "0" && "$ag_settle" != "0.0" ]] && {
+        [[ -n "$ag_transcript" ]] || [[ -n "$ag_conv_id" && -n "${ANTIGRAVITY_LS_ADDRESS:-}" && -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]
+      }; then
+        antigravity_detach_settled "$workspace" "$ag_conv_id" "$ag_transcript" "$ag_size" "$ag_settle" >/dev/null 2>&1 || true
+        exit 0
+      fi
+      ;;
     grok) grok_gate 2>/dev/null || exit 0 ;;
     cursor) workspace="$(cursor_gate 2>/dev/null)" || exit 0 ;;
   esac
