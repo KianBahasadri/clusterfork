@@ -46,12 +46,12 @@ pronunciation settings change, the next request regenerates the affected entry.
   payload metadata or a bounded local read of `transcriptPath` checking for a
   non-user initial step or a trailing workflow `finish` tool call); project
   comes from `workspacePaths[0]` because hooks run in the config directory.
-  Because Antigravity runs `Stop` synchronously before dequeuing queued turns,
-  passing stops detach into a background session (`--antigravity-settled`) that
-  exits the hook immediately, waits `CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE`
-  (default `0.75` s), and suppresses delivery if a new `USER_INPUT` /
-  `SYSTEM_MESSAGE` step was appended to `transcriptPath` or
-  `ConversationService/GetConversation` reports a non-idle `runState`.
+  Because Antigravity runs `Stop` synchronously before dequeuing queued turns
+  (and flushes the next turn to `transcriptPath` ~1.2 s later), passing stops
+  detach into a background session (`--antigravity-settled`) that exits the
+  hook immediately, polls `transcriptPath` for up to
+  `CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE` (default `2.0` s), and suppresses
+  delivery if a new `USER_INPUT` or `SYSTEM_MESSAGE` step lands.
 - Grok rejects explicit reasons other than `end_turn`, including shutdown.
   Empty/malformed payloads or a missing reason remain accepted.
 - Codex uses asynchronous root `Stop` for completions and `PostModelRequest`

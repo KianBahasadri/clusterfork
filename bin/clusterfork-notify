@@ -21,10 +21,9 @@ elif [[ "${1:-}" == --antigravity-settled ]]; then
   shift
   agent="antigravity"
   settled_workspace="${1:-}"
-  settled_conv_id="${2:-}"
-  settled_transcript="${3:-}"
-  settled_size="${4:-0}"
-  settled_delay="${5:-0.75}"
+  settled_transcript="${2:-}"
+  settled_size="${3:-0}"
+  settled_delay="${4:-2.0}"
 fi
 if (( ! settled )); then
   agent="${1:-agent}"
@@ -134,40 +133,59 @@ if isinstance(transcript, str) and transcript:
 
 paths = data.get("workspacePaths") or []
 path = paths[0] if isinstance(paths, list) and paths else ""
-for value in (path, conv_id, transcript_file, str(transcript_size)):
+for value in (path, transcript_file, str(transcript_size)):
     print(str(value).replace("\n", " "))
 '
 }
 
-# After the Stop hook exits, Antigravity immediately dequeues any queued user
-# prompt or background wakeup. Wait briefly in a detached session and check
-# whether a new turn started before playing audio or pushing a phone alert.
+# After the Stop hook exits, Antigravity auto-flushes queued inputs and writes
+# the new turn to transcriptPath ~1.2s later. Poll transcriptPath in a detached
+# session and suppress delivery if a new USER_INPUT or SYSTEM_MESSAGE lands.
 antigravity_still_idle() {
-  timeout 6s python3 -S -c '
-import json, os, stat, sys, time, urllib.request
+  timeout 7s python3 -S -c '
+import json, os, stat, sys, time
 
-conv_id, transcript_path, raw_size, raw_delay = sys.argv[1:5]
+transcript_path, raw_size, raw_delay = sys.argv[1:4]
 try:
     delay = max(0.0, min(float(raw_delay), 5.0))
 except ValueError:
-    delay = 0.75
+    delay = 2.0
 try:
-    initial_size = max(0, int(raw_size))
+    offset = max(0, int(raw_size))
 except ValueError:
-    initial_size = 0
+    offset = 0
 
-if delay > 0:
-    time.sleep(delay)
-
-if transcript_path:
+def has_new_turn():
+    global offset
+    if not transcript_path:
+        return False
     try:
         st = os.stat(transcript_path)
-        if stat.S_ISREG(st.st_mode) and st.st_size > initial_size:
-            with open(transcript_path, "rb") as f:
-                f.seek(initial_size)
-                appended = f.read(65536).decode("utf-8", "replace").splitlines()
-            for line in appended:
-                line = line.strip()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
+            return False
+        with open(transcript_path, "rb") as f:
+            f.seek(offset)
+            for _ in range(32):
+                raw = f.readline(262144)
+                if not raw:
+                    break
+                if raw.endswith(b"\n"):
+                    offset = f.tell()
+                elif len(raw) == 262144:
+                    # Oversized line (>256 KiB): inspect header before skipping.
+                    head = raw[:1024].decode("utf-8", "replace")
+                    if "\"type\":\"USER_INPUT\"" in head or "\"type\": \"USER_INPUT\"" in head or "\"type\":\"SYSTEM_MESSAGE\"" in head or "\"type\": \"SYSTEM_MESSAGE\"" in head:
+                        return True
+                    while True:
+                        chunk = f.readline(262144)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                    offset = f.tell()
+                    continue
+                else:
+                    # Partial line still being written; retry on next poll.
+                    break
+                line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("{"):
                     continue
                 try:
@@ -175,32 +193,22 @@ if transcript_path:
                 except ValueError:
                     continue
                 if isinstance(step, dict) and step.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
-                    sys.exit(1)
+                    return True
     except OSError:
-        pass
+        return False
+    return False
 
-addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-if addr and csrf and conv_id:
-    try:
-        req = urllib.request.Request(
-            f"http://{addr}/product.v1.ConversationService/GetConversation",
-            data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": csrf,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
-            info = json.loads(resp.read(65536).decode("utf-8", "replace"))
-        run_state = (info.get("state") or {}).get("runState")
-        if isinstance(run_state, str) and run_state and run_state != "RUN_STATE_IDLE":
-            sys.exit(1)
-    except Exception:
-        pass
-' "$1" "$2" "$3" "$4"
+deadline = time.monotonic() + delay
+while True:
+    if has_new_turn():
+        sys.exit(1)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    time.sleep(min(0.1, remaining))
+if has_new_turn():
+    sys.exit(1)
+' "$1" "$2" "$3"
 }
 
 antigravity_detach_settled() {
@@ -214,7 +222,7 @@ subprocess.Popen(
     start_new_session=True,
     close_fds=True,
 )
-' "${BASH_SOURCE[0]}" "$1" "$2" "$3" "$4" "$5"
+' "${BASH_SOURCE[0]}" "$1" "$2" "$3" "$4"
 }
 
 # Grok Stop fires on turn completions (reason: "end_turn") and on session
@@ -474,7 +482,7 @@ if (( relayed )); then
   project="${2:-workspace}"
   spoken_name="${4:-}"
 elif (( settled )); then
-  antigravity_still_idle "$settled_conv_id" "$settled_transcript" "$settled_size" "$settled_delay" >/dev/null 2>&1 || exit 0
+  antigravity_still_idle "$settled_transcript" "$settled_size" "$settled_delay" >/dev/null 2>&1 || exit 0
   workspace="${settled_workspace:-$PWD}"
   project="$(basename -- "$workspace")"
   if [[ "${NOTIFY_PREF[bell]}" == 1 ]]; then
@@ -489,14 +497,11 @@ else
       ag_raw="$(antigravity_gate 2>/dev/null)" || exit 0
       mapfile -t ag_meta <<< "$ag_raw"
       workspace="${ag_meta[0]:-}"
-      ag_conv_id="${ag_meta[1]:-}"
-      ag_transcript="${ag_meta[2]:-}"
-      ag_size="${ag_meta[3]:-0}"
-      ag_settle="${CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE:-0.75}"
-      if [[ "$ag_settle" != "0" && "$ag_settle" != "0.0" ]] && {
-        [[ -n "$ag_transcript" ]] || [[ -n "$ag_conv_id" && -n "${ANTIGRAVITY_LS_ADDRESS:-}" && -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]
-      }; then
-        antigravity_detach_settled "$workspace" "$ag_conv_id" "$ag_transcript" "$ag_size" "$ag_settle" >/dev/null 2>&1 || true
+      ag_transcript="${ag_meta[1]:-}"
+      ag_size="${ag_meta[2]:-0}"
+      ag_settle="${CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE:-2.0}"
+      if [[ "$ag_settle" != "0" && "$ag_settle" != "0.0" && -n "$ag_transcript" ]]; then
+        antigravity_detach_settled "$workspace" "$ag_transcript" "$ag_size" "$ag_settle" >/dev/null 2>&1 || true
         exit 0
       fi
       ;;

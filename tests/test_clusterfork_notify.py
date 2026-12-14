@@ -476,9 +476,6 @@ class NotifierTests(NotifyFixture):
             self.assertTrue(self.mpv_log.exists(), transcript_path)
 
     def test_antigravity_suppresses_notification_when_queued_turn_starts_after_stop(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import threading
-
         project = self.root / "queued-project"
         project.mkdir()
         transcript = self.root / "queued.jsonl"
@@ -501,55 +498,38 @@ class NotifierTests(NotifyFixture):
         res = self.run_notifier(
             "antigravity",
             stdin=payload,
-            extra_env={"CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0.25"},
+            extra_env={"CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0.35"},
         )
         self.assertEqual(res.returncode, 0)
-        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertLess(time.monotonic() - started, 0.25)
+        time.sleep(0.1)
         with transcript.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "task 2"}) + "\n")
         time.sleep(0.45)
         self.assertFalse(self.mpv_log.exists())
 
-        # 2. ConversationService reporting RUN_STATE_RUNNING suppresses notification.
+        # 2. Oversized (>256 KiB) queued USER_INPUT still suppresses notification.
         transcript.write_text(initial_content, encoding="utf-8")
-        run_state = {"value": "RUN_STATE_RUNNING"}
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
-                body = json.dumps({"id": "conv-queued", "state": {"runState": run_state["value"]}}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *_args):
-                pass
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-
-        ls_env = {
-            "CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0.15",
-            "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}",
-            "ANTIGRAVITY_CSRF_TOKEN": "fixture-csrf",
-        }
         self.mpv_log.unlink(missing_ok=True)
-        res = self.run_notifier("antigravity", stdin=payload, extra_env=ls_env)
+        res = self.run_notifier(
+            "antigravity",
+            stdin=payload,
+            extra_env={"CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0.35"},
+        )
         self.assertEqual(res.returncode, 0)
-        time.sleep(0.35)
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "x" * 300000}) + "\n")
+        time.sleep(0.5)
         self.assertFalse(self.mpv_log.exists())
 
-        # 3. Truly idle (unchanged transcript + RUN_STATE_IDLE) notifies cleanly after settle.
-        run_state["value"] = "RUN_STATE_IDLE"
+        # 3. Truly idle (unchanged transcript) notifies cleanly after settle.
+        transcript.write_text(initial_content, encoding="utf-8")
         self.mpv_log.unlink(missing_ok=True)
-        res = self.run_notifier("antigravity", stdin=payload, extra_env=ls_env)
+        res = self.run_notifier(
+            "antigravity",
+            stdin=payload,
+            extra_env={"CLUSTERFORK_NOTIFY_ANTIGRAVITY_SETTLE": "0.2"},
+        )
         self.assertEqual(res.returncode, 0)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and not self.mpv_log.exists():
