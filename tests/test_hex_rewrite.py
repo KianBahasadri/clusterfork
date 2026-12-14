@@ -325,26 +325,89 @@ class ShortDictationPassthroughTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-hydrogen-low")
         self.assertEqual(argv[argv.index("--effort") + 1], "low")
 
-    def test_ultra_long_dictations_route_to_antigravity_with_extended_deadline(self):
+    def test_ultra_long_dictations_route_to_gemini_with_extended_deadline(self):
         boundary = rewrite.ULTRA_LONG_DICTATION_WORDS
         below = " ".join(["word"] * (boundary - 1))
         at_threshold = " ".join(["word"] * boundary)
         with (
             patch.object(rewrite, "read_history", return_value=[]),
-            patch.object(rewrite, "generate", return_value="Haiku.") as oc_gen,
-            patch.object(rewrite, "generate_from_agy", return_value="Hydrogen.") as agy_gen,
+            patch.object(rewrite, "generate", return_value="DeepSeek.") as or_gen,
+            patch.object(rewrite, "generate_from_gemini", return_value="Hydrogen.") as gem_gen,
             patch.object(rewrite.signal, "setitimer") as setitimer,
         ):
-            self.assertEqual(rewrite.rewrite(below, {}), "Haiku.")
-            self.assertEqual(oc_gen.call_count, 1)
-            self.assertEqual(agy_gen.call_count, 0)
+            self.assertEqual(rewrite.rewrite(below, {}), "DeepSeek.")
+            self.assertEqual(or_gen.call_count, 1)
+            self.assertEqual(gem_gen.call_count, 0)
             self.assertEqual(setitimer.call_args_list[0].args[1], 27)
 
             setitimer.reset_mock()
             self.assertEqual(rewrite.rewrite(at_threshold, {}), "Hydrogen.")
-            self.assertEqual(oc_gen.call_count, 1)
-            self.assertEqual(agy_gen.call_count, 1)
+            self.assertEqual(or_gen.call_count, 1)
+            self.assertEqual(gem_gen.call_count, 1)
             self.assertEqual(setitimer.call_args_list[0].args[1], rewrite.ULTRA_LONG_DEADLINE_SECONDS)
+
+    def test_generate_from_gemini_splits_system_instruction_sets_thinking_and_skips_thoughts(self):
+        prompt = "Instructions here.\n\nJSON data to edit:\n{\"current_transcript\":\"hello\"}"
+        reply = (200, json.dumps({"candidates": [{"content": {"parts": [
+            {"thought": True, "text": "Internal chain of thought."},
+            {"text": "Only "},
+            {"text": "this text.\n"},
+        ]}}]}).encode("utf-8"))
+        with (
+            patch.object(rewrite, "gemini_api_key", return_value="AIza-fixture"),
+            patch.object(rewrite, "gemini_request", return_value=reply) as request,
+        ):
+            self.assertEqual(rewrite.generate_from_gemini(prompt, time.monotonic() + 30), "Only this text.")
+        model, payload, api_key, _deadline = request.call_args.args
+        self.assertEqual(model, "gemini-4-hydrogen")
+        self.assertEqual(api_key, "AIza-fixture")
+        self.assertEqual(payload["systemInstruction"], {"parts": [{"text": "Instructions here."}]})
+        self.assertEqual(
+            payload["contents"],
+            [{"role": "user", "parts": [{"text": 'JSON data to edit:\n{"current_transcript":"hello"}'}]}],
+        )
+        self.assertEqual(payload["generationConfig"], {"thinkingConfig": {"thinkingLevel": "medium"}})
+
+    def test_gemini_api_key_reads_env_and_dotenv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dotenv = Path(tmp) / ".env"
+            dotenv.write_text('OTHER=1\nexport GEMINI_API_KEY="AIza-from-file" # comment\n', encoding="utf-8")
+            with (
+                patch.object(rewrite, "DOTENV_PATH", dotenv),
+                patch.dict(rewrite.os.environ, {}, clear=True),
+            ):
+                self.assertEqual(rewrite.gemini_api_key(), "AIza-from-file")
+            with (
+                patch.object(rewrite, "DOTENV_PATH", dotenv),
+                patch.dict(rewrite.os.environ, {"GEMINI_API_KEY": " AIza-from-env "}, clear=True),
+            ):
+                self.assertEqual(rewrite.gemini_api_key(), "AIza-from-env")
+
+    def test_ultra_long_gemini_missing_key_http_error_or_thought_only_preserves_input(self):
+        text = " ".join(["word"] * rewrite.ULTRA_LONG_DICTATION_WORDS) + "\n"
+        with (
+            patch.object(rewrite, "read_history", return_value=[]),
+            patch.object(rewrite, "gemini_api_key", return_value=""),
+            patch.object(rewrite, "gemini_request") as request,
+            patch.object(rewrite.subprocess, "Popen") as notify,
+        ):
+            self.assertEqual(rewrite.rewrite(text, {}), text)
+            request.assert_not_called()
+            notify.assert_called_once()
+
+        for response in (
+            (500, b"{}"),
+            (200, json.dumps({"candidates": [{"content": {"parts": [{"thought": True, "text": "only thinking"}]}}]}).encode("utf-8")),
+        ):
+            with (
+                self.subTest(response=response),
+                patch.object(rewrite, "read_history", return_value=[]),
+                patch.object(rewrite, "gemini_api_key", return_value="AIza-fixture"),
+                patch.object(rewrite, "gemini_request", return_value=response),
+                patch.object(rewrite.subprocess, "Popen") as notify,
+            ):
+                self.assertEqual(rewrite.rewrite(text, {}), text)
+                notify.assert_called_once()
 
     def test_generate_from_agy_invokes_headless_hydrogen_medium_and_parses_json(self):
         class FakeProcess:
@@ -376,7 +439,7 @@ class ShortDictationPassthroughTests(unittest.TestCase):
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
         self.assertGreater(fake.timeout, 40)
 
-    def test_generate_from_agy_kills_process_group_on_timeout_and_preserves_input(self):
+    def test_generate_from_agy_kills_process_group_on_timeout(self):
         class HungProcess:
             pid = 51515
             returncode = None
@@ -390,16 +453,14 @@ class ShortDictationPassthroughTests(unittest.TestCase):
                 return -9
 
         hung = HungProcess()
-        text = " ".join(["word"] * rewrite.ULTRA_LONG_DICTATION_WORDS) + "\n"
         with (
-            patch.object(rewrite, "read_history", return_value=[]),
-            patch.object(rewrite.subprocess, "Popen", side_effect=[hung, None]) as popen,
+            patch.object(rewrite.subprocess, "Popen", return_value=hung),
             patch.object(rewrite.os, "killpg") as killpg,
         ):
-            self.assertEqual(rewrite.rewrite(text, {}), text)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                rewrite.generate_from_agy("prompt body", time.monotonic() + 30)
         killpg.assert_called_once_with(51515, rewrite.signal.SIGKILL)
         self.assertTrue(hung.waited)
-        self.assertEqual(popen.call_args_list[1].args[0][0], "notify-send")
 
     def test_refusal_retries_automatically_with_haiku_none(self):
         text = long_text("dark humor brainstorm about world wars")

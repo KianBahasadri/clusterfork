@@ -399,9 +399,12 @@ from the environment or `~/.config/clusterfork/.env`, disabling reasoning when
 `variant` is `"none"`, preferring `Wafer`/`Fireworks`/`BaseTen` for DeepSeek
 Flash, and splitting instructions from `JSON data to edit:` into `system` and
 `user` messages for prefix caching) with a 27-second helper deadline; dictations
-of **500 words or more** route to headless Antigravity (`agy --print`,
-`gemini-4-hydrogen-medium`, effort `medium`) in a temporary working directory
-with a 57-second helper deadline inside Hex's 60-second transformation timeout.
+of **500 words or more** route directly to Google AI Studio HTTPS
+(`https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent`,
+reading `GEMINI_API_KEY` from the environment or `~/.config/clusterfork/.env`,
+sending instructions via `systemInstruction` with `thinkingLevel: "medium"`, and
+ignoring any `thought: true` response parts) with a 57-second helper deadline
+inside Hex's 60-second transformation timeout.
 Only the current text counts toward the thresholds, not history, vocabulary, or
 instructions. `LONG_DICTATION_WORDS` (mirrored in `hex.config.ts.in` and the
 helper) and `ULTRA_LONG_DICTATION_WORDS` in the helper own the thresholds. The

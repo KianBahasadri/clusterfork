@@ -22,15 +22,18 @@ HEX_PATH = shutil.which("hex") or Path.home() / ".local/bin/hex"
 AGY_PATH = shutil.which("agy") or Path.home() / ".local/bin/agy"
 OPENROUTER_HOST = "openrouter.ai"
 OPENROUTER_PATH = "/api/v1/chat/completions"
+GEMINI_HOST = "generativelanguage.googleapis.com"
+GEMINI_PATH_TEMPLATE = "/v1beta/models/{model}:generateContent"
 DEEPSEEK_FLASH_MODEL = "deepseek/deepseek-v4.1-flash"
 DEEPSEEK_FLASH_PROVIDERS = {"order": ["Wafer", "Fireworks", "BaseTen"], "allow_fallbacks": True}
 VOCABULARY_LOG = SETTINGS_PATH.with_name("vocabulary-auto-added.jsonl")
 HISTORY_WORD_LIMIT = 2000
 LONG_DICTATION_WORDS = 50
 ULTRA_LONG_DICTATION_WORDS = 500
-ULTRA_LONG_MODEL = "gemini-4-hydrogen-medium"
+ULTRA_LONG_MODEL = "gemini-4-hydrogen"
 ULTRA_LONG_EFFORT = "medium"
 ULTRA_LONG_DEADLINE_SECONDS = 57
+AGY_DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 REFUSAL_FALLBACK_PROFILE = {"model": "anthropic/claude-haiku-5.5", "variant": "none"}
 MAX_NEW_TERMS = 3
 MAX_VOCABULARY_TERMS = 80
@@ -296,30 +299,97 @@ def build_prompt(text, context, history, settings):
     )
 
 
-def openrouter_api_key():
-    if "OPENROUTER_API_KEY" in os.environ:
-        return os.environ["OPENROUTER_API_KEY"].strip()
+def env_api_key(name):
+    if name in os.environ:
+        return os.environ[name].strip()
     token = ""
     if DOTENV_PATH.is_file():
+        pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=(.*)$")
         for line in DOTENV_PATH.read_text(encoding="utf-8").splitlines():
-            match = re.match(r"^\s*(?:export\s+)?OPENROUTER_API_KEY\s*=(.*)$", line)
+            match = pattern.match(line)
             if match:
                 parts = shlex.split(match[1], comments=True)
                 if len(parts) > 1:
-                    raise ValueError(f"quote the value of OPENROUTER_API_KEY in {DOTENV_PATH}")
+                    raise ValueError(f"quote the value of {name} in {DOTENV_PATH}")
                 token = parts[0] if parts else ""
     return token.strip()
 
 
-def openrouter_messages(prompt):
+def openrouter_api_key():
+    return env_api_key("OPENROUTER_API_KEY")
+
+
+def gemini_api_key():
+    return env_api_key("GEMINI_API_KEY")
+
+
+def split_prompt(prompt):
     marker = "\n\nJSON data to edit:\n"
     if marker in prompt:
         system_text, user_payload = prompt.split(marker, 1)
+        return system_text, "JSON data to edit:\n" + user_payload
+    return None, prompt
+
+
+def openrouter_messages(prompt):
+    system_text, user_text = split_prompt(prompt)
+    if system_text is not None:
         return [
             {"role": "system", "content": system_text},
-            {"role": "user", "content": "JSON data to edit:\n" + user_payload},
+            {"role": "user", "content": user_text},
         ]
-    return [{"role": "user", "content": prompt}]
+    return [{"role": "user", "content": user_text}]
+
+
+def gemini_request(model, payload, api_key, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Rewrite deadline reached")
+    connection = http.client.HTTPSConnection(GEMINI_HOST, 443, timeout=remaining)
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    try:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        connection.request("POST", GEMINI_PATH_TEMPLATE.format(model=model), body=body, headers=headers)
+        response = connection.getresponse()
+        data = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(data) > MAX_RESPONSE_BYTES:
+            raise ValueError("Gemini response exceeds the text limit")
+        return response.status, data
+    finally:
+        connection.close()
+
+
+def generate_from_gemini(prompt, deadline, *, model=ULTRA_LONG_MODEL, effort=ULTRA_LONG_EFFORT):
+    api_key = gemini_api_key()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is missing")
+    system_text, user_text = split_prompt(prompt)
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+    }
+    if system_text is not None:
+        payload["systemInstruction"] = {"parts": [{"text": system_text}]}
+    if effort:
+        payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
+    status, body = gemini_request(model, payload, api_key, deadline)
+    if status != 200:
+        raise RuntimeError(f"Gemini generation returned HTTP {status}")
+    candidates = json.loads(body).get("candidates") or ()
+    content = candidates[0].get("content") if candidates and isinstance(candidates[0], dict) else None
+    parts = content.get("parts") if isinstance(content, dict) else None
+    chunks = [
+        part["text"]
+        for part in (parts or ())
+        if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str)
+    ]
+    text = "".join(chunks).strip()
+    if not text:
+        raise ValueError("Gemini returned empty text")
+    return text
 
 
 def openrouter_request(payload, api_key, deadline):
@@ -369,7 +439,7 @@ def generate(prompt, profile, deadline):
     return text
 
 
-def generate_from_agy(prompt, deadline, *, model=ULTRA_LONG_MODEL, effort=ULTRA_LONG_EFFORT):
+def generate_from_agy(prompt, deadline, *, model=AGY_DEFAULT_MODEL, effort=ULTRA_LONG_EFFORT):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Rewrite deadline reached")
@@ -453,8 +523,8 @@ def rewrite(text, context):
         history = read_history(context, now_ms)
         prompt = build_prompt(text, context, history, settings)
         if ultra_long:
-            generated = generate_from_agy(prompt, deadline)
-            model_label = f"agy/{ULTRA_LONG_MODEL}"
+            generated = generate_from_gemini(prompt, deadline)
+            model_label = f"gemini/{ULTRA_LONG_MODEL}"
             variant_label = ULTRA_LONG_EFFORT
         else:
             generated = generate(prompt, profile, deadline)
