@@ -400,13 +400,27 @@ class ShortcutTests(unittest.TestCase):
             self.assertFalse(self.calls(shortcut.capture))
         self.run_shortcuts(scenario)
 
-    def test_num8_toggles_clipboard_speech_on_press_only(self):
+    def test_num8_single_tap_toggles_and_double_tap_opens_playback_tab(self):
         def scenario():
             with patch.object(shortcut.ClipboardSpeech, "toggle") as toggle:
+                # Single tap fires toggle once the double-tap timer expires.
                 self.emit("Activated", 1000, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
                 self.emit("Deactivated", 1080, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
-                self.emit("Activated", 1500, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
-            self.assertEqual(toggle.call_count, 2)
+                toggle.assert_not_called()
+                self.assertEqual(len(self.timers), 1)
+                self.hold()
+                toggle.assert_called_once()
+                self.open_request.assert_not_called()
+
+                # Double-tap cancels the pending toggle and opens the Playback tab.
+                self.emit("Activated", 2000, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
+                self.emit("Deactivated", 2060, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
+                self.emit("Activated", 2150, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT, activation_token="play-tok")
+                self.emit("Deactivated", 2210, name=shortcut.SPEAK_CLIPBOARD_SHORTCUT)
+                self.assertFalse(self.timers)
+                toggle.assert_called_once()
+                self.open_request.assert_called_once()
+                self.assertEqual(self.open_request.call_args.args[:2], ("playback", "play-tok"))
             self.assertFalse(self.calls(shortcut.capture))
         self.run_shortcuts(scenario)
 

@@ -45,6 +45,7 @@ NOTIFY = ["notify-send", "--app-name", "Linear Dictation", "--icon", "accessorie
           f"--hint=string:desktop-entry:{APP}"]
 HOLD_MS = 250
 DOUBLE_TAP_MS = 350
+SPEAK_DOUBLE_TAP_MS = 250
 REPLY_TIMEOUT_SECONDS = 300
 STOP_PRINT_TIMEOUT_SECONDS = 600
 PASTE_SHIFT_SETTLE_SECONDS = 0.25
@@ -660,6 +661,7 @@ def listen(dry_run):
     paste_tap_timer = None
     paste_locked = False
     paste_unlocking = None
+    speak_tap_timer = None
     pressed_at = last_tap = activation_token = None
     closed = False
 
@@ -689,7 +691,8 @@ def listen(dry_run):
                     Thread(target=submit_linear, args=(jobs, stopping, text, title, images, suggested_project),
                            daemon=True).start()
 
-            composing = open_request(tab, token, submit, finished, typing_error=typing_error)
+            composing = open_request(tab, token, submit, finished, typing_error=typing_error,
+                                     speech=clipboard_speech)
         except (ImportError, GLib.Error, RuntimeError, ValueError) as error:
             print(f"Could not open the Hex dictation dialog ({type(error).__name__}).")
             Thread(target=notify, args=("Hex dictation", "Could not open the dialog. Check that GTK 4 is installed."),
@@ -752,15 +755,30 @@ def listen(dry_run):
         released = active_shortcut = paste_cancel = None
         return GLib.SOURCE_REMOVE
 
+    def fire_speak_tap():
+        nonlocal speak_tap_timer
+        speak_tap_timer = None
+        clipboard_speech.toggle()
+        return GLib.SOURCE_REMOVE
+
     def shortcut(_bus, _sender, _path, _interface, member, parameters):
         nonlocal released, active_shortcut, recording, hold_timer, pressed_at, last_tap, activation_token
-        nonlocal paste_cancel, paste_tap_timer, paste_locked, paste_unlocking
+        nonlocal paste_cancel, paste_tap_timer, paste_locked, paste_unlocking, speak_tap_timer
         handle, name, timestamp, options = parameters.unpack()
         if handle != session or name not in (SHORTCUT, TYPING_SHORTCUT, *PASTE_SHORTCUTS, SPEAK_CLIPBOARD_SHORTCUT):
             return
         if name == SPEAK_CLIPBOARD_SHORTCUT:
             if member == "Activated":
-                clipboard_speech.toggle()
+                if speak_tap_timer is not None:
+                    GLib.source_remove(speak_tap_timer)
+                    speak_tap_timer = None
+                    token = options.get("activation_token")
+                    if composing is None:
+                        show_dialog("playback", token)
+                    else:
+                        composing("playback", token)
+                else:
+                    speak_tap_timer = GLib.timeout_add(SPEAK_DOUBLE_TAP_MS, fire_speak_tap)
             return
         if name in PASTE_SHORTCUTS:
             if member == "Activated":
@@ -844,7 +862,7 @@ def listen(dry_run):
                 last_tap = name, timestamp
 
     def stop(*_args):
-        nonlocal hold_timer, paste_tap_timer, paste_locked, paste_unlocking
+        nonlocal hold_timer, paste_tap_timer, paste_locked, paste_unlocking, speak_tap_timer
         stopping.set()
         playback.cancel()
         clipboard_speech.stop()
@@ -855,6 +873,9 @@ def listen(dry_run):
         if paste_tap_timer is not None:
             GLib.source_remove(paste_tap_timer)
             paste_tap_timer = None
+        if speak_tap_timer is not None:
+            GLib.source_remove(speak_tap_timer)
+            speak_tap_timer = None
         paste_locked = False
         paste_unlocking = None
         if released is not None:
@@ -886,7 +907,7 @@ def listen(dry_run):
                                      "preferred_trigger": GLib.Variant("s", "KP_Subtract")}),
                    (TERMINAL_PASTE_SHORTCUT, {"description": GLib.Variant("s", "Hold to dictate and paste into a terminal (Ctrl+Shift+V); double-tap to lock"),
                                               "preferred_trigger": GLib.Variant("s", "KP_Multiply")}),
-                   (SPEAK_CLIPBOARD_SHORTCUT, {"description": GLib.Variant("s", "Read clipboard text aloud; press again to stop"),
+                   (SPEAK_CLIPBOARD_SHORTCUT, {"description": GLib.Variant("s", "Tap to read clipboard aloud / stop; double-tap for Playback"),
                                                "preferred_trigger": GLib.Variant("s", "KP_Up")})]
         bound = request("BindShortcuts", "(oa(sa{sv})sa{sv})", (session, binding, ""), {}, 300)
         triggers = {name: details.get("trigger_description") for name, details in (bound or {}).get("shortcuts", [])}

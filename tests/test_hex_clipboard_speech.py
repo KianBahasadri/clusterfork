@@ -130,6 +130,8 @@ class ClipboardSpeechTests(unittest.TestCase):
 
         self.assertEqual(notifications, [])
         self.assertTrue(conn.closed)
+        if reader._play_thread is not None:
+            reader._play_thread.join(timeout=3)
         self.assertTrue(player.waited)
         self.assertEqual(len(conn.requests), 1)
         method, path, body, headers = conn.requests[0]
@@ -140,6 +142,36 @@ class ClipboardSpeechTests(unittest.TestCase):
             json.loads(body)["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
             "Zephyr",
         )
+
+    def test_seek_skip_voice_selection_and_wav_export(self):
+        import wave
+
+        reader = speech.ClipboardSpeech(notify=lambda _t, _b: None)
+        # 10 seconds of 24 kHz 16-bit mono PCM
+        pcm = b"\x01\x00" * (speech.PCM_RATE * 10)
+        reader._pcm = bytearray(pcm)
+        reader._text = "Sample text."
+        reader._active_voice = "Kore"
+        reader.set_voice("Charon")
+
+        st = reader.status()
+        self.assertEqual(st["voice_choice"], "Charon")
+        self.assertEqual(st["duration"], 10.0)
+        self.assertEqual(st["position"], 0.0)
+
+        self.assertEqual(reader.seek(4.0), 4.0)
+        self.assertEqual(reader.skip(5.0), 9.0)
+        self.assertEqual(reader.skip(5.0), 10.0)
+        self.assertEqual(reader.skip(-15.0), 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "clip.wav"
+            reader.export_wav(out)
+            with wave.open(str(out), "rb") as w:
+                self.assertEqual(w.getnchannels(), 1)
+                self.assertEqual(w.getsampwidth(), 2)
+                self.assertEqual(w.getframerate(), 24000)
+                self.assertEqual(w.readframes(w.getnframes()), pcm)
 
     def test_second_toggle_cancels_active_stream_and_terminates_player(self):
         started = threading.Event()

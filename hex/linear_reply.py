@@ -18,6 +18,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
+from clipboard_speech import VOICES, ClipboardSpeech, read_clipboard
 from linear_images import MAX_IMAGES, MAX_IMAGE_BYTES, MAX_PIXELS, MAX_SIDE, MAX_TOTAL_BYTES, ImageContextError, validate_image
 from linear_issue import (
     fetch_linear_projects, load_cached_projects, load_history,
@@ -37,6 +38,8 @@ TABBED_SHORTCUTS = (
     ("Tab / Enter in Project Name", "Use the suggested project or skip to the draft"),
     ("Hold numpad 9", "Dictate and type"),
     ("Double-tap numpad 9", "Open or switch to Typing tab"),
+    ("Tap numpad 8", "Read clipboard aloud / stop"),
+    ("Double-tap numpad 8", "Open or switch to Playback tab"),
     ("Escape", "Back / Close"),
 )
 
@@ -426,12 +429,15 @@ def _build_shortcuts_window(parent, rows, on_close):
     return dialog
 
 
-def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None, typing_error=None):
+def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None, typing_error=None, speech=None):
     style_tabs(window.get_display())
     content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=14,
                       margin_bottom=14, margin_start=14, margin_end=14)
     linear = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     tabs = stack = history_list = project = None
+    active_speech = None
+    refresh_playback = None
+    playback_timer = None
     project_icons = {}
     window_closed = False
     help_window = None
@@ -464,6 +470,9 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         linear.append(project_scroll)
         tabs.append_page(linear, Gtk.Label(label="Linear"))
         tabs.append_page(typing_options(window, typing_error), Gtk.Label(label="Typing"))
+        active_speech = speech if speech is not None else ClipboardSpeech()
+        playback_pane, refresh_playback = playback_options(window, active_speech, lambda msg: show_error(msg))
+        tabs.append_page(playback_pane, Gtk.Label(label="Playback"))
         content.append(tabs)
 
         stack = Gtk.Stack()
@@ -561,6 +570,9 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
 
     def typing():
         return tabs is not None and tabs.get_current_page() == 1
+
+    def on_playback():
+        return tabs is not None and tabs.get_current_page() == 2
 
     def text():
         start, end = buffer.get_bounds()
@@ -692,7 +704,14 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
 
     def submit(_button):
         nonlocal submitted
-        if submitted or not send.get_sensitive():
+        if not send.get_sensitive():
+            return
+        if on_playback():
+            active_speech.speak(text())
+            if refresh_playback is not None:
+                refresh_playback()
+            return
+        if submitted:
             return
         submitted = True
         on_typing = typing()
@@ -704,6 +723,10 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         submit_text(active, draft, attached, suggested)
 
     def update_send(*_args):
+        if on_playback():
+            send.set_sensitive(bool(text()))
+            draft_hint.set_visible(False)
+            return
         on_typing = typing()
         ready = typing_error is None if on_typing else not reading
         has_text = bool(text())
@@ -713,26 +736,36 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
 
     def tab_changed(*_args):
         on_typing = typing()
-        send.set_label("Type text" if on_typing else "Send request")
-        paste.set_visible(not on_typing)
+        in_playback = on_playback()
+        on_linear = not on_typing and not in_playback
+        send.set_label("Speak" if in_playback else ("Type text" if on_typing else "Send request"))
+        paste.set_visible(on_linear)
         if history_btn is not None:
-            history_btn.set_visible(not on_typing)
+            history_btn.set_visible(on_linear)
         if toast_btn is not None:
-            toast_btn.set_visible(not on_typing)
-        project_picker.set_visible(not on_typing)
-        scroll.set_margin_top(0 if on_typing else 16)
-        answer.set_top_margin(8 if on_typing else 26)
-        previews.set_visible(bool(images) and not on_typing)
+            toast_btn.set_visible(on_linear)
+        project_picker.set_visible(on_linear)
+        scroll.set_margin_top(16 if on_linear else 0)
+        answer.set_top_margin(26 if on_linear else 8)
+        previews.set_visible(bool(images) and on_linear)
         placeholders.set_visible(on_typing)
         error.set_visible(False)
+        if in_playback and active_speech is not None:
+            if not text():
+                initial = active_speech.status()["text"] or read_clipboard()
+                if initial:
+                    buffer.set_text(initial)
+            if refresh_playback is not None:
+                refresh_playback()
         update_send()
-        window.set_focus(answer if on_typing else project)
+        window.set_focus(project if on_linear else answer)
 
     def present(name, token=None):
         if stack is not None:
             stack.set_visible_child_name("compose")
         if tabs is not None:
-            tabs.set_current_page(1 if name == "typing" else 0)
+            page = {"linear": 0, "typing": 1, "playback": 2}.get(name, 0)
+            tabs.set_current_page(page)
         if token:
             window.set_startup_id(token)
         window.set_focus(project if name == "linear" and project is not None else answer)
@@ -797,7 +830,7 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         answer.get_clipboard().read_texture_async(cancellable, image_ready)
 
     def paste_clipboard(view):
-        if typing():
+        if typing() or on_playback():
             return
         if clipboard_has_image(view.get_clipboard()):
             view.stop_emission_by_name("paste-clipboard")
@@ -821,14 +854,14 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
             return False
         mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.ALT_MASK)
         focus = window.get_focus()
-        if (project is not None and not typing() and not mods and focus is not None
+        if (project is not None and not typing() and not on_playback() and not mods and focus is not None
                 and (focus == project or focus.is_ancestor(project))
                 and keyval in {Gdk.KEY_Tab, Gdk.KEY_Return, Gdk.KEY_KP_Enter}):
             project.set_text(best_project(project_icons, project.get_text()) or "")
             window.set_focus(answer)
             return True
         if keyval in {Gdk.KEY_v, Gdk.KEY_V} and mods == (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
-            if not typing() and clipboard_has_image(answer.get_clipboard()):
+            if not typing() and not on_playback() and clipboard_has_image(answer.get_clipboard()):
                 paste_image()
             else:
                 answer.emit("paste-clipboard")
@@ -856,8 +889,11 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
     window.add_controller(keys)
 
     def close(_window):
-        nonlocal window_closed
+        nonlocal window_closed, playback_timer
         window_closed = True
+        if playback_timer is not None:
+            GLib.source_remove(playback_timer)
+            playback_timer = None
         if help_window is not None:
             help_window.close()
         cancellable.cancel()
@@ -866,6 +902,14 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
 
     window.connect("close-request", close)
     if tabs is not None:
+        def tick_playback():
+            if window_closed:
+                return GLib.SOURCE_REMOVE
+            if on_playback() and refresh_playback is not None:
+                refresh_playback()
+            return GLib.SOURCE_CONTINUE
+
+        playback_timer = GLib.timeout_add(150, tick_playback)
         tabs.connect_after("switch-page", tab_changed)
         tab_changed()
     return present
@@ -985,12 +1029,112 @@ def typing_placeholders():
     return pane
 
 
-def open_request(tab, token, submit, closed, *, typing_error=None):
+def _format_clock(seconds):
+    total = max(0, int(round(seconds)))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def playback_options(window, speech, show_error):
+    pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=10)
+
+    top_row = Gtk.Box(spacing=8)
+    top_row.append(Gtk.Label(label="Voice", valign=Gtk.Align.CENTER))
+    voice_items = ["Random (Core 6)", *VOICES]
+    voice_dropdown = Gtk.DropDown.new_from_strings(voice_items)
+    voice_dropdown.set_name("hex-playback-voice")
+    current_choice = speech.status().get("voice_choice")
+    voice_dropdown.set_selected(voice_items.index(current_choice) if current_choice in VOICES else 0)
+
+    def on_voice_changed(dropdown, _param):
+        idx = dropdown.get_selected()
+        speech.set_voice(VOICES[idx - 1] if 1 <= idx <= len(VOICES) else None)
+
+    voice_dropdown.connect("notify::selected", on_voice_changed)
+    top_row.append(voice_dropdown)
+
+    active_voice = Gtk.Label(xalign=0, valign=Gtk.Align.CENTER, hexpand=True)
+    active_voice.add_css_class("dim-label")
+    top_row.append(active_voice)
+
+    export_btn = Gtk.Button(label="Export WAV", valign=Gtk.Align.CENTER, sensitive=False)
+    export_btn.set_name("hex-playback-export")
+
+    def on_export_done(dialog, result):
+        try:
+            target = dialog.save_finish(result)
+        except GLib.Error:
+            return
+        if target is None or not target.get_path():
+            return
+        try:
+            speech.export_wav(target.get_path())
+        except (OSError, ValueError) as failure:
+            show_error(f"Could not export audio: {failure}")
+
+    def on_export(_button):
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dialog = Gtk.FileDialog(title="Export audio", initial_name=f"hex-speech-{stamp}.wav")
+        dialog.save(window, None, on_export_done)
+
+    export_btn.connect("clicked", on_export)
+    top_row.append(export_btn)
+    pane.append(top_row)
+
+    controls = Gtk.Box(spacing=6)
+    back_btn = Gtk.Button(label="-5s", sensitive=False, tooltip_text="Skip back 5 seconds")
+    play_pause_btn = Gtk.Button(label="Play", sensitive=False)
+    fwd_btn = Gtk.Button(label="+5s", sensitive=False, tooltip_text="Skip forward 5 seconds")
+    back_btn.connect("clicked", lambda _: (speech.skip(-5), refresh()))
+    play_pause_btn.connect("clicked", lambda _: (speech.toggle_play_pause(), refresh()))
+    fwd_btn.connect("clicked", lambda _: (speech.skip(5), refresh()))
+    controls.append(back_btn)
+    controls.append(play_pause_btn)
+    controls.append(fwd_btn)
+
+    scrubber = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.1)
+    scrubber.set_hexpand(True)
+    scrubber.set_draw_value(False)
+    scrubber.set_sensitive(False)
+
+    def on_seek(_scale, _scroll, value):
+        speech.seek(value)
+        refresh()
+        return False
+
+    scrubber.connect("change-value", on_seek)
+    controls.append(scrubber)
+
+    time_label = Gtk.Label(label="0:00 / 0:00", valign=Gtk.Align.CENTER)
+    time_label.add_css_class("dim-label")
+    controls.append(time_label)
+    pane.append(controls)
+
+    def refresh():
+        st = speech.status()
+        has_audio = st["has_audio"]
+        duration = st["duration"]
+        pos = st["position"]
+        scrubber.set_range(0.0, max(duration, 0.1))
+        scrubber.set_value(pos)
+        scrubber.set_sensitive(has_audio)
+        back_btn.set_sensitive(has_audio)
+        fwd_btn.set_sensitive(has_audio)
+        play_pause_btn.set_sensitive(has_audio or st["streaming"])
+        play_pause_btn.set_label("Pause" if st["playing"] else "Play")
+        export_btn.set_sensitive(has_audio and not st["streaming"])
+        time_label.set_label(f"{_format_clock(pos)} / {_format_clock(duration)}")
+        active_voice.set_label(f"Active: {st['active_voice']}" if st["active_voice"] else "")
+
+    refresh()
+    return pane, refresh
+
+
+def open_request(tab, token, submit, closed, *, typing_error=None, speech=None):
     Gtk.init()
     width, height = LINEAR_WINDOW_SIZE if tab == "linear" else (520, -1)
     window = Gtk.Window(title="Hex Dictation", default_width=width, default_height=height)
     present = build_dialog(window, None, submit,
-                           tab=tab, closed=closed, typing_error=typing_error)
+                           tab=tab, closed=closed, typing_error=typing_error, speech=speech)
     present(tab, token)
     return present
 

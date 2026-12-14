@@ -10,6 +10,8 @@ import re
 import shlex
 import subprocess
 import threading
+import time
+import wave
 
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
@@ -18,8 +20,11 @@ TTS_STREAM_PATH = f"/v1beta/models/{TTS_MODEL}:streamGenerateContent?alt=sse"
 VOICES = ("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Zephyr")
 PCM_RATE = 24000
 PCM_CHANNELS = 1
+PCM_SAMPLE_WIDTH = 2
 PCM_FORMAT = "s16"
+PCM_BYTES_PER_SECOND = PCM_RATE * PCM_CHANNELS * PCM_SAMPLE_WIDTH
 PLAYBACK_LATENCY = "50ms"
+PLAYBACK_CHUNK_BYTES = 4800
 DOTENV_PATH = Path.home() / ".config/clusterfork/.env"
 CLIPBOARD_TIMEOUT_SECONDS = 3.0
 STREAM_TIMEOUT_SECONDS = 20.0
@@ -143,28 +148,97 @@ def _terminate_player(player):
 
 
 class ClipboardSpeech:
-    """Toggleable streaming TTS reader for clipboard text."""
+    """Streaming TTS reader with in-memory PCM buffering for seek, pause, and WAV export."""
 
     def __init__(self, notify=_notify):
         self._lock = threading.Lock()
+        self._data_ready = threading.Condition(self._lock)
         self._notify = notify
-        self._active = False
-        self._cancel = None
+        self._voice_choice = None
+        self._last_voice = None
+        self._active_voice = None
+        self._text = ""
+        self._pcm = bytearray()
+        self._streaming = False
+        self._playing = False
+        self._play_offset = 0.0
+        self._play_started_at = None
+        self._stream_gen = 0
+        self._play_gen = 0
+        self._stream_cancel = None
+        self._play_cancel = None
         self._connection = None
         self._player = None
-        self._last_voice = None
         self._thread = None
+        self._play_thread = None
+
+    def set_voice(self, choice):
+        with self._lock:
+            self._voice_choice = choice if choice in VOICES else None
+
+    def _duration_locked(self):
+        return len(self._pcm) / PCM_BYTES_PER_SECOND
+
+    def _position_locked(self):
+        duration = self._duration_locked()
+        pos = self._play_offset
+        if self._playing and self._play_started_at is not None:
+            pos += max(0.0, time.monotonic() - self._play_started_at)
+        return min(pos, duration) if duration > 0 else 0.0
+
+    def status(self):
+        with self._lock:
+            return {
+                "text": self._text,
+                "voice_choice": self._voice_choice,
+                "active_voice": self._active_voice,
+                "playing": self._playing,
+                "streaming": self._streaming,
+                "position": self._position_locked(),
+                "duration": self._duration_locked(),
+                "has_audio": bool(self._pcm),
+            }
+
+    def _stop_player_locked(self):
+        self._play_gen += 1
+        if self._playing:
+            self._play_offset = self._position_locked()
+        self._playing = False
+        self._play_started_at = None
+        play_cancel = self._play_cancel
+        self._play_cancel = None
+        player = self._player
+        self._player = None
+        self._data_ready.notify_all()
+        return play_cancel, player
+
+    def pause(self):
+        with self._lock:
+            if not self._playing:
+                return False
+            play_cancel, player = self._stop_player_locked()
+        if play_cancel is not None:
+            play_cancel.set()
+        _terminate_player(player)
+        return True
 
     def stop(self):
         with self._lock:
-            if not self._active:
+            was_active = self._streaming or self._playing
+            if not was_active:
                 return False
-            cancel = self._cancel
+            self._stream_gen += 1
+            self._streaming = False
+            stream_cancel = self._stream_cancel
+            self._stream_cancel = None
             connection = self._connection
-            player = self._player
-            self._active = False
-        if cancel is not None:
-            cancel.set()
+            self._connection = None
+            play_cancel, player = self._stop_player_locked()
+            self._data_ready.notify_all()
+        if stream_cancel is not None:
+            stream_cancel.set()
+        if play_cancel is not None:
+            play_cancel.set()
         if connection is not None:
             try:
                 connection.close()
@@ -177,26 +251,150 @@ class ClipboardSpeech:
     def toggle(self):
         if self.stop():
             return False
-        cancel = threading.Event()
+        return self.speak()
+
+    def speak(self, text=None, voice=None):
+        self.stop()
+        stream_cancel = threading.Event()
         with self._lock:
-            if self._active:
-                return False
-            voice = choose_voice(self._last_voice)
-            self._last_voice = voice
-            self._active = True
-            self._cancel = cancel
-            self._connection = None
-            self._player = None
-            thread = threading.Thread(target=self._run, args=(voice, cancel), daemon=True)
+            chosen = voice if voice in VOICES else (
+                self._voice_choice if self._voice_choice in VOICES else choose_voice(self._last_voice)
+            )
+            self._last_voice = chosen
+            self._active_voice = chosen
+            self._stream_gen += 1
+            gen = self._stream_gen
+            self._streaming = True
+            self._stream_cancel = stream_cancel
+            self._pcm = bytearray()
+            self._play_offset = 0.0
+            self._play_started_at = None
+            if text is not None:
+                self._text = text.strip()
+            thread = threading.Thread(
+                target=self._stream_worker, args=(gen, text, chosen, stream_cancel), daemon=True,
+            )
             self._thread = thread
         thread.start()
         return True
 
-    def _run(self, voice, cancel):
-        connection = None
+    def play_from(self, seconds):
+        with self._lock:
+            if not self._pcm and not self._streaming:
+                return False
+            duration = self._duration_locked()
+            clamped = max(0.0, min(float(seconds), duration)) if duration > 0 else 0.0
+            play_cancel, player = self._stop_player_locked()
+            new_cancel = threading.Event()
+            self._play_gen += 1
+            pgen = self._play_gen
+            self._play_cancel = new_cancel
+            self._playing = True
+            self._play_offset = clamped
+            self._play_started_at = None
+            byte_offset = (int(clamped * PCM_BYTES_PER_SECOND) // PCM_SAMPLE_WIDTH) * PCM_SAMPLE_WIDTH
+            thread = threading.Thread(
+                target=self._play_worker, args=(pgen, byte_offset, new_cancel), daemon=True,
+            )
+            self._play_thread = thread
+        if play_cancel is not None:
+            play_cancel.set()
+        _terminate_player(player)
+        thread.start()
+        return True
+
+    def toggle_play_pause(self):
+        with self._lock:
+            if self._playing:
+                should_pause = True
+                pos = 0.0
+            else:
+                should_pause = False
+                duration = self._duration_locked()
+                if not self._pcm and not self._streaming:
+                    return False
+                pos = 0.0 if (duration > 0 and self._play_offset >= duration - 0.05) else self._play_offset
+        if should_pause:
+            self.pause()
+            return False
+        return self.play_from(pos)
+
+    def seek(self, seconds):
+        with self._lock:
+            duration = self._duration_locked()
+            clamped = max(0.0, min(float(seconds), duration)) if duration > 0 else 0.0
+            was_playing = self._playing
+            if not was_playing:
+                self._play_offset = clamped
+                return clamped
+        self.play_from(clamped)
+        return clamped
+
+    def skip(self, delta_seconds):
+        with self._lock:
+            target = self._position_locked() + float(delta_seconds)
+        return self.seek(target)
+
+    def export_wav(self, path):
+        with self._lock:
+            pcm = bytes(self._pcm)
+        if not pcm:
+            raise ValueError("No audio available to export.")
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(destination), "wb") as wav_file:
+            wav_file.setnchannels(PCM_CHANNELS)
+            wav_file.setsampwidth(PCM_SAMPLE_WIDTH)
+            wav_file.setframerate(PCM_RATE)
+            wav_file.writeframes(pcm)
+        return destination
+
+    def _play_worker(self, pgen, start_byte, cancel):
         player = None
+        cursor = start_byte
         try:
-            text = read_clipboard()
+            while not cancel.is_set():
+                with self._data_ready:
+                    while not cancel.is_set() and cursor >= len(self._pcm) and self._streaming:
+                        self._data_ready.wait(timeout=0.1)
+                    if cancel.is_set() or self._play_gen != pgen:
+                        return
+                    if cursor >= len(self._pcm):
+                        break
+                    chunk = bytes(self._pcm[cursor:cursor + PLAYBACK_CHUNK_BYTES])
+                    cursor += len(chunk)
+                if player is None:
+                    player = _open_player()
+                    with self._lock:
+                        if cancel.is_set() or self._play_gen != pgen:
+                            _terminate_player(player)
+                            player = None
+                            return
+                        self._player = player
+                        self._play_started_at = time.monotonic()
+                player.stdin.write(chunk)
+                player.stdin.flush()
+            if player is not None and not cancel.is_set():
+                player.stdin.close()
+                player.wait()
+        except OSError:
+            pass
+        finally:
+            if cancel.is_set():
+                _terminate_player(player)
+            with self._lock:
+                if self._play_gen == pgen:
+                    if not cancel.is_set():
+                        self._play_offset = self._duration_locked()
+                    self._playing = False
+                    self._play_started_at = None
+                    if self._player is player:
+                        self._player = None
+
+    def _stream_worker(self, gen, explicit_text, voice, cancel):
+        connection = None
+        try:
+            text = read_clipboard() if explicit_text is None else explicit_text.strip()
             if not text:
                 self._notify("Clipboard speech", "Clipboard has no text to read.")
                 return
@@ -208,10 +406,14 @@ class ClipboardSpeech:
                 return
             if cancel.is_set():
                 return
+            with self._lock:
+                if self._stream_gen != gen:
+                    return
+                self._text = text
             print(f"Clipboard speech started ({voice}, {len(text)} chars).", flush=True)
             connection = http.client.HTTPSConnection(GEMINI_HOST, 443, timeout=STREAM_TIMEOUT_SECONDS)
             with self._lock:
-                if cancel.is_set():
+                if cancel.is_set() or self._stream_gen != gen:
                     return
                 self._connection = connection
             body = json.dumps(build_payload(text, voice), ensure_ascii=False).encode("utf-8")
@@ -224,7 +426,7 @@ class ClipboardSpeech:
             response = connection.getresponse()
             if response.status != 200:
                 raise RuntimeError(f"Gemini TTS returned HTTP {response.status}")
-            wrote_audio = False
+            started_playback = False
             while not cancel.is_set():
                 raw_line = response.readline()
                 if not raw_line:
@@ -235,24 +437,19 @@ class ClipboardSpeech:
                 payload_text = line[5:].strip()
                 if not payload_text or payload_text == "[DONE]":
                     continue
-                for pcm in extract_pcm_chunks(payload_text):
-                    if cancel.is_set():
+                chunks = extract_pcm_chunks(payload_text)
+                if not chunks:
+                    continue
+                with self._data_ready:
+                    if cancel.is_set() or self._stream_gen != gen:
                         return
-                    if player is None:
-                        player = _open_player()
-                        with self._lock:
-                            if cancel.is_set():
-                                _terminate_player(player)
-                                player = None
-                                return
-                            self._player = player
-                    player.stdin.write(pcm)
-                    player.stdin.flush()
-                    wrote_audio = True
-            if player is not None and not cancel.is_set():
-                player.stdin.close()
-                player.wait()
-            elif not wrote_audio and not cancel.is_set():
+                    for pcm in chunks:
+                        self._pcm.extend(pcm)
+                    self._data_ready.notify_all()
+                if not started_playback:
+                    started_playback = True
+                    self.play_from(0.0)
+            if not started_playback and not cancel.is_set():
                 self._notify("Clipboard speech", "Gemini TTS returned no audio.")
         except Exception as error:
             if not cancel.is_set():
@@ -264,11 +461,9 @@ class ClipboardSpeech:
                     connection.close()
                 except OSError:
                     pass
-            if cancel.is_set():
-                _terminate_player(player)
-            with self._lock:
-                if self._cancel is cancel:
-                    self._active = False
-                    self._cancel = None
+            with self._data_ready:
+                if self._stream_gen == gen:
+                    self._streaming = False
+                    self._stream_cancel = None
                     self._connection = None
-                    self._player = None
+                    self._data_ready.notify_all()
