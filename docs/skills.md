@@ -15,9 +15,8 @@ CLI flags, component rules, and templates stay in the skill that uses them.
 | Command Code | `~/.commandcode/skills/` | Underscores normalized to hyphens |
 | Antigravity CLI | `~/.gemini/antigravity-cli/skills/` | Underscores normalized to hyphens |
 
-Thus `commit_and_push` and `generate_docs` retain their source names in the
-first four agents and become `commit-and-push` and `generate-docs` in the
-normalized copies.
+Thus `commit_and_push` retains its source name in the first four agents and
+becomes `commit-and-push` in the normalized copies.
 
 Work on this repository's `skills/`, then reinstall to distribute edits.
 Disabled definitions are kept in `disabled-skills/`, outside the installer's
@@ -72,7 +71,7 @@ The links below open the complete rules, including any approval requirements.
 | Skill | Purpose and invocation |
 | --- | --- |
 | [commit_and_push](../skills/commit_and_push/SKILL.md) | Commits and pushes staged changes to the current branch; `/commit_and_push` |
-| [generate_docs](../skills/generate_docs/SKILL.md) | Regenerates repo documentation and slim agent instructions from source; `/generate_docs` |
+| [repository-setup](../skills/repository-setup/SKILL.md) | Repeatable repository setup and health check for `AGENTS.md`, `CLAUDE.md`, `docs/`, and Linear enrollment; `/repository-setup` |
 | [create-github-action-tests](../skills/create-github-action-tests/SKILL.md) | Backfills characterization tests and hosted-runner CI after checking its billing scope; `/create-github-action-tests` |
 | [add-codeview-module](../skills/add-codeview-module/SKILL.md) | Adds a project-specific dashboard tab under `.codeview/modules/`; `/add-codeview-module` |
 | [design-guide](../skills/design-guide/SKILL.md) | Exact interface specifications and runnable component/dashboard references for building or reviewing UI |
@@ -101,5 +100,5 @@ Disabled skills:
 
 The disabled improve-codebase-architecture, codebase-design, domain-modeling,
 and grilling skills retain provenance links to [mattpocock/skills](https://github.com/mattpocock/skills) in
-their own files. `generate_docs` maintains the `CLAUDE.md → AGENTS.md` symlink;
+their own files. `repository-setup` maintains the `CLAUDE.md → AGENTS.md` symlink;
 Antigravity reads root `AGENTS.md`, so no matching `GEMINI.md` link is installed.

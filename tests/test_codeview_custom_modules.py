@@ -104,8 +104,8 @@ class CustomModulesTests(unittest.TestCase):
             {"ask-codex", "ask-cursor", "ask-antigravity"},
         )
         by_skill = {r["name"]: r["runs"] for r in data["skills"]}
-        self.assertNotEqual(by_skill["generate_docs"], ">")
-        self.assertIn("AGENTS.md", by_skill["generate_docs"])
+        self.assertNotEqual(by_skill["repository-setup"], ">")
+        self.assertIn("AGENTS.md", by_skill["repository-setup"])
         self.assertNotEqual(by_skill["create-github-action-tests"], ">")
         self.assertIn("GitHub Actions", by_skill["create-github-action-tests"])
         counts = data["counts"]

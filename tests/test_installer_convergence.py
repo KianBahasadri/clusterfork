@@ -187,12 +187,12 @@ class InstallerConvergenceTests(unittest.TestCase):
         rows = json.loads(roster.read_text())
         rows["servers"] = [server for server in rows["servers"] if server["name"] != "pixellab"]
         roster.write_text(json.dumps(rows))
-        shutil.rmtree(self.repo / "skills/generate_docs")
+        shutil.rmtree(self.repo / "skills/commit_and_push")
         codex = self.repo / "agents/codex.toml"
         codex.write_text(codex.read_text().split("[[hooks.PreToolUse]]", 1)[0])
         self.install()
         files = self.snapshot()
-        self.assertFalse(any("/skills/generate_docs/" in path or "/skills/generate-docs/" in path for path in files))
+        self.assertFalse(any("/skills/commit_and_push/" in path or "/skills/commit-and-push/" in path for path in files))
         self.assertFalse(any("/skills/pixellab/" in path for path in files))
         for key, (mode, value, _) in files.items():
             if mode == 0o600 and isinstance(value, bytes) and key.endswith((".json", ".jsonc", ".toml")):
