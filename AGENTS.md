@@ -22,6 +22,7 @@ Clusterfork is a dotfile-style config installer for multiple AI coding agents.
 - **Issue metadata:** Set an explicit priority and an estimate from the team's configured scale when creating Linear issues, including follow-ups. Preserve any values supplied by the user.
 - **Skill scope:** When asked to modify a skill, always mean the skills in this repo (`skills/`) — never the installed/global skills under `~/.claude/skills/`, `~/.codex/skills/`, or similar.
 - **Official plugins and MCPs only:** Never install or configure third-party plugins or MCP servers—only official first-party plugins/MCPs, with `context7` as the sole third-party exception.
+- **Never commit personal data or real transcripts:** This is a public repository—never commit real dictation transcripts, audio recordings, history excerpts, personal messages, coursework, or lightly adapted/anonymized versions of them into code, prompts, docs, tests, or eval fixtures. Always author 100% synthetic examples from scratch.
 - **Model provider preference:** For non-latency-critical work, prefer Antigravity (`agy`, covered by subscription) first, then Google AI Studio (`GEMINI_API_KEY`) when `agy --print` isn't suitable (e.g., high-frequency background daemons that would spam saved conversations or need no CLI startup overhead); reserve OpenRouter for latency-sensitive paths or when a non-Gemini model is specifically needed.
 
 ## Documentation (read/write)
