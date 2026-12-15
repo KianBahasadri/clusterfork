@@ -20,6 +20,9 @@ def isolated_settings(test, directory):
     patcher = patch.object(rewrite, "SETTINGS_PATH", settings)
     patcher.start()
     test.addCleanup(patcher.stop)
+    metrics_patcher = patch.object(rewrite, "METRICS_LOG", Path(directory) / "metrics.jsonl")
+    metrics_patcher.start()
+    test.addCleanup(metrics_patcher.stop)
 
 
 def long_text(prefix="um preserve this"):
@@ -347,6 +350,31 @@ class ShortDictationPassthroughTests(unittest.TestCase):
             [{"role": "user", "parts": [{"text": 'JSON data to edit:\n{"current_transcript":"hello"}'}]}],
         )
         self.assertEqual(payload["generationConfig"], {"thinkingConfig": {"thinkingLevel": "medium"}})
+
+    def test_gemini_profile_model_routes_50_to_499_word_dictations_to_ai_studio_with_zero_thinking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            metrics = Path(tmp) / "metrics.jsonl"
+            settings.write_text(json.dumps({
+                "dictation_processing": {"default_mode": {"post_processing": {
+                    "prompt": "Keep my voice.", "model": "gemini/gemini-3.8-flash", "variant": "none", "deadline_seconds": 30,
+                }}},
+                "vocabulary": [],
+            }))
+            reply = (200, json.dumps({"candidates": [{"content": {"parts": [{"text": "Clean result."}]}}]}).encode("utf-8"))
+            with (
+                patch.object(rewrite, "SETTINGS_PATH", settings),
+                patch.object(rewrite, "METRICS_LOG", metrics),
+                patch.object(rewrite, "read_history", return_value=[]),
+                patch.object(rewrite, "gemini_api_key", return_value="AIza-fixture"),
+                patch.object(rewrite, "gemini_request", return_value=reply) as request,
+                patch.object(rewrite, "generate") as openrouter_gen,
+            ):
+                self.assertEqual(rewrite.rewrite(long_text("clean this"), {}), "Clean result.")
+            openrouter_gen.assert_not_called()
+            model, payload, _api_key, _deadline = request.call_args.args
+            self.assertEqual(model, "gemini-3.8-flash")
+            self.assertEqual(payload["generationConfig"], {"thinkingConfig": {"thinkingBudget": 0}, "temperature": 0})
 
     def test_gemini_api_key_reads_env_and_dotenv(self):
         with tempfile.TemporaryDirectory() as tmp:

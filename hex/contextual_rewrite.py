@@ -1,6 +1,7 @@
 """Rewrite one dictation with a bounded excerpt of Hex's existing history."""
 
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 import os
@@ -25,6 +26,7 @@ GEMINI_PATH_TEMPLATE = "/v1beta/models/{model}:generateContent"
 DEEPSEEK_FLASH_MODEL = "deepseek/deepseek-v4.1-flash"
 DEEPSEEK_FLASH_PROVIDERS = {"order": ["Wafer", "Fireworks", "BaseTen"], "allow_fallbacks": True}
 VOCABULARY_LOG = SETTINGS_PATH.with_name("vocabulary-auto-added.jsonl")
+METRICS_LOG = SETTINGS_PATH.with_name("metrics.jsonl")
 HISTORY_WORD_LIMIT = 2000
 LONG_DICTATION_WORDS = 50
 ULTRA_LONG_DICTATION_WORDS = 500
@@ -356,7 +358,7 @@ def gemini_request(model, payload, api_key, deadline):
         connection.close()
 
 
-def generate_from_gemini(prompt, deadline, *, model=ULTRA_LONG_MODEL, effort=ULTRA_LONG_EFFORT):
+def generate_from_gemini(prompt, deadline, *, model=ULTRA_LONG_MODEL, effort=ULTRA_LONG_EFFORT, temperature=None):
     api_key = gemini_api_key()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is missing")
@@ -366,8 +368,15 @@ def generate_from_gemini(prompt, deadline, *, model=ULTRA_LONG_MODEL, effort=ULT
     }
     if system_text is not None:
         payload["systemInstruction"] = {"parts": [{"text": system_text}]}
-    if effort:
-        payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
+    gen_config = {}
+    if effort == "none":
+        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+    elif effort:
+        gen_config["thinkingConfig"] = {"thinkingLevel": effort}
+    if temperature is not None:
+        gen_config["temperature"] = temperature
+    if gen_config:
+        payload["generationConfig"] = gen_config
     status, body = gemini_request(model, payload, api_key, deadline)
     if status != 200:
         raise RuntimeError(f"Gemini generation returned HTTP {status}")
@@ -442,6 +451,21 @@ def is_refusal(raw, output):
     return any(phrase in out_norm and phrase not in raw_norm for phrase in REFUSAL_PHRASES)
 
 
+def prompt_fingerprint(profile_prompt):
+    digest = hashlib.sha256((INSTRUCTIONS + "\n" + (profile_prompt or "")).encode("utf-8")).hexdigest()
+    return digest[:8]
+
+
+def record_metric(record):
+    try:
+        METRICS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(METRICS_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as log:
+            log.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def deadline_expired(_signum, _frame):
     raise TimeoutError("Rewrite deadline reached")
 
@@ -457,9 +481,15 @@ def rewrite(text, context):
         )
         return text
     previous_handler = None
+    started_at = time.monotonic()
+    model_label = "unknown"
+    variant_label = "default"
+    prompt_sha = ""
+    refusal_fallback = False
     try:
         settings = json.loads(SETTINGS_PATH.read_text())
         profile = settings["dictation_processing"]["default_mode"]["post_processing"]
+        prompt_sha = prompt_fingerprint(profile.get("prompt", ""))
         ultra_long = word_count >= ULTRA_LONG_DICTATION_WORDS
         budget = ULTRA_LONG_DEADLINE_SECONDS if ultra_long else max(1, min(profile.get("deadline_seconds", 30), 27))
         deadline = time.monotonic() + budget
@@ -469,15 +499,26 @@ def rewrite(text, context):
         history = read_history(context, now_ms)
         prompt = build_prompt(text, context, history, settings)
         if ultra_long:
-            generated = generate_from_gemini(prompt, deadline)
             model_label = f"gemini/{ULTRA_LONG_MODEL}"
             variant_label = ULTRA_LONG_EFFORT
+            generated = generate_from_gemini(prompt, deadline)
+        elif (profile.get("model") or "").startswith("gemini/"):
+            model_label = profile["model"]
+            variant_label = profile.get("variant") or "none"
+            generated = generate_from_gemini(
+                prompt,
+                deadline,
+                model=model_label.removeprefix("gemini/"),
+                effort=variant_label,
+                temperature=0,
+            )
         else:
-            generated = generate(prompt, profile, deadline)
             model_label = profile.get("model") or "default"
             variant_label = profile.get("variant") or "default"
+            generated = generate(prompt, profile, deadline)
         output, _ = parse_rewrite(generated)
         if is_refusal(text, output):
+            refusal_fallback = True
             print(
                 f"contextual-rewrite: {model_label} refused; retrying with "
                 f"{REFUSAL_FALLBACK_PROFILE['model']}#{REFUSAL_FALLBACK_PROFILE['variant']}",
@@ -489,6 +530,20 @@ def rewrite(text, context):
                 raise ValueError("Rewrite refused")
             model_label = REFUSAL_FALLBACK_PROFILE["model"]
             variant_label = REFUSAL_FALLBACK_PROFILE["variant"]
+        latency_ms = round((time.monotonic() - started_at) * 1000)
+        record_metric({
+            "kind": "rewrite",
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "model": model_label,
+            "variant": variant_label,
+            "prompt_sha": prompt_sha,
+            "raw_words": word_count,
+            "final_words": len(output.split()),
+            "latency_ms": latency_ms,
+            "emdash_added": max(0, output.count("\u2014") - text.count("\u2014")),
+            "refusal_fallback": refusal_fallback,
+            "ok": True,
+        })
         history_words = sum(len(entry["text"].split()) for entry in history)
         print(
             f"contextual-rewrite: used {len(history)} earlier dictations ({history_words} words); "
@@ -497,6 +552,20 @@ def rewrite(text, context):
         )
         return output
     except Exception as error:
+        record_metric({
+            "kind": "rewrite",
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "model": model_label,
+            "variant": variant_label,
+            "prompt_sha": prompt_sha,
+            "raw_words": word_count,
+            "final_words": word_count,
+            "latency_ms": round((time.monotonic() - started_at) * 1000),
+            "emdash_added": 0,
+            "refusal_fallback": refusal_fallback,
+            "ok": False,
+            "error": type(error).__name__,
+        })
         print(f"contextual-rewrite: {type(error).__name__}; preserving input", file=sys.stderr)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)

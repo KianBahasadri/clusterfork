@@ -76,7 +76,9 @@
   {
     "term": "Kian",
     "sounds_like": [
-      "Qion"
+      "Qion",
+      "Keon",
+      "key on"
     ]
   },
   {
@@ -130,5 +132,12 @@
   },
   {
     "term": "Kobo Clara"
+  },
+  {
+    "term": "onQ",
+    "sounds_like": [
+      "OnCue",
+      "on queue"
+    ]
   }
 ]

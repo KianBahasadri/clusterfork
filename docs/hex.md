@@ -52,7 +52,7 @@ pane. The installer does not write Hex's approval state. Unchanged config
 bytes are not rewritten, preserving an existing approval. The transformation
 template keeps its old Luna wording because changing its bytes would invalidate
 this machine's approved configuration; Luna is no longer the rewrite model.
-The actual model comes from `hex/rewrite.json`, which selects DeepSeek V4.1 Flash on OpenRouter (`variant: "none"`).
+The actual model comes from `hex/rewrite.json`, which selects Gemini 3.8 Flash on Google AI Studio (`gemini/gemini-3.8-flash`, `variant: "none"`).
 The helper still bounds its history excerpt to 2000 words, matching the
 template's total-word-limit description. Hex-owned `AGENTS.md`, `hex.d.ts`,
 and `tsconfig.json` are left alone. Run
@@ -396,17 +396,17 @@ contradictions instead of guessing. Number formatting can follow the context
 of the draft. `@HOME@` is expanded during installation
 in the personal Guaranine repository reference.
 
-`hex/rewrite.json` selects `deepseek/deepseek-v4.1-flash` (`variant: "none"`),
+`hex/rewrite.json` selects `gemini/gemini-3.8-flash` (`variant: "none"`),
 with a 30-second deadline. The helper reads these values from the saved Global
 profile. Dictations shorter than **50 words** (and empty or non-letter inputs)
 short-circuit in-process inside `hex.config.ts` and return the transcript
 immediately without spawning Python; dictations of **50–499 words** (and short
-explicit `typed-text` transforms) run the contextual rewrite over OpenRouter HTTPS
-(`https://openrouter.ai/api/v1/chat/completions`, reading `OPENROUTER_API_KEY`
-from the environment or `~/.config/clusterfork/.env`, disabling reasoning when
-`variant` is `"none"`, preferring `Wafer`/`Fireworks`/`BaseTen` for DeepSeek
-Flash, and splitting instructions from `JSON data to edit:` into `system` and
-`user` messages for prefix caching) with a 27-second helper deadline; dictations
+explicit `typed-text` transforms) route directly to Google AI Studio HTTPS when
+`model` starts with `gemini/` (`thinkingBudget: 0` when `variant` is `"none"`,
+`temperature: 0`, reading `GEMINI_API_KEY` from the environment or
+`~/.config/clusterfork/.env`), or fall back to OpenRouter HTTPS
+(`https://openrouter.ai/api/v1/chat/completions`, reading `OPENROUTER_API_KEY`)
+for non-Gemini models, with a 27-second helper deadline; dictations
 of **500 words or more** route directly to Google AI Studio HTTPS
 (`https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent`,
 reading `GEMINI_API_KEY` from the environment or `~/.config/clusterfork/.env`,
@@ -498,8 +498,21 @@ wanted again. The original machine's pre-change backup remains local under
 ## Private state and diagnostics
 
 History, recordings, downloaded models, credentials, local API registrations,
-Hex approval state, vocabulary review watermarks, and automatic-addition logs
-are runtime data and are not installed from or exported to this repository.
+Hex approval state, vocabulary review watermarks, automatic-addition logs, and
+structured metrics (`~/.local/share/hex/metrics.jsonl`, mode `0600`) are
+runtime data and are not installed from or exported to this repository.
+`contextual_rewrite.py` records one JSON line per rewrite (`model`, `variant`,
+`prompt_sha`, word counts, `latency_ms`, `emdash_added`, fallback/error status)
+and `clipboard_speech.py` records one JSON line per Numpad 8 TTS run (`model`,
+`voice`, `chars`, `ttfa_ms`, `total_ms`, `audio_s`, error status). Use
+`python3 hex/eval.py` to inspect metrics and compare models without guessing:
+
+```bash
+python3 hex/eval.py report                   # offline summary from history.json + metrics.jsonl (free)
+python3 hex/eval.py asr --clips 12           # paired local replay across installed ASR models (free)
+python3 hex/eval.py rewrite --runs 1 --judge # 25-case suite (hex/eval_cases.json) + batched agy --print judge
+```
+
 The installer never reads or copies dictation history. Seed vocabulary and the
 personal spelling reference are intentionally tracked; review additions before
 committing them.

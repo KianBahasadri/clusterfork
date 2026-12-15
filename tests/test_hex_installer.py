@@ -130,7 +130,7 @@ class HexInstallerTests(unittest.TestCase):
             self.assertEqual(self.mode[key], self.original[key])
         self.assertEqual(self.mode["transformations"], ["conversation-context", "lowercase", "no-trailing-punctuation"])
         profile = self.mode["post_processing"]
-        self.assertEqual(profile["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(profile["model"], "gemini/gemini-3.8-flash")
         self.assertEqual(profile["variant"], "none")
         self.assertFalse(profile["enabled"])
         self.assertEqual(profile["future_option"], "keep")

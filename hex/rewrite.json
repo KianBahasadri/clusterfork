@@ -1,6 +1,6 @@
 {
   "deadline_seconds": 30,
   "enabled": false,
-  "model": "deepseek/deepseek-v4.1-flash",
+  "model": "gemini/gemini-3.8-flash",
   "variant": "none"
 }

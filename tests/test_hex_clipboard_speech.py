@@ -15,6 +15,13 @@ import clipboard_speech as speech
 
 
 class ClipboardSpeechTests(unittest.TestCase):
+    def setUp(self):
+        self._metrics_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._metrics_dir.cleanup)
+        patcher = patch.object(speech, "METRICS_LOG", Path(self._metrics_dir.name) / "metrics.jsonl")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_choose_voice_rotates_within_core_six_without_repeating_previous(self):
         for prev in speech.VOICES:
             for _ in range(15):

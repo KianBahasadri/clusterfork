@@ -1,6 +1,7 @@
 """Stream clipboard text aloud via Google AI Studio Gemini TTS and PipeWire."""
 
 import base64
+from datetime import datetime, timezone
 import http.client
 import json
 import os
@@ -26,6 +27,7 @@ PCM_BYTES_PER_SECOND = PCM_RATE * PCM_CHANNELS * PCM_SAMPLE_WIDTH
 PLAYBACK_LATENCY = "50ms"
 PLAYBACK_CHUNK_BYTES = 4800
 DOTENV_PATH = Path.home() / ".config/clusterfork/.env"
+METRICS_LOG = Path.home() / ".local/share/hex/metrics.jsonl"
 CLIPBOARD_TIMEOUT_SECONDS = 3.0
 STREAM_TIMEOUT_SECONDS = 20.0
 MAX_CHARS = 12000
@@ -97,6 +99,16 @@ def extract_pcm_chunks(event_json):
             if isinstance(encoded, str) and encoded:
                 chunks.append(base64.b64decode(encoded))
     return chunks
+
+
+def _record_metric(record):
+    try:
+        METRICS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(METRICS_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as log:
+            log.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _notify(title, body):
@@ -411,6 +423,7 @@ class ClipboardSpeech:
                     return
                 self._text = text
             started_at = time.monotonic()
+            ttfa_ms = None
             print(f"Clipboard speech started ({voice}, {len(text)} chars).", flush=True)
             connection = http.client.HTTPSConnection(GEMINI_HOST, 443, timeout=STREAM_TIMEOUT_SECONDS)
             with self._lock:
@@ -458,14 +471,49 @@ class ClipboardSpeech:
                 total_ms = round((time.monotonic() - started_at) * 1000)
                 with self._lock:
                     audio_s = self._duration_locked()
+                _record_metric({
+                    "kind": "tts",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "model": TTS_MODEL,
+                    "voice": voice,
+                    "chars": len(text),
+                    "ttfa_ms": ttfa_ms,
+                    "total_ms": total_ms,
+                    "audio_s": round(audio_s, 2),
+                    "ok": True,
+                })
                 print(
                     f"Clipboard speech stream finished ({chunk_count} chunks, {audio_s:.1f}s audio in {total_ms}ms).",
                     flush=True,
                 )
             elif not started_playback and not cancel.is_set():
+                _record_metric({
+                    "kind": "tts",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "model": TTS_MODEL,
+                    "voice": voice,
+                    "chars": len(text),
+                    "ttfa_ms": None,
+                    "total_ms": round((time.monotonic() - started_at) * 1000),
+                    "audio_s": 0.0,
+                    "ok": False,
+                    "error": "NoAudio",
+                })
                 self._notify("Clipboard speech", "Gemini TTS returned no audio.")
         except Exception as error:
             if not cancel.is_set():
+                _record_metric({
+                    "kind": "tts",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "model": TTS_MODEL,
+                    "voice": voice,
+                    "chars": len(text) if "text" in locals() and isinstance(text, str) else 0,
+                    "ttfa_ms": ttfa_ms if "ttfa_ms" in locals() else None,
+                    "total_ms": round((time.monotonic() - started_at) * 1000) if "started_at" in locals() else 0,
+                    "audio_s": 0.0,
+                    "ok": False,
+                    "error": type(error).__name__,
+                })
                 print(f"Clipboard speech failed ({type(error).__name__}): {error}", flush=True)
                 self._notify("Clipboard speech failed", str(error))
         finally:
