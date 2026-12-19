@@ -50,6 +50,7 @@ Paths below are relative to the repository unless prefixed with `~`.
 | `statusline/cursor/statusline.sh`, `statusline/cursor/usage-fetch.py` | `~/.cursor/statusline.sh`, `~/.cursor/cursor-usage-fetch.py` |
 | `statusline/codex/statusline.config.toml` | `~/.local/share/clusterfork-auth/codex/statusline.config.toml`, linked from `~/.codex/clusterfork-statusline.toml` |
 | `hex/{contextual_rewrite,vocabulary_review}.py`, rendered `hex/{hex.config.ts,CONVERSATION_CONTEXT.md}.in` | `~/.config/hex/`; optional when Hex is installed, see [Hex dictation](hex.md) |
+| `hex/asoundrc` | `~/.config/alsa/asoundrc` (when PipeWire is installed, routes ALSA `default` to PipeWire) |
 | `hex/hex-vocabulary-review.service` | `~/.config/systemd/user/hex-vocabulary-review.service` |
 | `hex/linear_*`, `hex/linear-agent.md`, `hex/linear-workspace.json`, and the OpenCode plugin | `~/.config/hex/linear/`, including the execution and read-only preview agents and workspace MCP config |
 | `hex/hex-linear-issue.service` and Linear Dictation desktop entry | `~/.config/systemd/user/` and `~/.local/share/applications/` |

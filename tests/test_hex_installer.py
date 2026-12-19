@@ -207,9 +207,11 @@ class HexInstallerTests(unittest.TestCase):
         self.assertIn('action: hex_upload_clipboard, resource: "*", effect: deny', preview)
         self.assertIn('action: hex_notify, resource: "*", effect: deny', preview)
         self.assertTrue((self.home / ".local/share/applications" / installer.LINEAR_DESKTOP).is_file())
+        self.assertEqual((self.home / ".config/alsa/asoundrc").read_bytes(), (ROOT / "hex/asoundrc").read_bytes())
         self.assertIn(["/fake/systemctl", "--user", "enable", "--now", installer.LINEAR_UNIT], self.processes)
         files = [*self.config.rglob("*.py"), self.config / "hex.config.ts", plugin,
-                 workspace / "opencode.json", *(self.home / ".config/systemd/user").glob("*.service")]
+                 workspace / "opencode.json", self.home / ".config/alsa/asoundrc",
+                 *(self.home / ".config/systemd/user").glob("*.service")]
         timestamps = {path: path.stat().st_mtime_ns for path in files}
         self.commands.clear()
         self.processes.clear()

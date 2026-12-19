@@ -21,6 +21,9 @@ uv run --no-project python hex/install.py
 ```
 
 The source files and destinations are listed in [Installation](installation.md).
+When PipeWire is installed, the installer also writes `~/.config/alsa/asoundrc`
+so Hex's ALSA sound-effect output uses PipeWire and follows the active default
+output sink (speakers, HDMI, or headphones).
 The installer also writes `~/.config/hex/linear/opencode.json`, the workspace
 configuration for Linear requests. That workspace enables `linear` and disables
 the shared-roster servers plus `opencode_console`, so unrelated MCP servers do

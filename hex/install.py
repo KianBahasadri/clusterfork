@@ -230,6 +230,8 @@ def install(home, microphone=None):
     linear_changed = install_linear_shortcut(home)
     extension_changed = install_focus_extension(home)
     install_browser_extension(home)
+    if shutil.which("pipewire"):
+        write_changed(home / ".config/alsa/asoundrc", (SOURCE / "asoundrc").read_bytes())
     if microphone:
         source = SOURCE / "microphones" / microphone
         for name, destination in (
