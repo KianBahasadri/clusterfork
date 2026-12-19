@@ -338,7 +338,7 @@ printf '    %-5s %-18s %s\n' cl "claude" "--dangerously-skip-permissions --effor
 printf '    %-5s %-18s %s\n' cmd "cmd" "--trust --resume --yolo (explicit yolo flags skip --resume)"
 printf '    %-5s %-18s %s\n' cc "codex resume" "--yolo"
 printf '    %-5s %-18s %s\n' ca "cursor-agent" "--yolo"
-printf '    %-5s %-18s %s\n' ag "agy" "--dangerously-skip-permissions; trusts \$PWD and adds --continue when bare"
+printf '    %-5s %-18s %s\n' ag "agy" "--dangerously-skip-permissions; trusts \$PWD and resumes \$PWD session when bare"
 printf '    %-5s %-18s %s\n' gk "grok" ""
 printf '    %-5s %-18s %s\n' chrome "prime-run google-chrome" "--ozone-platform=x11 --remote-debugging-port=9222 (background)"
 printf '    %-5s %-18s %s\n' codeview "bin/codeview" "start|stop|restart|reload|status|open (no args = start)"

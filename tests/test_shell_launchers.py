@@ -718,6 +718,60 @@ class MockTmuxTests(unittest.TestCase):
         self.assertNotIn("--continue", log)
         self.assertNotIn("--resume", log)
 
+    def test_ag_bare_rejects_cross_workspace_poisoned_cache_via_summaries_db(self):
+        import sqlite3
+        import urllib.parse
+
+        target = self.tmp_path / "proj (2026)"
+        other = self.tmp_path / "other"
+        empty_dir = self.tmp_path / "fresh"
+        for directory in (target, other, empty_dir):
+            directory.mkdir()
+        ag_root = self.tmp_path / ".gemini/antigravity-cli"
+        (ag_root / "cache").mkdir(parents=True, exist_ok=True)
+        for cid in ("conv-other", "conv-target", "conv-subagent", "conv-headless"):
+            (ag_root / "brain" / cid).mkdir(parents=True, exist_ok=True)
+
+        # Mimic agy percent-encoding parentheses in file:// workspace_uris.
+        target_uri = "file://" + urllib.parse.quote(str(target), safe="/")
+        other_uri = "file://" + urllib.parse.quote(str(other), safe="/")
+        con = sqlite3.connect(str(ag_root / "conversation_summaries.db"))
+        con.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, "
+            "last_modified_time TEXT, step_count INTEGER, parent_conversation_id TEXT, nesting_depth INTEGER)"
+        )
+        con.executemany(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("conv-other", "Other Repo", json.dumps([other_uri]), "2026-12-19 22:00:00+00:00", 50, "", 0),
+                ("conv-target", "Target Repo", json.dumps([target_uri]), "2026-12-19 21:00:00+00:00", 40, "", 0),
+                ("conv-subagent", "", json.dumps([target_uri]), "2026-12-19 22:30:00+00:00", 12, "conv-target", 1),
+                ("conv-headless", "", json.dumps([target_uri]), "2026-12-19 22:45:00+00:00", 2, "", 0),
+            ],
+        )
+        con.commit()
+        con.close()
+
+        # Poison last_conversations.json for both target and empty_dir with conv-other.
+        (ag_root / "cache/last_conversations.json").write_text(
+            json.dumps({str(target): "conv-other", str(empty_dir): "conv-other"})
+        )
+
+        # Target rejects poisoned conv-other, skips subagent and 2-step headless run, and resumes conv-target.
+        self.log.unlink(missing_ok=True)
+        self._script_run(f"'source bash_profile.sh; cd \"{target}\" && ag'")
+        log = self._log()
+        self.assertIn("--resume conv-target", log)
+        self.assertNotIn("conv-other", log)
+
+        # Directory with no matching conversation in summaries DB rejects poisoned conv-other and starts fresh.
+        self.log.unlink(missing_ok=True)
+        self._script_run(f"'source bash_profile.sh; cd {empty_dir} && ag'")
+        log = self._log()
+        self.assertNotIn("--resume", log)
+        self.assertNotIn("--continue", log)
+
     def test_tmux_failure_propagates(self):
         self.log.unlink(missing_ok=True)
         env = {**self.base_env, "MOCK_TMUX_FAIL": "1", "MOCK_TMUX_EXIT_CODE": "42"}
