@@ -79,7 +79,11 @@ with recording startup (when not already muted and not a Bluetooth or
 headphone/headset sink) and unmutes after Hex's post-release tail (or
 immediately on cancel, error, or shutdown), and saves in-progress dictations via
 `hex dictation stop` on service shutdown or unexpected error rather than
-cancelling them. **Tap numpad `8`** (`speak-clipboard`, `KP_Up` / `KP_8`,
+cancelling them. While a paste dictation is active, `hex-linear-issue.service`
+polls `hex status` every 3 seconds and, if Hex leaves `recording` state on its
+own (for example after a Bluetooth mic drop), restores audio mute, clears the
+dead lock on the next press, and sends a critical desktop notification
+immediately. **Tap numpad `8`** (`speak-clipboard`, `KP_Up` / `KP_8`,
 working with Num Lock on or off) to stream the current Wayland clipboard text
 aloud via Google AI Studio `gemini-3.8-flash-lite-tts` (`hex/clipboard_speech.py`,
 rotating randomly among the 6 core voices `Puck`, `Charon`, `Kore`, `Fenrir`,

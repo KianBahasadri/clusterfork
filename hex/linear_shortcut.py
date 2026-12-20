@@ -53,6 +53,8 @@ PASTE_SHIFT_POLL_SECONDS = 0.25
 PASTE_SHIFT_RESTORE_TIMEOUT_SECONDS = 90
 WPCTL_TIMEOUT_SECONDS = 2
 AUDIO_UNMUTE_DELAY_SECONDS = 0.26
+CAPTURE_GUARD_POLL_SECONDS = 3.0
+CAPTURE_GUARD_GRACE_SECONDS = 5.0
 _PASTE_SHIFT_LOCK = Lock()
 _paste_shift_gen = 0
 _paste_shift_active = False
@@ -133,10 +135,10 @@ def focused_title():
     return None
 
 
-def notify(title, message):
+def notify(title, message, *, urgent=False):
+    command = [*NOTIFY, *(["--urgency=critical"] if urgent else []), "--", title, escape(message, quote=False)]
     try:
-        subprocess.run([*NOTIFY, "--", title, escape(message, quote=False)], text=True,
-                       capture_output=True, timeout=5, check=True)
+        subprocess.run(command, text=True, capture_output=True, timeout=5, check=True)
     except (OSError, subprocess.SubprocessError) as error:
         print(f"Linear notification failed ({type(error).__name__}).")
 
@@ -543,9 +545,36 @@ def capture_paste(released, cancelled, stopping, *, terminal=False):
         discarded = False
         try:
             print(f"Hex {label} {dictation_id} started recording.")
+            guard_deadline = time.monotonic() + CAPTURE_GUARD_GRACE_SECONDS
+            next_guard = time.monotonic() + CAPTURE_GUARD_POLL_SECONDS
+            seen_recording = False
             while not released.wait(0.25):
                 if stopping.is_set():
                     break
+                now = time.monotonic()
+                if now < next_guard:
+                    continue
+                next_guard = now + CAPTURE_GUARD_POLL_SECONDS
+                try:
+                    live = hex_command("status", timeout=5)
+                except (OSError, ValueError, subprocess.SubprocessError, FilingError):
+                    continue
+                state = (live.get("capture") or {}).get("state")
+                if state == "recording":
+                    seen_recording = True
+                    continue
+                if state in {"idle", "transcribing"} and (seen_recording or now >= guard_deadline):
+                    audio_mute.restore()
+                    submitted = True
+                    print(f"Hex {label} {dictation_id} stopped unexpectedly (state={state}); aborting wait.")
+                    if terminal and shift_gen is not None and not stopping.is_set():
+                        Thread(target=_restore_paste_with_shift, args=(shift_gen, stopping), daemon=True).start()
+                    notify(
+                        "Hex dictation stopped unexpectedly",
+                        f"Hex left recording state ({state}). Your partial audio may be saved in Hex History.",
+                        urgent=True,
+                    )
+                    return
             if cancelled.is_set() and not stopping.is_set():
                 audio_mute.restore()
                 discarded = True
@@ -787,12 +816,16 @@ def listen(dry_run):
                 if paste_locked:
                     if active_shortcut != name:
                         return
-                    paste_locked = False
-                    paste_unlocking = name
-                    if released is not None:
-                        released.set()
-                    released = active_shortcut = paste_cancel = None
-                    return
+                    if recording is None or not recording.is_alive():
+                        paste_locked = False
+                        released = active_shortcut = paste_cancel = None
+                    else:
+                        paste_locked = False
+                        paste_unlocking = name
+                        if released is not None:
+                            released.set()
+                        released = active_shortcut = paste_cancel = None
+                        return
                 if paste_tap_timer is not None:
                     if active_shortcut != name:
                         return

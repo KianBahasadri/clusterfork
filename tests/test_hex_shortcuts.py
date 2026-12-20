@@ -306,6 +306,18 @@ class ShortcutTests(unittest.TestCase):
             self.assertEqual(rec3.options, {"terminal": False})
         self.run_shortcuts(scenario)
 
+    def test_paste_shortcut_resets_dead_lock_and_starts_new_recording(self):
+        def scenario():
+            self.tap(1000, name=shortcut.TERMINAL_PASTE_SHORTCUT)
+            self.emit("Activated", 1150, name=shortcut.TERMINAL_PASTE_SHORTCUT)
+            self.emit("Deactivated", 1200, name=shortcut.TERMINAL_PASTE_SHORTCUT)
+            (_args, rec1) = self.calls(shortcut.capture_paste)[0]
+            rec1.is_alive.return_value = False
+            self.emit("Activated", 5000, name=shortcut.TERMINAL_PASTE_SHORTCUT)
+            self.assertEqual(len(self.calls(shortcut.capture_paste)), 2)
+
+        self.run_shortcuts(scenario)
+
     def test_transcription_blocks_another_recording_but_allows_a_text_request(self):
         def scenario():
             self.emit("Activated", 1000, name=shortcut.TYPING_SHORTCUT)
@@ -1076,6 +1088,35 @@ class AudioMuteTests(unittest.TestCase):
               patch.object(shortcut, "notify")):
             shortcut.capture_paste(Event(), Event(), Event(), terminal=False)
         self.assertEqual(events, ["mute-start", ("mute-restore", 0.0)])
+
+    def test_capture_paste_guard_notifies_and_aborts_when_hex_stops_recording(self):
+        statuses = iter([
+            {"capture": {"state": "idle"}},
+            {"capture": {"state": "recording"}},
+            {"capture": {"state": "transcribing"}},
+        ])
+        calls = []
+        restores = []
+
+        def fake_hex(*args, **_kwargs):
+            calls.append(args)
+            if args == ("status",):
+                return next(statuses)
+            return {}
+
+        fake_mute = SimpleNamespace(restore=lambda **kw: restores.append(kw.get("delay", 0.0)))
+        with (patch.object(shortcut, "CAPTURE_GUARD_POLL_SECONDS", 0.0),
+              patch.object(shortcut, "start_audio_mute", return_value=fake_mute),
+              patch.object(shortcut, "hex_command", side_effect=fake_hex),
+              patch.object(shortcut, "notify") as fake_notify,
+              patch.object(shortcut.Event, "wait", return_value=False)):
+            shortcut.capture_paste(Event(), Event(), Event(), terminal=False)
+
+        self.assertEqual(calls, [("status",), ("dictation", "start"), ("status",), ("status",)])
+        self.assertIn(0.0, restores)
+        fake_notify.assert_called_once()
+        self.assertEqual(fake_notify.call_args.kwargs.get("urgent"), True)
+        self.assertIn("transcribing", fake_notify.call_args.args[1])
 
 
 if __name__ == "__main__":
