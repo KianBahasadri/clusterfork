@@ -9,6 +9,9 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 CLUSTERFORK_CONFIG_DIR="$HOME/.config/clusterfork"
 DOTENV_SRC="$REPO_DIR/.env"
+if [[ ! -f "$DOTENV_SRC" && -f "$CLUSTERFORK_CONFIG_DIR/.env" ]]; then
+  DOTENV_SRC="$CLUSTERFORK_CONFIG_DIR/.env"
+fi
 LOCAL_ENV_DEST="$CLUSTERFORK_CONFIG_DIR/bash_profile.sh"
 SYSTEMD_DEST_DIR="$CLUSTERFORK_CONFIG_DIR/systemd"
 ROTATE_AUTH_DEST="$CLUSTERFORK_CONFIG_DIR/scripts/rotate_auth.py"
@@ -263,7 +266,7 @@ printf '  clusterfork  ›  installing config\n'
 printf '  from  %s\n\n' "$(tildify "$REPO_DIR")"
 
 command -v python3 >/dev/null || fail "python3 is required" "Needed by the rotate-* commands."
-[[ -f "$DOTENV_SRC" ]] || fail "missing $(tildify "$DOTENV_SRC")" "Create it in the repo root with your local environment values."
+[[ -f "$DOTENV_SRC" ]] || fail "missing $(tildify "$DOTENV_SRC")" "Create ~/.config/clusterfork/.env (or .env in the repo root) with your local environment values."
 timeout 45s python3 -B "$REPO_DIR/scripts/install_agent_configs.py" "$REPO_DIR"
 
 # Ensure ~/.bashrc sources clusterfork. Keep $HOME literal so it stays portable,

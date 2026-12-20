@@ -166,7 +166,8 @@ def install(repo):
     agents = repo / "agents"
     root = home / ".config/clusterfork"
     statusline = repo / "statusline"
-    dotenv = load_dotenv(repo / ".env")
+    dotenv_path = repo / ".env" if (repo / ".env").is_file() else root / ".env"
+    dotenv = load_dotenv(dotenv_path)
     roster = load_roster(agents / "mcp-servers.json")
     files, directories, drops, links = {}, set(), set(), {}
 
@@ -209,7 +210,7 @@ def install(repo):
         source = repo / relative
         executable = relative == "scripts/rotate_auth.py" or source.stat().st_mode & 0o111
         write(root / relative, source.read_bytes(), 0o755 if executable else 0o644)
-    write(root / ".env", (repo / ".env").read_bytes())
+    write(root / ".env", dotenv_path.read_bytes())
     write(home / ".tmux.conf", (repo / "tmux.conf").read_bytes(), 0o644)
     check_path(home, home / ".bashrc", "file")
 
