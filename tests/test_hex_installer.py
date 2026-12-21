@@ -138,7 +138,7 @@ class HexInstallerTests(unittest.TestCase):
         self.assertEqual(self.microphone, "My own USB microphone")
         self.assertIn({"term": "PrivateLocalName"}, self.vocabulary)
         self.assertIn({"term": "kObO", "sounds_like": ["my existing alias"]}, self.vocabulary)
-        self.assertIn({"term": "gUaRaNiNe", "sounds_like": ["my custom alias", "GURNEY", "burning", "grinning"]}, self.vocabulary)
+        self.assertIn({"term": "gUaRaNiNe", "sounds_like": ["my custom alias", "GURNEY", "burning", "grinning", "groening", "guernin", "guernium", "guaranean"]}, self.vocabulary)
         for path, content in self.private.items():
             self.assertEqual(path.read_bytes(), content)
         # Quoted/space-containing homes are encoded as a literal argv string.

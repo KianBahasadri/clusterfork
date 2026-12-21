@@ -6,29 +6,21 @@
     ]
   },
   {
-    "term": "opencode go",
-    "sounds_like": [
-      "open code goal"
-    ]
-  },
-  {
     "term": "guaranine",
     "sounds_like": [
       "gurney",
       "burning",
-      "grinning"
+      "grinning",
+      "groening",
+      "guernin",
+      "guernium",
+      "guaranean"
     ]
   },
   {
     "term": "roku",
     "sounds_like": [
       "loku"
-    ]
-  },
-  {
-    "term": "linear issue",
-    "sounds_like": [
-      "linear ratio"
     ]
   },
   {
@@ -50,24 +42,6 @@
     ]
   },
   {
-    "term": "commit",
-    "sounds_like": [
-      "come in"
-    ]
-  },
-  {
-    "term": "deploy",
-    "sounds_like": [
-      "the blue"
-    ]
-  },
-  {
-    "term": "cursor",
-    "sounds_like": [
-      "crystal"
-    ]
-  },
-  {
     "term": "tmux",
     "sounds_like": [
       "T-MUX"
@@ -79,12 +53,6 @@
       "Qion",
       "Keon",
       "key on"
-    ]
-  },
-  {
-    "term": "once you're done",
-    "sounds_like": [
-      "on to god"
     ]
   },
   {
@@ -100,38 +68,20 @@
     ]
   },
   {
-    "term": "vi",
-    "sounds_like": [
-      "v"
-    ]
-  },
-  {
-    "term": "commit and push",
-    "sounds_like": [
-      "comission push",
-      "coming in for"
-    ]
-  },
-  {
-    "term": "Calibre Web"
-  },
-  {
-    "term": "Qbittorent",
+    "term": "qBittorrent",
     "sounds_like": [
       "cupa torrent"
     ]
   },
   {
-    "term": "agents.md",
+    "term": "AGENTS.md",
     "sounds_like": [
-      "agents study"
+      "agents study",
+      "agents md"
     ]
   },
   {
     "term": "Kobo"
-  },
-  {
-    "term": "Kobo Clara"
   },
   {
     "term": "onQ",
@@ -145,6 +95,142 @@
     "sounds_like": [
       "P Rex",
       "P-Rex"
+    ]
+  },
+  {
+    "term": "Qwen",
+    "sounds_like": [
+      "Quen",
+      "Quinn",
+      "Kwen"
+    ]
+  },
+  {
+    "term": "Clusterfork"
+  },
+  {
+    "term": "OAuth",
+    "sounds_like": [
+      "O auth"
+    ]
+  },
+  {
+    "term": "Antigravity",
+    "sounds_like": [
+      "anti-gravity",
+      "anti gravity"
+    ]
+  },
+  {
+    "term": "Hermes",
+    "sounds_like": [
+      "Hermese"
+    ]
+  },
+  {
+    "term": "PipeWire",
+    "sounds_like": [
+      "pipe wire"
+    ]
+  },
+  {
+    "term": "WirePlumber",
+    "sounds_like": [
+      "wire plumber"
+    ]
+  },
+  {
+    "term": "Parakeet"
+  },
+  {
+    "term": "NotebookLM",
+    "sounds_like": [
+      "Notebook LM"
+    ]
+  },
+  {
+    "term": "OpenRouter",
+    "sounds_like": [
+      "open router"
+    ]
+  },
+  {
+    "term": "Backblaze",
+    "sounds_like": [
+      "back blaze"
+    ]
+  },
+  {
+    "term": "Kairos"
+  },
+  {
+    "term": "Stalwart"
+  },
+  {
+    "term": "K3s"
+  },
+  {
+    "term": "Exa"
+  },
+  {
+    "term": "Conky",
+    "sounds_like": [
+      "conkey",
+      "con key"
+    ]
+  },
+  {
+    "term": "Calibre"
+  },
+  {
+    "term": "Hex"
+  },
+  {
+    "term": "GNOME"
+  },
+  {
+    "term": "MCP"
+  },
+  {
+    "term": "DeepSeek"
+  },
+  {
+    "term": "Jellyfin"
+  },
+  {
+    "term": "Windscribe"
+  },
+  {
+    "term": "Tailscale"
+  },
+  {
+    "term": "BioCadence"
+  },
+  {
+    "term": "ntfy"
+  },
+  {
+    "term": "Incus"
+  },
+  {
+    "term": "Wayland"
+  },
+  {
+    "term": "rclone",
+    "sounds_like": [
+      "our clone"
+    ]
+  },
+  {
+    "term": "klever.lol",
+    "sounds_like": [
+      "clever.lol"
+    ]
+  },
+  {
+    "term": "sudo",
+    "sounds_like": [
+      "pseudo"
     ]
   }
 ]
