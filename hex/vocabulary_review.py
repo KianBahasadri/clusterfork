@@ -101,6 +101,8 @@ def review_entry(entry, entries):
     if not evidence:
         return 0
     settings = json.loads(rewrite.SETTINGS_PATH.read_text())
+    if len(settings.get("vocabulary", [])) >= rewrite.MAX_VOCABULARY_TERMS:
+        return 0
     profile = {"model": f"gemini/{REVIEW_MODEL}", "variant": REVIEW_EFFORT}
     budget = REVIEW_DEADLINE_SECONDS
     started = time.monotonic()

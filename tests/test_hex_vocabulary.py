@@ -136,6 +136,14 @@ class BackgroundVocabularyTests(unittest.TestCase):
         full = [f"Term{i}" for i in range(rewrite.MAX_VOCABULARY_TERMS)]
         self.assertEqual(rewrite.eligible_terms([blocked[-1]], text, text, full, [text]), [])
 
+    def test_review_skips_model_call_when_vocabulary_at_cap(self):
+        full = [f"Term{i}" for i in range(rewrite.MAX_VOCABULARY_TERMS)]
+        self.settings.write_text(json.dumps({"vocabulary": full}))
+        entries = [self.entry(1, raw="Restart Syncthing."), self.entry(2, raw="Restart Syncthing.")]
+        with patch.object(rewrite, "generate_from_gemini") as generate:
+            self.assertEqual(review.review_entry(entries[-1], entries), 0)
+            generate.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
