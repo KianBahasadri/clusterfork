@@ -35,9 +35,11 @@ transformations' order. It preserves replacements, mode vocabulary, app/site
 rules, unrelated settings, the selected speech model, and microphone choice.
 Settings are changed through `hex settings`, never by editing the running
 app's `settings.json`. Seed vocabulary is merged through `hex vocabulary add`,
-preserving existing terms, spellings, and additional aliases. A removed seed
-term is restored on reinstall; remove it from `hex/vocabulary.json` to make
-that removal persistent.
+preserving existing terms, spellings, and additional aliases. Terms marked
+`pruned` or `user_removed` in `~/.local/share/hex/vocabulary-lifecycle.json`
+are skipped on reinstall so auto-pruned and manually removed terms stay
+removed; remove a term from `hex/vocabulary.json` if you also want clean fresh
+installs without it.
 
 The workers are enabled in the matching systemd user session after
 live settings are applied. Changed worker code restarts an active worker;
@@ -469,7 +471,21 @@ word within one message does not qualify. Only high-confidence uncommon, custom,
 or easily-misheard proper names and technical terms qualify (everyday English
 words, mainstream tech/brand terms, and determiner or generic phrases are
 excluded); at most three are added per dictation, without phonetic aliases, and
-automatic additions stop once live vocabulary reaches 80 entries.
+automatic additions stop once live vocabulary reaches 50 entries unless a cold
+slot (`>= 14` days old, idle `>= 14` days with `<= 1` recent hit) is available
+to swap out.
+All 50 vocabulary slots rotate through a unified lifecycle tracked in
+`~/.local/share/hex/vocabulary-lifecycle.json` (mode `0600`, metadata only).
+Every active term (seed, manual, or auto-added) gets a 14-day grace period,
+increments usage stats locally on each dictation (matching its term or
+`sounds_like` aliases with zero LLM calls), and is statistically pruned if idle
+for 30 days or evicted coldest-first when above the 50-term cap. Auto-pruned
+terms enter exponential cooldown (`30d -> 60d -> 120d -> 180d`) with a rising
+re-add threshold (`2, 3, 4...` distinct dictations in 14 days) and restore
+their saved `sounds_like` aliases if re-added; manually removed terms are marked
+`user_removed` and stay blocked unless manually re-added. The worker skips the
+Gemini call whenever the list is over cap, full with no cold slot, or has no
+eligible unblocked candidate.
 Typed, printed, and raw dictations do not learn vocabulary.
 
 The worker starts after existing history on its first launch. Its private

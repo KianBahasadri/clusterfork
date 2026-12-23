@@ -26,6 +26,7 @@ GEMINI_PATH_TEMPLATE = "/v1beta/models/{model}:generateContent"
 DEEPSEEK_FLASH_MODEL = "deepseek/deepseek-v4.1-flash"
 DEEPSEEK_FLASH_PROVIDERS = {"order": ["Wafer", "Fireworks", "BaseTen"], "allow_fallbacks": True}
 VOCABULARY_LOG = SETTINGS_PATH.with_name("vocabulary-auto-added.jsonl")
+VOCABULARY_LIFECYCLE_PATH = SETTINGS_PATH.with_name("vocabulary-lifecycle.json")
 METRICS_LOG = SETTINGS_PATH.with_name("metrics.jsonl")
 HISTORY_WORD_LIMIT = 2000
 LONG_DICTATION_WORDS = 50
@@ -35,7 +36,7 @@ ULTRA_LONG_EFFORT = "medium"
 ULTRA_LONG_DEADLINE_SECONDS = 57
 REFUSAL_FALLBACK_PROFILE = {"model": "anthropic/claude-haiku-5.5", "variant": "none"}
 MAX_NEW_TERMS = 3
-MAX_VOCABULARY_TERMS = 80
+MAX_VOCABULARY_TERMS = 50
 MAX_RESPONSE_BYTES = 262144
 REFUSAL_OPENER = re.compile(
     r"^(?:(?:i'?m\s+)?sorry[,.\s]+|apologies[,.\s]+)?"
@@ -200,21 +201,28 @@ def previously_learned_terms():
     return terms
 
 
-def remember_terms(candidates, original, output, vocabulary, profile, deadline, previous_originals=()):
+def remember_terms(candidates, original, output, vocabulary, profile, deadline, previous_originals=(), *,
+                   blocked_keys=None, restore_aliases=None):
     """Use Hex's live CLI to add names within the background write budget."""
-    learned = previously_learned_terms()
+    blocked = previously_learned_terms() if blocked_keys is None else blocked_keys
+    aliases_map = restore_aliases or {}
     added = []
     deadline = min(deadline, time.monotonic() + 2)
     for term in eligible_terms(candidates, original, output, vocabulary, previous_originals):
-        if term_key(term) in learned:
-            # A previously learned term missing from vocabulary was removed by the user.
+        key = term_key(term)
+        if key in blocked:
             continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         try:
+            command = [str(HEX_PATH), "vocabulary", "add", term]
+            saved_aliases = [a for a in aliases_map.get(key, ()) if isinstance(a, str) and a.strip()]
+            if saved_aliases:
+                command.extend(["--sounds-like", ",".join(saved_aliases)])
+            command.append("--json")
             result = subprocess.run(
-                [str(HEX_PATH), "vocabulary", "add", term, "--json"],
+                command,
                 capture_output=True, text=True, timeout=min(1, remaining), check=True,
             )
             reply = json.loads(result.stdout)

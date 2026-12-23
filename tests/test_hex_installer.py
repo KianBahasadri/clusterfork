@@ -241,6 +241,21 @@ class HexInstallerTests(unittest.TestCase):
         self.assertEqual(self.mode, self.original)
         self.assertEqual(len(self.processes), 1)
 
+    def test_install_skips_pruned_and_user_removed_seed_vocabulary(self):
+        lifecycle = self.data / "vocabulary-lifecycle.json"
+        lifecycle.write_text(json.dumps({
+            "version": 1,
+            "terms": {
+                "roku": {"term": "roku", "status": "pruned"},
+                "netlify": {"term": "netlify", "status": "user_removed"},
+            },
+        }))
+        installer.install(self.home)
+        added = {cmd[2].casefold() for cmd in self.commands if cmd[:2] == ("vocabulary", "add")}
+        self.assertNotIn("roku", added)
+        self.assertNotIn("netlify", added)
+        self.assertIn("qwen", added)
+
     def test_other_home_cannot_activate_host_user_worker(self):
         self.manager_home = Path("/another/home")
         self.manager_desktop = "XDG_SESSION_TYPE=wayland\nXDG_CURRENT_DESKTOP=GNOME\n"

@@ -69,8 +69,21 @@ def apply_settings(binary, home, microphone):
 
     entries = hex_command(binary, "vocabulary", "list")["entries"]
     known = {entry["term"].casefold(): entry.get("sounds_like", []) for entry in entries}
+    suppressed = set()
+    lifecycle_path = home / ".local/share/hex/vocabulary-lifecycle.json"
+    if lifecycle_path.is_file():
+        try:
+            terms = json.loads(lifecycle_path.read_text(encoding="utf-8")).get("terms", {})
+            for key, record in terms.items():
+                if isinstance(record, dict) and record.get("status") in {"pruned", "user_removed"}:
+                    suppressed.add(key)
+        except (OSError, ValueError, TypeError):
+            pass
     for entry in json.loads((SOURCE / "vocabulary.json").read_text()):
         term = entry["term"]
+        key = "".join(character for character in term.casefold() if character.isalnum())
+        if key in suppressed:
+            continue
         aliases = {value.casefold() for value in known.get(term.casefold(), [])}
         missing = [value for value in entry.get("sounds_like", []) if value.casefold() not in aliases]
         if term.casefold() in known and not missing:
