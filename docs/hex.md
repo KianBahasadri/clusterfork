@@ -29,10 +29,13 @@ configuration for Linear requests. That workspace enables `linear` and disables
 the shared-roster servers plus `opencode_console`, so unrelated MCP servers do
 not start or race Linear for the first model turn. Global OpenCode settings and
 other workspaces are left alone.
-The installer updates only the Global mode's rewrite fields and places
-`conversation-context` first in its transformations, preserving the other
-transformations' order. It preserves replacements, mode vocabulary, app/site
-rules, unrelated settings, the selected speech model, and microphone choice.
+The installer updates only the Global mode's rewrite fields, places
+`conversation-context` first in its transformations (preserving the other
+transformations' order), and disables Hex's built-in `clean_up_what_i_say`
+rule-based filler/rewrite pass so short dictations pass through verbatim and
+50+ word dictations are edited solely by `conversation-context`. It preserves
+replacements, mode vocabulary, app/site rules, unrelated settings, the selected
+speech model, and microphone choice.
 Settings are changed through `hex settings`, never by editing the running
 app's `settings.json`. Seed vocabulary is merged through `hex vocabulary add`,
 preserving existing terms, spellings, and additional aliases. Terms marked

@@ -70,6 +70,7 @@ class HexInstallerTests(unittest.TestCase):
             {"term": "PrivateLocalName"},
         ]
         self.microphone = "My own USB microphone"
+        self.clean_up_what_i_say = True
         self.commands = []
         self.processes = []
         self.manager_home = self.home
@@ -88,11 +89,18 @@ class HexInstallerTests(unittest.TestCase):
         if arguments == ("status",):
             return {"status": "status"}
         if arguments[:2] == ("settings", "get"):
-            value = self.microphone if arguments[2] == "microphone" else self.mode
+            if arguments[2] == "microphone":
+                value = self.microphone
+            elif arguments[2] == "clean_up_what_i_say":
+                value = self.clean_up_what_i_say
+            else:
+                value = self.mode
             return {"settings": [{"value": deepcopy(value)}]}
         if arguments[:2] == ("settings", "set"):
             if arguments[2] == "microphone":
                 self.microphone = arguments[3]
+            elif arguments[2] == "clean_up_what_i_say":
+                self.clean_up_what_i_say = json.loads(arguments[3])
             else:
                 self.assertEqual(arguments[2], "dictation_processing.default_mode")
                 self.mode = json.loads(arguments[3])
@@ -136,6 +144,7 @@ class HexInstallerTests(unittest.TestCase):
         self.assertEqual(profile["future_option"], "keep")
         self.assertIn(str(self.home / "guaranine"), profile["prompt"])
         self.assertEqual(self.microphone, "My own USB microphone")
+        self.assertFalse(self.clean_up_what_i_say)
         self.assertIn({"term": "PrivateLocalName"}, self.vocabulary)
         self.assertIn({"term": "kObO", "sounds_like": ["my existing alias"]}, self.vocabulary)
         self.assertIn({"term": "gUaRaNiNe", "sounds_like": ["my custom alias", "GURNEY", "burning", "grinning", "groening", "guernin", "guernium", "guaranean"]}, self.vocabulary)

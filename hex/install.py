@@ -67,6 +67,9 @@ def apply_settings(binary, home, microphone):
     if wanted != current:
         hex_command(binary, "settings", "set", key, json.dumps(wanted, ensure_ascii=False))
 
+    if hex_command(binary, "settings", "get", "clean_up_what_i_say")["settings"][0]["value"] is not False:
+        hex_command(binary, "settings", "set", "clean_up_what_i_say", "false")
+
     entries = hex_command(binary, "vocabulary", "list")["entries"]
     known = {entry["term"].casefold(): entry.get("sounds_like", []) for entry in entries}
     suppressed = set()
