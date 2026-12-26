@@ -19,6 +19,12 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from clipboard_speech import VOICES, ClipboardSpeech, read_clipboard
+from hex_inspector import (
+    WavPlayer, filter_dictation_history, filter_vocabulary_rows,
+    format_bytes, format_date_ms, format_duration_ms, format_latency_ms,
+    format_timestamp_ms, load_dictation_history, load_vocabulary_stats,
+    sort_vocabulary_rows,
+)
 from linear_images import MAX_IMAGES, MAX_IMAGE_BYTES, MAX_PIXELS, MAX_SIDE, MAX_TOTAL_BYTES, ImageContextError, validate_image
 from linear_issue import (
     fetch_linear_projects, load_cached_projects, load_history,
@@ -40,6 +46,7 @@ TABBED_SHORTCUTS = (
     ("Double-tap numpad 9", "Open or switch to Typing tab"),
     ("Tap numpad 8", "Read clipboard aloud / stop"),
     ("Double-tap numpad 8", "Open or switch to Playback tab"),
+    ("History tab", "Browse transcriptions, audio playback, and vocabulary frequencies"),
     ("Escape", "Back / Close"),
 )
 
@@ -153,6 +160,43 @@ def style_tabs(display):
             border-radius: 999px;
             border: 1px solid alpha(@theme_fg_color, 0.16);
             font-size: 0.86em;
+        }
+        .hex-inspector-card {
+            padding: 9px 10px;
+            border-radius: 8px;
+            border: 1px solid alpha(@theme_fg_color, 0.15);
+            background: alpha(@theme_fg_color, 0.025);
+        }
+        .hex-inspector-modified {
+            border-color: alpha(#d97706, 0.55);
+            color: #f59e0b;
+        }
+        .hex-inspector-player {
+            padding: 8px 10px;
+            border-radius: 8px;
+            border: 1px solid alpha(@theme_fg_color, 0.16);
+            background: alpha(@theme_fg_color, 0.04);
+        }
+        .hex-inspector-raw {
+            padding-top: 4px;
+            border-top: 1px dashed alpha(@theme_fg_color, 0.14);
+        }
+        .hex-vocab-row {
+            padding: 7px 10px;
+            border-radius: 8px;
+            border: 1px solid alpha(@theme_fg_color, 0.13);
+            background: alpha(@theme_fg_color, 0.02);
+        }
+        .hex-vocab-bar {
+            min-height: 4px;
+        }
+        .hex-vocab-status-pruned {
+            border-color: alpha(#d97706, 0.55);
+            color: #f59e0b;
+        }
+        .hex-vocab-status-removed {
+            border-color: alpha(#dc2626, 0.55);
+            color: #ef4444;
         }
     """)
     Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -429,15 +473,20 @@ def _build_shortcuts_window(parent, rows, on_close):
     return dialog
 
 
-def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None, typing_error=None, speech=None):
+def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None, typing_error=None, speech=None, wav_player=None):
     style_tabs(window.get_display())
     content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=14,
                       margin_bottom=14, margin_start=14, margin_end=14)
     linear = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     tabs = stack = history_list = project = None
     active_speech = None
+    active_wav_player = None
     refresh_playback = None
+    refresh_inspector = None
+    refresh_wav_player = None
+    set_inspector_visible = None
     playback_timer = None
+    inspector_loaded = False
     project_icons = {}
     window_closed = False
     help_window = None
@@ -473,6 +522,9 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         active_speech = speech if speech is not None else ClipboardSpeech()
         playback_pane, refresh_playback = playback_options(window, active_speech, lambda msg: show_error(msg))
         tabs.append_page(playback_pane, Gtk.Label(label="Playback"))
+        active_wav_player = wav_player if wav_player is not None else WavPlayer()
+        inspector_pane, refresh_inspector, refresh_wav_player, set_inspector_visible = history_inspector_pane(active_wav_player)
+        tabs.append_page(inspector_pane, Gtk.Label(label="History"))
         content.append(tabs)
 
         stack = Gtk.Stack()
@@ -573,6 +625,9 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
 
     def on_playback():
         return tabs is not None and tabs.get_current_page() == 2
+
+    def on_history():
+        return tabs is not None and tabs.get_current_page() == 3
 
     def text():
         start, end = buffer.get_bounds()
@@ -735,9 +790,18 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         draft_hint.set_visible(on_typing and ready and not has_text)
 
     def tab_changed(*_args):
+        nonlocal inspector_loaded
         on_typing = typing()
         in_playback = on_playback()
-        on_linear = not on_typing and not in_playback
+        in_history = on_history()
+        on_linear = not on_typing and not in_playback and not in_history
+        tabs.set_vexpand(in_history)
+        if set_inspector_visible is not None:
+            set_inspector_visible(in_history)
+        if tabs is not None:
+            scroll.set_visible(not in_history)
+            editor.set_visible(not in_history)
+        footer.set_visible(not in_history)
         send.set_label("Speak" if in_playback else ("Type text" if on_typing else "Send request"))
         paste.set_visible(on_linear)
         if history_btn is not None:
@@ -757,18 +821,26 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
                     buffer.set_text(initial)
             if refresh_playback is not None:
                 refresh_playback()
+        if in_history and refresh_inspector is not None:
+            if not inspector_loaded:
+                inspector_loaded = True
+                refresh_inspector()
+            if refresh_wav_player is not None:
+                refresh_wav_player()
         update_send()
-        window.set_focus(project if on_linear else answer)
+        if not in_history:
+            window.set_focus(project if on_linear else answer)
 
     def present(name, token=None):
         if stack is not None:
             stack.set_visible_child_name("compose")
         if tabs is not None:
-            page = {"linear": 0, "typing": 1, "playback": 2}.get(name, 0)
+            page = {"linear": 0, "typing": 1, "playback": 2, "history": 3}.get(name, 0)
             tabs.set_current_page(page)
         if token:
             window.set_startup_id(token)
-        window.set_focus(project if name == "linear" and project is not None else answer)
+        if name != "history":
+            window.set_focus(project if name == "linear" and project is not None else answer)
         window.present()
 
     def show_error(message):
@@ -830,7 +902,7 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         answer.get_clipboard().read_texture_async(cancellable, image_ready)
 
     def paste_clipboard(view):
-        if typing() or on_playback():
+        if typing() or on_playback() or on_history():
             return
         if clipboard_has_image(view.get_clipboard()):
             view.stop_emission_by_name("paste-clipboard")
@@ -853,6 +925,13 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
                 return True
             return False
         mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.ALT_MASK)
+        if on_history():
+            if keyval == Gdk.KEY_Escape:
+                window.close()
+                return True
+            if keyval in {Gdk.KEY_Return, Gdk.KEY_KP_Enter} and state & Gdk.ModifierType.CONTROL_MASK:
+                return True
+            return False
         focus = window.get_focus()
         if (project is not None and not typing() and not on_playback() and not mods and focus is not None
                 and (focus == project or focus.is_ancestor(project))
@@ -894,6 +973,8 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
         if playback_timer is not None:
             GLib.source_remove(playback_timer)
             playback_timer = None
+        if active_wav_player is not None:
+            active_wav_player.stop()
         if help_window is not None:
             help_window.close()
         cancellable.cancel()
@@ -907,6 +988,8 @@ def build_dialog(window, question, submit_text, *, tab=None, closed=lambda: None
                 return GLib.SOURCE_REMOVE
             if on_playback() and refresh_playback is not None:
                 refresh_playback()
+            if on_history() and refresh_wav_player is not None:
+                refresh_wav_player()
             return GLib.SOURCE_CONTINUE
 
         playback_timer = GLib.timeout_add(150, tick_playback)
@@ -1129,12 +1212,425 @@ def playback_options(window, speech, show_error):
     return pane, refresh
 
 
-def open_request(tab, token, submit, closed, *, typing_error=None, speech=None):
+def _history_pill(text, css_class="", tooltip=""):
+    label = Gtk.Label(label=text, tooltip_text=tooltip or text)
+    label.add_css_class("hex-history-pill")
+    if css_class:
+        label.add_css_class(css_class)
+    return label
+
+
+def history_inspector_pane(player):
+    """Build the History tab with Transcriptions (audio + raw/processed) and Vocabulary stats."""
+    pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, margin_top=0, vexpand=True)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=10, vexpand=True, visible=False)
+    pane.append(body)
+    state = {
+        "entries": [],
+        "history_summary": {},
+        "models": [],
+        "vocab": [],
+        "vocab_summary": {},
+        "visible_limit": 50,
+        "syncing_models": False,
+    }
+
+    top_bar = Gtk.Box(spacing=8)
+    toggle = Gtk.Box(valign=Gtk.Align.CENTER)
+    toggle.add_css_class("linked")
+    trans_btn = Gtk.ToggleButton(label="Transcriptions", active=True)
+    trans_btn.set_name("hex-inspector-transcriptions-btn")
+    vocab_btn = Gtk.ToggleButton(label="Vocabulary", group=trans_btn)
+    vocab_btn.set_name("hex-inspector-vocab-btn")
+    toggle.append(trans_btn)
+    toggle.append(vocab_btn)
+    top_bar.append(toggle)
+    top_spacer = Gtk.Box(hexpand=True)
+    top_bar.append(top_spacer)
+    refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh history and vocabulary")
+    refresh_btn.set_name("hex-inspector-refresh-btn")
+    top_bar.append(refresh_btn)
+    body.append(top_bar)
+
+    sub_stack = Gtk.Stack(vexpand=True)
+    body.append(sub_stack)
+
+    # --- Transcriptions sub-view ---
+    trans_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, vexpand=True)
+    trans_filters = Gtk.Box(spacing=6)
+    trans_search = Gtk.SearchEntry(placeholder_text="Search text, model, or #id…", hexpand=True)
+    trans_search.set_name("hex-inspector-search")
+    model_dropdown = Gtk.DropDown.new_from_strings(["All models"])
+    model_dropdown.set_name("hex-inspector-model-filter")
+    modified_btn = Gtk.ToggleButton(label="Modified", tooltip_text="Show only entries changed by post-processing")
+    modified_btn.set_name("hex-inspector-modified-only")
+    trans_filters.append(trans_search)
+    trans_filters.append(model_dropdown)
+    trans_filters.append(modified_btn)
+    trans_view.append(trans_filters)
+
+    trans_summary = Gtk.Label(xalign=0, wrap=True)
+    trans_summary.set_name("hex-inspector-summary")
+    trans_summary.add_css_class("dim-label")
+    trans_view.append(trans_summary)
+
+    trans_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    trans_scroll = Gtk.ScrolledWindow(
+        vexpand=True, min_content_height=220, propagate_natural_height=False,
+        hscrollbar_policy=Gtk.PolicyType.NEVER,
+    )
+    trans_scroll.set_child(trans_list)
+    trans_view.append(trans_scroll)
+
+    player_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    player_bar.add_css_class("hex-inspector-player")
+    player_label = Gtk.Label(label="No clip selected", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+    player_label.set_name("hex-inspector-player-label")
+    player_label.add_css_class("dim-label")
+    player_bar.append(player_label)
+    player_controls = Gtk.Box(spacing=6)
+    back_btn = Gtk.Button(label="-5s", sensitive=False, tooltip_text="Skip back 5 seconds")
+    play_pause_btn = Gtk.Button(label="Play", sensitive=False)
+    play_pause_btn.set_name("hex-inspector-play-pause")
+    fwd_btn = Gtk.Button(label="+5s", sensitive=False, tooltip_text="Skip forward 5 seconds")
+    stop_btn = Gtk.Button(label="Stop", sensitive=False)
+    scrubber = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.1)
+    scrubber.set_hexpand(True)
+    scrubber.set_draw_value(False)
+    scrubber.set_sensitive(False)
+    time_label = Gtk.Label(label="0:00 / 0:00", valign=Gtk.Align.CENTER)
+    time_label.add_css_class("dim-label")
+    player_controls.append(back_btn)
+    player_controls.append(play_pause_btn)
+    player_controls.append(fwd_btn)
+    player_controls.append(stop_btn)
+    player_controls.append(scrubber)
+    player_controls.append(time_label)
+    player_bar.append(player_controls)
+    player_error = Gtk.Label(xalign=0, wrap=True, visible=False)
+    player_error.add_css_class("error")
+    player_bar.append(player_error)
+    trans_view.append(player_bar)
+    sub_stack.add_named(trans_view, "transcriptions")
+
+    # --- Vocabulary sub-view ---
+    vocab_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, vexpand=True)
+    vocab_filters = Gtk.Box(spacing=6)
+    vocab_search = Gtk.SearchEntry(placeholder_text="Search term or alias…", hexpand=True)
+    vocab_search.set_name("hex-vocab-search")
+    status_items = ("All statuses", "Active", "Pruned", "Removed")
+    status_values = ("", "active", "pruned", "user_removed")
+    status_dropdown = Gtk.DropDown.new_from_strings(list(status_items))
+    status_dropdown.set_name("hex-vocab-status-filter")
+    sort_items = ("Recent hits", "Total hits", "Last seen", "Name")
+    sort_values = ("recent", "total", "last_seen", "name")
+    sort_dropdown = Gtk.DropDown.new_from_strings(list(sort_items))
+    sort_dropdown.set_name("hex-vocab-sort")
+    vocab_filters.append(vocab_search)
+    vocab_filters.append(status_dropdown)
+    vocab_filters.append(sort_dropdown)
+    vocab_view.append(vocab_filters)
+
+    vocab_summary = Gtk.Label(xalign=0, wrap=True)
+    vocab_summary.set_name("hex-vocab-summary")
+    vocab_summary.add_css_class("dim-label")
+    vocab_view.append(vocab_summary)
+
+    vocab_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+    vocab_scroll = Gtk.ScrolledWindow(
+        vexpand=True, min_content_height=240, propagate_natural_height=False,
+        hscrollbar_policy=Gtk.PolicyType.NEVER,
+    )
+    vocab_scroll.set_child(vocab_list)
+    vocab_view.append(vocab_scroll)
+    sub_stack.add_named(vocab_view, "vocabulary")
+
+    def refresh_player():
+        st = player.status()
+        has_audio = st["has_audio"]
+        duration = st["duration"]
+        pos = st["position"]
+        scrubber.set_range(0.0, max(duration, 0.1))
+        scrubber.set_value(pos)
+        scrubber.set_sensitive(has_audio)
+        back_btn.set_sensitive(has_audio)
+        fwd_btn.set_sensitive(has_audio)
+        play_pause_btn.set_sensitive(has_audio)
+        stop_btn.set_sensitive(has_audio)
+        play_pause_btn.set_label("Pause" if st["playing"] else "Play")
+        time_label.set_label(f"{_format_clock(pos)} / {_format_clock(duration)}")
+        player_label.set_label(st["label"] if has_audio else "No clip selected")
+
+    def play_entry(entry):
+        player_error.set_visible(False)
+        path = entry.get("audio_path") or ""
+        if not path:
+            player_error.set_label("Audio file is not available for this entry.")
+            player_error.set_visible(True)
+            return
+        label = f"#{entry.get('id')} · {format_duration_ms(entry.get('audio_ms'))} · {entry.get('model')}"
+        try:
+            player.load_and_play(path, label=label, entry_id=entry.get("id"))
+        except (OSError, ValueError) as failure:
+            player_error.set_label(f"Could not play audio: {failure}")
+            player_error.set_visible(True)
+        refresh_player()
+
+    def render_transcriptions():
+        _clear_children(trans_list)
+        selected_idx = model_dropdown.get_selected()
+        selected_model = state["models"][selected_idx - 1] if 1 <= selected_idx <= len(state["models"]) else ""
+        filtered = filter_dictation_history(
+            state["entries"],
+            query=trans_search.get_text(),
+            model=selected_model,
+            modified_only=modified_btn.get_active(),
+        )
+        summary = state["history_summary"]
+        total_audio = format_duration_ms(summary.get("total_audio_ms", 0))
+        if len(filtered) != summary.get("total", 0):
+            trans_summary.set_label(
+                f"Showing {len(filtered)} of {summary.get('total', 0)} dictations · "
+                f"{summary.get('modified', 0)} modified · {total_audio} audio"
+            )
+        else:
+            trans_summary.set_label(
+                f"{summary.get('total', 0)} dictations · {summary.get('modified', 0)} modified · "
+                f"{summary.get('with_audio', 0)} with audio · {total_audio} total"
+            )
+        if not filtered:
+            empty = Gtk.Label(label="No matching transcriptions.", xalign=0)
+            empty.add_css_class("dim-label")
+            trans_list.append(empty)
+            return
+
+        shown = filtered[:state["visible_limit"]]
+        for entry in shown:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            card.add_css_class("hex-inspector-card")
+
+            header = Gtk.Box(spacing=6)
+            entry_id_label = Gtk.Label(label=f"#{entry['id']}", xalign=0)
+            entry_id_label.add_css_class("hex-history-id")
+            entry_id_label.add_css_class("dim-label")
+            header.append(entry_id_label)
+            stamp = format_timestamp_ms(entry.get("timestamp_ms"))
+            if stamp:
+                stamp_label = Gtk.Label(label=stamp, xalign=0, hexpand=True)
+                stamp_label.add_css_class("dim-label")
+                header.append(stamp_label)
+            else:
+                header.append(Gtk.Box(hexpand=True))
+            has_audio = bool(entry.get("audio_path"))
+            play_btn = Gtk.Button(
+                label="Play" if has_audio else "No audio",
+                sensitive=has_audio,
+                tooltip_text="Play recorded audio" if has_audio else "No WAV file retained",
+            )
+            play_btn.add_css_class("hex-project-chip")
+            if has_audio:
+                play_btn.connect("clicked", lambda _btn, e=entry: play_entry(e))
+            header.append(play_btn)
+            card.append(header)
+
+            meta = Adw.WrapBox(child_spacing=5, line_spacing=4)
+            meta.append(_history_pill(entry["model"]))
+            size_tip = format_bytes(entry.get("recording_bytes"))
+            meta.append(_history_pill(format_duration_ms(entry.get("audio_ms")), tooltip=f"Audio length ({size_tip})"))
+            if entry["changed"]:
+                words_text = f"{entry['raw_words']}→{entry['final_words']}w"
+            else:
+                words_text = f"{entry['final_words']}w"
+            meta.append(_history_pill(words_text, tooltip="Word count"))
+            inf_ms = entry.get("inference_ms")
+            tot_ms = entry.get("total_ms")
+            if inf_ms is not None or tot_ms is not None:
+                meta.append(_history_pill(
+                    f"{format_latency_ms(inf_ms)} / {format_latency_ms(tot_ms)}",
+                    tooltip="ASR inference / total latency",
+                ))
+            if entry["changed"]:
+                meta.append(_history_pill("Modified", "hex-inspector-modified", tooltip="Processed text differs from raw"))
+            card.append(meta)
+
+            if entry["changed"]:
+                proc_parts = ["Processed"]
+                if entry.get("processing_profile"):
+                    proc_parts.append(entry["processing_profile"])
+                if entry.get("processing_latency_ms") is not None and entry["processing_latency_ms"] > 0:
+                    proc_parts.append(format_latency_ms(entry["processing_latency_ms"]))
+                proc_head = Gtk.Label(xalign=0)
+                proc_head.set_markup(f"<b>{GLib.markup_escape_text(' · '.join(proc_parts))}</b>")
+                card.append(proc_head)
+                card.append(Gtk.Label(
+                    label=entry["final_text"], selectable=True, xalign=0, wrap=True,
+                    wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=60,
+                ))
+                raw_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                raw_box.add_css_class("hex-inspector-raw")
+                raw_head = Gtk.Label(label="Raw", xalign=0)
+                raw_head.add_css_class("dim-label")
+                raw_box.append(raw_head)
+                raw_label = Gtk.Label(
+                    label=entry["raw_text"], selectable=True, xalign=0, wrap=True,
+                    wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=60,
+                )
+                raw_label.add_css_class("dim-label")
+                raw_box.append(raw_label)
+                card.append(raw_box)
+            else:
+                card.append(Gtk.Label(
+                    label=entry["final_text"] or "(empty)", selectable=True, xalign=0, wrap=True,
+                    wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=60,
+                ))
+            trans_list.append(card)
+
+        if len(filtered) > len(shown):
+            more_btn = Gtk.Button(label=f"Show more ({len(shown)} / {len(filtered)})")
+            def load_more(_btn):
+                state["visible_limit"] += 50
+                render_transcriptions()
+            more_btn.connect("clicked", load_more)
+            trans_list.append(more_btn)
+
+    def render_vocabulary():
+        _clear_children(vocab_list)
+        status_idx = status_dropdown.get_selected()
+        selected_status = status_values[status_idx] if 0 <= status_idx < len(status_values) else ""
+        sort_idx = sort_dropdown.get_selected()
+        sort_by = sort_values[sort_idx] if 0 <= sort_idx < len(sort_values) else "recent"
+        filtered = sort_vocabulary_rows(
+            filter_vocabulary_rows(state["vocab"], query=vocab_search.get_text(), status=selected_status),
+            sort_by=sort_by,
+        )
+        summary = state["vocab_summary"]
+        parts = [
+            f"{summary.get('active', 0)} active / {summary.get('cap', 50)} cap",
+            f"{summary.get('used', 0)} used",
+            f"{summary.get('pruned', 0)} pruned",
+            f"{summary.get('removed', 0)} removed",
+        ]
+        if summary.get("last_prune_ms"):
+            parts.append(f"last pruned {format_date_ms(summary['last_prune_ms'])}")
+        vocab_summary.set_label(" · ".join(parts))
+
+        if not filtered:
+            empty = Gtk.Label(label="No matching vocabulary terms.", xalign=0)
+            empty.add_css_class("dim-label")
+            vocab_list.append(empty)
+            return
+
+        max_hits = max(1, summary.get("max_hits", 1))
+        for row in filtered:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            card.add_css_class("hex-vocab-row")
+            top = Gtk.Box(spacing=6)
+            term_label = Gtk.Label(xalign=0, selectable=True)
+            term_label.set_markup(f"<b>{GLib.markup_escape_text(row['term'])}</b>")
+            top.append(term_label)
+            status_text = "Grace" if row["in_grace"] else {
+                "active": "Active",
+                "pruned": "Pruned",
+                "user_removed": "Removed",
+            }.get(row["status"], row["status"].title())
+            status_css = {
+                "pruned": "hex-vocab-status-pruned",
+                "user_removed": "hex-vocab-status-removed",
+            }.get(row["status"], "")
+            top.append(_history_pill(status_text, status_css))
+            top.append(Gtk.Box(hexpand=True))
+            counts = Gtk.Label(label=f"30d: {row['hits_30d']} · Total: {row['hits_total']}", xalign=1)
+            counts.add_css_class("hex-history-id")
+            top.append(counts)
+            card.append(top)
+
+            bar = Gtk.LevelBar.new_for_interval(0.0, float(max_hits))
+            bar.set_value(float(min(max_hits, max(row["hits_30d"], row["hits_total"]))))
+            bar.add_css_class("hex-vocab-bar")
+            card.append(bar)
+
+            details = []
+            if row["sounds_like"]:
+                details.append(f"Aliases: {', '.join(row['sounds_like'])}")
+            details.append(f"Last: {format_date_ms(row['last_seen_ms'])}")
+            details.append(f"Added: {format_date_ms(row['added_at_ms'])}")
+            if row["status"] == "pruned":
+                details.append(f"Cooldown: {format_date_ms(row['cooldown_until_ms'])}")
+                details.append(f"Re-add hits: {row['readd_min_hits']}")
+            if row["prune_count"] > 0:
+                details.append(f"Pruned ×{row['prune_count']}")
+            detail_label = Gtk.Label(label=" · ".join(details), xalign=0, wrap=True,
+                                     wrap_mode=Pango.WrapMode.WORD_CHAR)
+            detail_label.add_css_class("dim-label")
+            card.append(detail_label)
+            vocab_list.append(card)
+
+    def refresh_all(*_args):
+        entries, hist_summary = load_dictation_history()
+        vocab, vocab_sum = load_vocabulary_stats()
+        state["entries"] = entries
+        state["history_summary"] = hist_summary
+        state["models"] = hist_summary.get("models", [])
+        state["vocab"] = vocab
+        state["vocab_summary"] = vocab_sum
+        state["visible_limit"] = 50
+        state["syncing_models"] = True
+        try:
+            prev_idx = model_dropdown.get_selected()
+            prev_model = ""
+            existing_model = model_dropdown.get_model()
+            if prev_idx > 0 and existing_model is not None and prev_idx < existing_model.get_n_items():
+                prev_model = existing_model.get_string(prev_idx)
+            items = ["All models", *state["models"]]
+            model_dropdown.set_model(Gtk.StringList.new(items))
+            model_dropdown.set_selected(items.index(prev_model) if prev_model in items else 0)
+        finally:
+            state["syncing_models"] = False
+        render_transcriptions()
+        render_vocabulary()
+        refresh_player()
+
+    def on_subview_toggled(_button):
+        sub_stack.set_visible_child_name("transcriptions" if trans_btn.get_active() else "vocabulary")
+
+    def on_filter_changed(*_args):
+        if state["syncing_models"]:
+            return
+        state["visible_limit"] = 50
+        render_transcriptions()
+
+    def on_vocab_filter_changed(*_args):
+        render_vocabulary()
+
+    def on_seek(_scale, _scroll, value):
+        player.seek(value)
+        refresh_player()
+        return False
+
+    trans_btn.connect("toggled", on_subview_toggled)
+    refresh_btn.connect("clicked", refresh_all)
+    trans_search.connect("search-changed", on_filter_changed)
+    model_dropdown.connect("notify::selected", on_filter_changed)
+    modified_btn.connect("toggled", on_filter_changed)
+    vocab_search.connect("search-changed", on_vocab_filter_changed)
+    status_dropdown.connect("notify::selected", on_vocab_filter_changed)
+    sort_dropdown.connect("notify::selected", on_vocab_filter_changed)
+    back_btn.connect("clicked", lambda _: (player.skip(-5), refresh_player()))
+    play_pause_btn.connect("clicked", lambda _: (player.toggle_play_pause(), refresh_player()))
+    fwd_btn.connect("clicked", lambda _: (player.skip(5), refresh_player()))
+    stop_btn.connect("clicked", lambda _: (player.stop(), refresh_player()))
+    scrubber.connect("change-value", on_seek)
+
+    refresh_player()
+    return pane, refresh_all, refresh_player, body.set_visible
+
+
+def open_request(tab, token, submit, closed, *, typing_error=None, speech=None, wav_player=None):
     Gtk.init()
-    width, height = LINEAR_WINDOW_SIZE if tab == "linear" else (520, -1)
+    width, height = LINEAR_WINDOW_SIZE if tab == "linear" else ((760, 560) if tab == "history" else (520, -1))
     window = Gtk.Window(title="Hex Dictation", default_width=width, default_height=height)
     present = build_dialog(window, None, submit,
-                           tab=tab, closed=closed, typing_error=typing_error, speech=speech)
+                           tab=tab, closed=closed, typing_error=typing_error, speech=speech, wav_player=wav_player)
     present(tab, token)
     return present
 

@@ -156,6 +156,132 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     assert reply.load_profiles()["selected"] == "copy"
     win3.close()
     win2.close()
+
+# History tab: Transcriptions (raw vs processed, pills, search, filter, playback) and Vocabulary stats.
+fake_entries = [
+    {
+        "id": 101,
+        "timestamp_ms": 1_700_000_200_000,
+        "kind": "dictation",
+        "model": "Model Alpha",
+        "raw_text": "um deploy the widget service",
+        "final_text": "Deploy the widget service.",
+        "changed": True,
+        "raw_words": 5,
+        "final_words": 4,
+        "processing_profile": "Custom rewrite",
+        "processing_latency_ms": 850,
+        "audio_ms": 4200,
+        "inference_ms": 220,
+        "total_ms": 1070,
+        "recording_bytes": 134400,
+        "audio_path": "/tmp/fake-101.wav",
+    },
+    {
+        "id": 102,
+        "timestamp_ms": 1_700_000_100_000,
+        "kind": "dictation",
+        "model": "Model Beta",
+        "raw_text": "Check the panel.",
+        "final_text": "Check the panel.",
+        "changed": False,
+        "raw_words": 3,
+        "final_words": 3,
+        "processing_profile": "",
+        "processing_latency_ms": 0,
+        "audio_ms": 2100,
+        "inference_ms": 150,
+        "total_ms": 280,
+        "recording_bytes": 67200,
+        "audio_path": "",
+    },
+]
+fake_hist_summary = {"total": 2, "modified": 1, "total_audio_ms": 6300, "with_audio": 1, "models": ["Model Alpha", "Model Beta"]}
+fake_vocab = [
+    {
+        "key": "widgetops", "term": "WidgetOps", "sounds_like": ["widget ops"], "live": True,
+        "status": "active", "in_grace": False, "hits_30d": 4, "hits_total": 9,
+        "added_at_ms": 1_695_000_000_000, "last_seen_ms": 1_700_000_000_000,
+        "prune_count": 0, "cooldown_until_ms": 0, "readd_min_hits": 2,
+    },
+    {
+        "key": "oldterm", "term": "OldTerm", "sounds_like": [], "live": False,
+        "status": "pruned", "in_grace": False, "hits_30d": 0, "hits_total": 3,
+        "added_at_ms": 1_690_000_000_000, "last_seen_ms": 1_695_000_000_000,
+        "prune_count": 1, "cooldown_until_ms": 1_702_000_000_000, "readd_min_hits": 3,
+    },
+]
+fake_vocab_summary = {
+    "total": 2, "active": 1, "used": 2, "pruned": 1, "removed": 0, "cap": 50,
+    "max_hits": 9, "last_prune_ms": 1_700_000_000_000,
+}
+
+class FakeWavPlayer:
+    def __init__(self):
+        self.loaded = []
+        self.stopped = 0
+        self.state = {"path": "", "label": "", "entry_id": None, "has_audio": False,
+                      "playing": False, "position": 0.0, "duration": 0.0}
+    def status(self):
+        return dict(self.state)
+    def load_and_play(self, path, *, label="", entry_id=None):
+        self.loaded.append((path, label, entry_id))
+        self.state.update(path=path, label=label, entry_id=entry_id, has_audio=True,
+                          playing=True, position=0.5, duration=4.2)
+    def pause(self):
+        self.state["playing"] = False
+    def toggle_play_pause(self):
+        self.state["playing"] = not self.state["playing"]
+    def seek(self, pos):
+        self.state["position"] = pos
+    def skip(self, delta):
+        self.state["position"] = max(0.0, min(self.state["duration"], self.state["position"] + delta))
+    def stop(self):
+        self.stopped += 1
+        self.state.update(playing=False, position=0.0)
+
+fake_player = FakeWavPlayer()
+hist_submitted = []
+with patch.object(reply, "load_cached_projects", return_value=projects), \
+     patch.object(reply, "fetch_linear_projects", return_value=projects), \
+     patch.object(reply, "load_dictation_history", return_value=(fake_entries, fake_hist_summary)), \
+     patch.object(reply, "load_vocabulary_stats", return_value=(fake_vocab, fake_vocab_summary)):
+    before_h = set(Gtk.Window.list_toplevels())
+    present_h = reply.open_request("history", None, lambda *a: hist_submitted.append(a), lambda: None, wav_player=fake_player)
+    win_h = next(w for w in Gtk.Window.list_toplevels() if w not in before_h)
+    assert tuple(win_h.get_default_size()) == (760, 560), win_h.get_default_size()
+    notebook = next(w for w in walk(win_h) if isinstance(w, Gtk.Notebook))
+    assert notebook.get_n_pages() == 4
+    assert notebook.get_current_page() == 3
+    hist_page = notebook.get_nth_page(3)
+    summary_lbl = next(w for w in walk(hist_page) if w.get_name() == "hex-inspector-summary")
+    assert "2 dictations" in summary_lbl.get_text() and "1 modified" in summary_lbl.get_text(), summary_lbl.get_text()
+    labels_text = [w.get_text() for w in walk(hist_page) if isinstance(w, Gtk.Label)]
+    assert "Deploy the widget service." in labels_text
+    assert "um deploy the widget service" in labels_text
+    assert "Model Alpha" in labels_text and "Modified" in labels_text
+    play_btn = next(w for w in walk(hist_page) if isinstance(w, Gtk.Button) and w.get_label() == "Play" and w.get_name() != "hex-inspector-play-pause")
+    play_btn.emit("clicked")
+    assert len(fake_player.loaded) == 1 and fake_player.loaded[0][2] == 101
+    assert next(w for w in walk(hist_page) if w.get_name() == "hex-inspector-player-label").get_text().startswith("#101")
+    # Ctrl+Enter on History tab must not submit.
+    keys_h = next(ctl for ctl in win_h.observe_controllers() if isinstance(ctl, Gtk.EventControllerKey))
+    assert keys_h.emit("key-pressed", Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
+    assert hist_submitted == []
+    # Modified filter hides entry #102.
+    mod_btn = next(w for w in walk(hist_page) if w.get_name() == "hex-inspector-modified-only")
+    mod_btn.set_active(True)
+    assert "Showing 1 of 2 dictations" in summary_lbl.get_text()
+    # Switch to Vocabulary sub-view.
+    vocab_btn = next(w for w in walk(hist_page) if w.get_name() == "hex-inspector-vocab-btn")
+    vocab_btn.set_active(True)
+    vocab_sum = next(w for w in walk(hist_page) if w.get_name() == "hex-vocab-summary")
+    assert "1 active / 50 cap" in vocab_sum.get_text() and "1 pruned" in vocab_sum.get_text(), vocab_sum.get_text()
+    vocab_labels = [w.get_text() for w in walk(hist_page) if isinstance(w, Gtk.Label)]
+    assert "WidgetOps" in vocab_labels and "30d: 4 · Total: 9" in vocab_labels
+    assert any("Aliases: widget ops" in t for t in vocab_labels)
+    win_h.close()
+    assert fake_player.stopped >= 1
 '''
         with TemporaryDirectory() as directory:
             env = {**os.environ, "XDG_RUNTIME_DIR": directory, "XDG_STATE_HOME": directory, "GDK_BACKEND": "broadway",
