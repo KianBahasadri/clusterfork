@@ -171,6 +171,9 @@ fake_entries = [
         "final_words": 4,
         "processing_profile": "Custom rewrite",
         "processing_latency_ms": 850,
+        "rewrite_model": "gemini/example-rewrite",
+        "rewrite_variant": "medium",
+        "rewrite_fallback": False,
         "audio_ms": 4200,
         "inference_ms": 220,
         "total_ms": 1070,
@@ -259,6 +262,7 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     labels_text = [w.get_text() for w in walk(hist_page) if isinstance(w, Gtk.Label)]
     assert "Deploy the widget service." in labels_text
     assert "um deploy the widget service" in labels_text
+    assert "Processed · gemini/example-rewrite (medium) · 850ms" in labels_text, labels_text
     assert "Model Alpha" in labels_text and "Modified" in labels_text
     play_btn = next(w for w in walk(hist_page) if isinstance(w, Gtk.Button) and w.get_label() == "Play" and w.get_name() != "hex-inspector-play-pause")
     play_btn.emit("clicked")

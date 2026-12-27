@@ -99,9 +99,10 @@ Play-Pause / `+5s`, time scrubber, editable text box, and WAV export). The
 dialog also includes a **History** tab (`hex/hex_inspector.py`) with two
 read-only views: **Transcriptions** (newest-first Hex dictation history from
 `~/.local/share/hex/history.json` with search, model filter, Modified-only
-filter, model/length/word/latency pills, raw vs. processed text, and shared
-`pw-cat` audio playback with `-5s` / Play-Pause / `+5s` / Stop and seek from
-`history-audio/<id>.wav`) and **Vocabulary** (active, pruned, and removed terms
+filter, model/length/word/latency pills, raw vs. processed text (matching the
+rewrite model and variant from `~/.local/share/hex/metrics.jsonl` when
+available), and shared `pw-cat` audio playback with `-5s` / Play-Pause / `+5s` /
+Stop and seek from `history-audio/<id>.wav`) and **Vocabulary** (active, pruned, and removed terms
 merged from `settings.json` and `vocabulary-lifecycle.json` with `sounds_like`
 aliases, 30-day and total hit frequencies, last-seen/added dates, cooldown
 metadata, search, status filter, and sort).

@@ -1455,7 +1455,14 @@ def history_inspector_pane(player):
 
             if entry["changed"]:
                 proc_parts = ["Processed"]
-                if entry.get("processing_profile"):
+                rewrite_model = entry.get("rewrite_model") or ""
+                if rewrite_model:
+                    variant = entry.get("rewrite_variant") or ""
+                    label = f"{rewrite_model} ({variant})" if variant else rewrite_model
+                    if entry.get("rewrite_fallback"):
+                        label += " · fallback"
+                    proc_parts.append(label)
+                elif entry.get("processing_profile"):
                     proc_parts.append(entry["processing_profile"])
                 if entry.get("processing_latency_ms") is not None and entry["processing_latency_ms"] > 0:
                     proc_parts.append(format_latency_ms(entry["processing_latency_ms"]))

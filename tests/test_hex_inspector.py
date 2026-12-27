@@ -59,8 +59,19 @@ class HexInspectorDataTests(unittest.TestCase):
             root = Path(tmp)
             history_path = root / "history.json"
             audio_dir = root / "history-audio"
+            metrics_path = root / "metrics.jsonl"
             audio_dir.mkdir()
             _write_wav(audio_dir / "12.wav", duration_s=0.25)
+            metrics_path.write_text(json.dumps({
+                "kind": "rewrite",
+                "ts": "2023-11-14T22:13:19.700000+00:00",
+                "model": "gemini/example-rewrite",
+                "variant": "medium",
+                "raw_words": 5,
+                "final_words": 4,
+                "refusal_fallback": False,
+                "ok": True,
+            }) + "\n", encoding="utf-8")
 
             history_path.write_text(json.dumps({
                 "version": 1,
@@ -93,7 +104,7 @@ class HexInspectorDataTests(unittest.TestCase):
                 ],
             }), encoding="utf-8")
 
-            entries, summary = inspector.load_dictation_history(history_path, audio_dir)
+            entries, summary = inspector.load_dictation_history(history_path, audio_dir, metrics_path)
             self.assertEqual([e["id"] for e in entries], [12, 10])
             self.assertEqual(summary["total"], 2)
             self.assertEqual(summary["modified"], 1)
@@ -102,13 +113,17 @@ class HexInspectorDataTests(unittest.TestCase):
             self.assertEqual(entries[0]["audio_ms"], 250)
             self.assertTrue(entries[0]["audio_path"].endswith("12.wav"))
             self.assertFalse(entries[0]["changed"])
+            self.assertEqual(entries[0]["rewrite_model"], "")
             self.assertTrue(entries[1]["changed"])
             self.assertEqual((entries[1]["raw_words"], entries[1]["final_words"]), (5, 4))
+            self.assertEqual(entries[1]["rewrite_model"], "gemini/example-rewrite")
+            self.assertEqual(entries[1]["rewrite_variant"], "medium")
 
             self.assertEqual([e["id"] for e in inspector.filter_dictation_history(entries, modified_only=True)], [10])
             self.assertEqual([e["id"] for e in inspector.filter_dictation_history(entries, model="Model Beta")], [12])
             self.assertEqual([e["id"] for e in inspector.filter_dictation_history(entries, query="#10")], [10])
             self.assertEqual([e["id"] for e in inspector.filter_dictation_history(entries, query="SENSOR")], [10])
+            self.assertEqual([e["id"] for e in inspector.filter_dictation_history(entries, query="example-rewrite")], [10])
             self.assertEqual(inspector.filter_dictation_history(entries, query="nonexistent"), [])
 
     def test_missing_or_corrupt_files_fail_safely(self):

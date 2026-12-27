@@ -14,6 +14,7 @@ HISTORY_PATH = HEX_DATA_DIR / "history.json"
 AUDIO_DIR = HEX_DATA_DIR / "history-audio"
 SETTINGS_PATH = HEX_DATA_DIR / "settings.json"
 VOCABULARY_LIFECYCLE_PATH = HEX_DATA_DIR / "vocabulary-lifecycle.json"
+METRICS_PATH = HEX_DATA_DIR / "metrics.jsonl"
 
 DAY_MS = 86_400_000
 MAX_VOCABULARY_TERMS = 50
@@ -99,16 +100,74 @@ def _word_count(text):
     return len(str(text or "").split())
 
 
-def load_dictation_history(history_path=None, audio_dir=None):
+def _load_rewrite_metrics(metrics_path):
+    records = []
+    try:
+        lines = Path(metrics_path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return records
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or item.get("kind") != "rewrite" or item.get("ok") is False:
+            continue
+        raw_ts = item.get("ts")
+        if not isinstance(raw_ts, str) or not raw_ts:
+            continue
+        try:
+            ts_ms = int(datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp() * 1000)
+        except (OSError, OverflowError, ValueError):
+            continue
+        model = str(item.get("model") or "").strip()
+        if not model:
+            continue
+        records.append({
+            "ts_ms": ts_ms,
+            "model": model,
+            "variant": str(item.get("variant") or "").strip(),
+            "raw_words": item.get("raw_words") if isinstance(item.get("raw_words"), int) else None,
+            "final_words": item.get("final_words") if isinstance(item.get("final_words"), int) else None,
+            "refusal_fallback": bool(item.get("refusal_fallback")),
+        })
+    return records
+
+
+def _match_rewrite_metric(timestamp_ms, raw_words, final_words, rewrites):
+    if not rewrites or timestamp_ms <= 0:
+        return None
+    best = None
+    best_score = None
+    for item in rewrites:
+        dt = timestamp_ms - item["ts_ms"]
+        if not (-5000 <= dt <= 15000):
+            continue
+        final_match = item["final_words"] == final_words
+        raw_match = item["raw_words"] == raw_words
+        if not final_match and not (raw_match and abs(dt) <= 2000):
+            continue
+        score = (0 if final_match else 1, 0 if raw_match else 1, abs(dt))
+        if best_score is None or score < best_score:
+            best = item
+            best_score = score
+    return best
+
+
+def load_dictation_history(history_path=None, audio_dir=None, metrics_path=None):
     """Return normalized dictation history entries sorted newest-first plus summary stats."""
     source = Path(history_path) if history_path is not None else HISTORY_PATH
     audio_root = Path(audio_dir) if audio_dir is not None else AUDIO_DIR
+    metrics_file = Path(metrics_path) if metrics_path is not None else METRICS_PATH
     payload = _read_json(source)
     raw_entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(raw_entries, list):
         return [], {
             "total": 0, "modified": 0, "total_audio_ms": 0, "with_audio": 0, "models": [],
         }
+    rewrites = _load_rewrite_metrics(metrics_file)
 
     entries = []
     models = set()
@@ -142,18 +201,26 @@ def load_dictation_history(history_path=None, audio_dir=None):
             audio_ms = _wav_duration_ms(audio_path) if audio_path else 0
         total_audio_ms += int(audio_ms)
 
+        raw_words = _word_count(raw_text)
+        final_words = _word_count(final_text)
+        entry_ts_ms = int(timestamp_ms) if isinstance(timestamp_ms, (int, float)) else 0
+        matched_rewrite = _match_rewrite_metric(entry_ts_ms, raw_words, final_words, rewrites) if changed else None
+
         entries.append({
             "id": entry_id,
-            "timestamp_ms": int(timestamp_ms) if isinstance(timestamp_ms, (int, float)) else 0,
+            "timestamp_ms": entry_ts_ms,
             "kind": str(item.get("kind") or "dictation"),
             "model": model,
             "raw_text": raw_text,
             "final_text": final_text,
             "changed": changed,
-            "raw_words": _word_count(raw_text),
-            "final_words": _word_count(final_text),
+            "raw_words": raw_words,
+            "final_words": final_words,
             "processing_profile": str(processing.get("profile") or ""),
             "processing_latency_ms": processing.get("latency_ms") if isinstance(processing.get("latency_ms"), (int, float)) else None,
+            "rewrite_model": matched_rewrite["model"] if matched_rewrite else "",
+            "rewrite_variant": matched_rewrite["variant"] if matched_rewrite else "",
+            "rewrite_fallback": matched_rewrite["refusal_fallback"] if matched_rewrite else False,
             "audio_ms": int(audio_ms),
             "inference_ms": item.get("inference_ms") if isinstance(item.get("inference_ms"), (int, float)) else None,
             "total_ms": item.get("total_ms") if isinstance(item.get("total_ms"), (int, float)) else None,
@@ -185,6 +252,7 @@ def filter_dictation_history(entries, *, query="", model="", modified_only=False
             haystack = " ".join((
                 f"#{entry.get('id', '')}",
                 entry.get("model", ""),
+                entry.get("rewrite_model", ""),
                 entry.get("raw_text", ""),
                 entry.get("final_text", ""),
                 entry.get("processing_profile", ""),
