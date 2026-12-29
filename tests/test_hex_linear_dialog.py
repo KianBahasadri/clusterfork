@@ -372,8 +372,8 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     win_p = next(w for w in Gtk.Window.list_toplevels() if w not in before_p)
     provider_dd = next(w for w in walk(win_p) if w.get_name() == "hex-playback-provider")
     voice_dd = next(w for w in walk(win_p) if w.get_name() == "hex-playback-voice")
-    assert provider_dd.get_model().get_n_items() == 3
-    assert [provider_dd.get_model().get_string(i) for i in range(3)] == ["Gemini", "OpenAI Mini", "OpenAI Full"]
+    assert provider_dd.get_model().get_n_items() == 2
+    assert [provider_dd.get_model().get_string(i) for i in range(2)] == ["Gemini", "OpenAI Mini"]
     assert voice_dd.get_model().get_n_items() == 7  # Random (6) + 6 Gemini voices
     assert voice_dd.get_model().get_string(0) == "Random (6)"
     provider_dd.set_selected(1)  # OpenAI Mini
@@ -383,10 +383,6 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     assert voice_dd.get_model().get_string(1) == "marin"
     voice_dd.set_selected(2)  # cedar
     assert fake_speech.voice_choice == "cedar"
-    provider_dd.set_selected(2)  # OpenAI Full preserves cedar
-    assert fake_speech.provider == "openai-full"
-    assert fake_speech.voice_choice == "cedar"
-    assert voice_dd.get_selected() == 2
     provider_dd.set_selected(0)  # back to Gemini resets voice to Random
     assert fake_speech.provider == "gemini"
     assert fake_speech.voice_choice is None

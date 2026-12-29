@@ -24,7 +24,6 @@ TTS_STREAM_PATH = f"/v1beta/models/{TTS_MODEL}:streamGenerateContent?alt=sse"
 VOICES = ("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Zephyr")
 OPENAI_HOST = "api.openai.com"
 OPENAI_TTS_MINI_MODEL = "gpt-realtime-2.1-mini"
-OPENAI_TTS_FULL_MODEL = "gpt-realtime-2.1"
 OPENAI_VOICES = ("marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse")
 OPENAI_TTS_INSTRUCTIONS = (
     "You are a verbatim text-to-speech reader. Read the exact user text aloud word-for-word, "
@@ -34,7 +33,6 @@ OPENAI_TTS_INSTRUCTIONS = (
 PROVIDER_OPTIONS = (
     ("gemini", "Gemini", "gemini", TTS_MODEL, VOICES),
     ("openai-mini", "OpenAI Mini", "openai", OPENAI_TTS_MINI_MODEL, OPENAI_VOICES),
-    ("openai-full", "OpenAI Full", "openai", OPENAI_TTS_FULL_MODEL, OPENAI_VOICES),
 )
 PROVIDERS = tuple(item[0] for item in PROVIDER_OPTIONS)
 PROVIDER_LABELS = {item[0]: item[1] for item in PROVIDER_OPTIONS}
@@ -283,9 +281,7 @@ def _record_metric(record):
 
 def estimate_tts_cost_usd(model, *, chars=0, audio_s=0.0, usage=None, timestamp_ms=None):
     """Calculate USD cost for a TTS run from API token usage or text/audio duration."""
-    if model == OPENAI_TTS_FULL_MODEL:
-        in_rate, out_text_rate, out_audio_rate, audio_tps = 4.00, 24.00, 64.00, 20.0
-    elif model == OPENAI_TTS_MINI_MODEL:
+    if model == OPENAI_TTS_MINI_MODEL:
         in_rate, out_text_rate, out_audio_rate, audio_tps = 0.60, 2.40, 20.00, 20.0
     else:
         ts = int(timestamp_ms if timestamp_ms is not None else time.time() * 1000)
