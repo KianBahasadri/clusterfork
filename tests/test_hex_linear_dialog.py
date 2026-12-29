@@ -244,17 +244,32 @@ class FakeWavPlayer:
         self.state.update(playing=False, position=0.0)
 
 fake_player = FakeWavPlayer()
+fake_pb_player = FakeWavPlayer()
+fake_pb_entries = [
+    {
+        "id": 7, "timestamp_ms": 1_700_000_300_000, "provider": "openai",
+        "model": "gpt-realtime-2.1-mini", "voice": "cedar",
+        "text": "Saved playback sample.", "chars": 22, "audio_ms": 1900,
+        "ttfa_ms": 680, "total_ms": 1200, "ok": True, "error": "",
+        "audio_path": "/tmp/fake-pb-7.wav",
+    },
+]
+fake_pb_summary = {"total": 1, "with_audio": 1, "total_audio_ms": 1900, "providers": ["openai"]}
 hist_submitted = []
 with patch.object(reply, "load_cached_projects", return_value=projects), \
      patch.object(reply, "fetch_linear_projects", return_value=projects), \
      patch.object(reply, "load_dictation_history", return_value=(fake_entries, fake_hist_summary)), \
-     patch.object(reply, "load_vocabulary_stats", return_value=(fake_vocab, fake_vocab_summary)):
+     patch.object(reply, "load_vocabulary_stats", return_value=(fake_vocab, fake_vocab_summary)), \
+     patch.object(reply, "load_playback_history", return_value=(fake_pb_entries, fake_pb_summary)):
     before_h = set(Gtk.Window.list_toplevels())
-    present_h = reply.open_request("history", None, lambda *a: hist_submitted.append(a), lambda: None, wav_player=fake_player)
+    present_h = reply.open_request("dictation-history", None, lambda *a: hist_submitted.append(a), lambda: None,
+                                   wav_player=fake_player, playback_wav_player=fake_pb_player)
     win_h = next(w for w in Gtk.Window.list_toplevels() if w not in before_h)
     assert tuple(win_h.get_default_size()) == (760, 560), win_h.get_default_size()
     notebook = next(w for w in walk(win_h) if isinstance(w, Gtk.Notebook))
-    assert notebook.get_n_pages() == 4
+    assert notebook.get_n_pages() == 5
+    assert notebook.get_tab_label_text(notebook.get_nth_page(3)) == "Dictation History"
+    assert notebook.get_tab_label_text(notebook.get_nth_page(4)) == "Playback History"
     assert notebook.get_current_page() == 3
     hist_page = notebook.get_nth_page(3)
     summary_lbl = next(w for w in walk(hist_page) if w.get_name() == "hex-inspector-summary")
@@ -284,8 +299,18 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     vocab_labels = [w.get_text() for w in walk(hist_page) if isinstance(w, Gtk.Label)]
     assert "WidgetOps" in vocab_labels and "30d: 4 · Total: 9" in vocab_labels
     assert any("Aliases: widget ops" in t for t in vocab_labels)
+    # Switch to Playback History tab (page 4).
+    notebook.set_current_page(4)
+    pb_page = notebook.get_nth_page(4)
+    pb_sum = next(w for w in walk(pb_page) if w.get_name() == "hex-pb-history-summary")
+    assert "1 clips" in pb_sum.get_text() and "1 with audio" in pb_sum.get_text(), pb_sum.get_text()
+    pb_labels = [w.get_text() for w in walk(pb_page) if isinstance(w, Gtk.Label)]
+    assert "Saved playback sample." in pb_labels and "cedar" in pb_labels
+    pb_play_btn = next(w for w in walk(pb_page) if isinstance(w, Gtk.Button) and w.get_label() == "Play" and w.get_name() != "hex-pb-history-play-pause")
+    pb_play_btn.emit("clicked")
+    assert len(fake_pb_player.loaded) == 1 and fake_pb_player.loaded[0][2] == 7
     win_h.close()
-    assert fake_player.stopped >= 1
+    assert fake_player.stopped >= 1 and fake_pb_player.stopped >= 1
 
 # Playback tab: Provider dropdown switches Voice dropdown between Gemini and OpenAI pools.
 class FakeSpeech:

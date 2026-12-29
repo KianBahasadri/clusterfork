@@ -21,6 +21,12 @@ class ClipboardSpeechTests(unittest.TestCase):
         patcher = patch.object(speech, "METRICS_LOG", Path(self._metrics_dir.name) / "metrics.jsonl")
         patcher.start()
         self.addCleanup(patcher.stop)
+        pb_hist = patch.object(speech, "PLAYBACK_HISTORY_PATH", Path(self._metrics_dir.name) / "playback-history.json")
+        pb_hist.start()
+        self.addCleanup(pb_hist.stop)
+        pb_audio = patch.object(speech, "PLAYBACK_AUDIO_DIR", Path(self._metrics_dir.name) / "playback-audio")
+        pb_audio.start()
+        self.addCleanup(pb_audio.stop)
 
     def test_choose_voice_rotates_within_core_six_without_repeating_previous(self):
         for prev in speech.VOICES:

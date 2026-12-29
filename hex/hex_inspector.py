@@ -15,6 +15,8 @@ AUDIO_DIR = HEX_DATA_DIR / "history-audio"
 SETTINGS_PATH = HEX_DATA_DIR / "settings.json"
 VOCABULARY_LIFECYCLE_PATH = HEX_DATA_DIR / "vocabulary-lifecycle.json"
 METRICS_PATH = HEX_DATA_DIR / "metrics.jsonl"
+PLAYBACK_HISTORY_PATH = HEX_DATA_DIR / "playback-history.json"
+PLAYBACK_AUDIO_DIR = HEX_DATA_DIR / "playback-audio"
 
 DAY_MS = 86_400_000
 MAX_VOCABULARY_TERMS = 50
@@ -256,6 +258,87 @@ def filter_dictation_history(entries, *, query="", model="", modified_only=False
                 entry.get("raw_text", ""),
                 entry.get("final_text", ""),
                 entry.get("processing_profile", ""),
+            )).casefold()
+            if needle not in haystack:
+                continue
+        result.append(entry)
+    return result
+
+
+def load_playback_history(history_path=None, audio_dir=None):
+    """Return normalized TTS playback history entries sorted newest-first plus summary stats."""
+    source = Path(history_path) if history_path is not None else PLAYBACK_HISTORY_PATH
+    audio_root = Path(audio_dir) if audio_dir is not None else PLAYBACK_AUDIO_DIR
+    payload = _read_json(source)
+    raw_entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(raw_entries, list):
+        return [], {"total": 0, "with_audio": 0, "total_audio_ms": 0, "providers": []}
+
+    entries = []
+    providers = set()
+    with_audio = 0
+    total_audio_ms = 0
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        entry_id = item.get("id")
+        provider = str(item.get("provider") or "gemini").strip().lower()
+        providers.add(provider)
+        audio_path = ""
+        saved_path = item.get("audio_path")
+        if isinstance(saved_path, str) and saved_path and Path(saved_path).is_file():
+            audio_path = saved_path
+        elif entry_id is not None:
+            candidate = audio_root / f"{entry_id}.wav"
+            if candidate.is_file():
+                audio_path = str(candidate)
+        if audio_path:
+            with_audio += 1
+        audio_s = item.get("audio_s") if isinstance(item.get("audio_s"), (int, float)) else 0.0
+        audio_ms = int(round(audio_s * 1000)) if audio_s > 0 else (_wav_duration_ms(audio_path) if audio_path else 0)
+        total_audio_ms += audio_ms
+        entries.append({
+            "id": entry_id,
+            "timestamp_ms": int(item.get("timestamp_ms") or 0) if isinstance(item.get("timestamp_ms"), (int, float)) else 0,
+            "provider": provider,
+            "model": str(item.get("model") or ""),
+            "voice": str(item.get("voice") or ""),
+            "text": str(item.get("text") or ""),
+            "chars": int(item.get("chars") or len(str(item.get("text") or ""))),
+            "audio_ms": audio_ms,
+            "ttfa_ms": item.get("ttfa_ms") if isinstance(item.get("ttfa_ms"), (int, float)) else None,
+            "total_ms": item.get("total_ms") if isinstance(item.get("total_ms"), (int, float)) else None,
+            "ok": bool(item.get("ok", True)),
+            "error": str(item.get("error") or ""),
+            "audio_path": audio_path,
+        })
+
+    entries.sort(
+        key=lambda e: (e["timestamp_ms"], int(e["id"] or 0) if str(e["id"]).isdigit() else 0),
+        reverse=True,
+    )
+    return entries, {
+        "total": len(entries),
+        "with_audio": with_audio,
+        "total_audio_ms": total_audio_ms,
+        "providers": sorted(providers),
+    }
+
+
+def filter_playback_history(entries, *, query="", provider=""):
+    needle = (query or "").strip().casefold()
+    selected_provider = (provider or "").strip().lower()
+    result = []
+    for entry in entries:
+        if selected_provider and entry.get("provider") != selected_provider:
+            continue
+        if needle:
+            haystack = " ".join((
+                f"#{entry.get('id', '')}",
+                entry.get("provider", ""),
+                entry.get("model", ""),
+                entry.get("voice", ""),
+                entry.get("text", ""),
             )).casefold()
             if needle not in haystack:
                 continue

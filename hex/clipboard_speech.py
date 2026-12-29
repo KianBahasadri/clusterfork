@@ -43,6 +43,9 @@ PLAYBACK_LATENCY = "50ms"
 PLAYBACK_CHUNK_BYTES = 4800
 DOTENV_PATH = Path.home() / ".config/clusterfork/.env"
 METRICS_LOG = Path.home() / ".local/share/hex/metrics.jsonl"
+PLAYBACK_HISTORY_PATH = Path.home() / ".local/share/hex/playback-history.json"
+PLAYBACK_AUDIO_DIR = Path.home() / ".local/share/hex/playback-audio"
+MAX_PLAYBACK_HISTORY = 50
 CLIPBOARD_TIMEOUT_SECONDS = 3.0
 STREAM_TIMEOUT_SECONDS = 20.0
 MAX_CHARS = 12000
@@ -265,6 +268,69 @@ def _record_metric(record):
         with os.fdopen(descriptor, "a", encoding="utf-8") as log:
             log.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
+        pass
+
+
+def _save_playback_history(*, provider, model, voice, text, pcm=b"", audio_s=0.0, ttfa_ms=None, total_ms=0, ok=True, error=""):
+    """Persist a completed TTS run (metadata + WAV) under ~/.local/share/hex/, capped at 50."""
+    try:
+        PLAYBACK_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            payload = json.loads(PLAYBACK_HISTORY_PATH.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                payload = {}
+        except (OSError, ValueError):
+            payload = {}
+        entries = payload.get("entries") if isinstance(payload.get("entries"), list) else []
+        next_id = payload.get("next_id") if isinstance(payload.get("next_id"), int) else (
+            max((int(e.get("id") or 0) for e in entries if isinstance(e, dict)), default=0) + 1
+        )
+        entry_id = next_id
+        audio_file = ""
+        if ok and pcm:
+            PLAYBACK_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+            wav_path = PLAYBACK_AUDIO_DIR / f"{entry_id}.wav"
+            with wave.open(str(wav_path), "wb") as wav_file:
+                wav_file.setnchannels(PCM_CHANNELS)
+                wav_file.setsampwidth(PCM_SAMPLE_WIDTH)
+                wav_file.setframerate(PCM_RATE)
+                wav_file.writeframes(pcm)
+            audio_file = str(wav_path)
+            try:
+                wav_path.chmod(0o600)
+            except OSError:
+                pass
+        entries.append({
+            "id": entry_id,
+            "timestamp_ms": int(time.time() * 1000),
+            "provider": provider,
+            "model": model,
+            "voice": voice,
+            "text": text,
+            "chars": len(text),
+            "audio_s": round(float(audio_s), 2),
+            "ttfa_ms": ttfa_ms,
+            "total_ms": total_ms,
+            "ok": bool(ok),
+            "error": error,
+            "audio_path": audio_file,
+        })
+        if len(entries) > MAX_PLAYBACK_HISTORY:
+            evicted = entries[:-MAX_PLAYBACK_HISTORY]
+            entries = entries[-MAX_PLAYBACK_HISTORY:]
+            for old in evicted:
+                old_path = old.get("audio_path") if isinstance(old, dict) else None
+                if isinstance(old_path, str) and old_path:
+                    try:
+                        Path(old_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        tmp_path = PLAYBACK_HISTORY_PATH.with_suffix(".tmp")
+        fd = os.open(tmp_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "next_id": entry_id + 1, "entries": entries}, handle, ensure_ascii=False, indent=2)
+        tmp_path.replace(PLAYBACK_HISTORY_PATH)
+    except (OSError, wave.Error, ValueError, TypeError):
         pass
 
 
@@ -716,6 +782,7 @@ class ClipboardSpeech:
                 total_ms = round((time.monotonic() - started_at) * 1000)
                 with self._lock:
                     audio_s = self._duration_locked()
+                    pcm_bytes = bytes(self._pcm)
                 _record_metric({
                     "kind": "tts",
                     "ts": datetime.now(timezone.utc).isoformat(),
@@ -728,6 +795,17 @@ class ClipboardSpeech:
                     "audio_s": round(audio_s, 2),
                     "ok": True,
                 })
+                _save_playback_history(
+                    provider=provider,
+                    model=model,
+                    voice=voice,
+                    text=text,
+                    pcm=pcm_bytes,
+                    audio_s=audio_s,
+                    ttfa_ms=ttfa_ms,
+                    total_ms=total_ms,
+                    ok=True,
+                )
                 print(
                     f"Clipboard speech stream finished ({chunk_count} chunks, {audio_s:.1f}s audio in {total_ms}ms).",
                     flush=True,

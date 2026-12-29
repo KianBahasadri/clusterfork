@@ -221,6 +221,55 @@ class HexInspectorDataTests(unittest.TestCase):
                 ["OldTerm"],
             )
 
+    def test_load_and_filter_playback_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            history_path = root / "playback-history.json"
+            audio_dir = root / "playback-audio"
+            audio_dir.mkdir()
+            _write_wav(audio_dir / "1.wav", duration_s=0.3)
+            history_path.write_text(json.dumps({
+                "version": 1,
+                "entries": [
+                    {
+                        "id": 1,
+                        "timestamp_ms": 1_700_000_000_000,
+                        "provider": "gemini",
+                        "model": "gemini-3.8-flash-lite-tts",
+                        "voice": "Kore",
+                        "text": "Read the morning summary.",
+                        "chars": 25,
+                        "audio_s": 1.8,
+                        "ttfa_ms": 510,
+                        "total_ms": 900,
+                        "ok": True,
+                    },
+                    {
+                        "id": 2,
+                        "timestamp_ms": 1_700_000_100_000,
+                        "provider": "openai",
+                        "model": "gpt-realtime-2.1-mini",
+                        "voice": "cedar",
+                        "text": "Second test note.",
+                        "chars": 17,
+                        "audio_s": 1.4,
+                        "ttfa_ms": 720,
+                        "total_ms": 1100,
+                        "ok": True,
+                    },
+                ],
+            }), encoding="utf-8")
+
+            entries, summary = inspector.load_playback_history(history_path, audio_dir)
+            self.assertEqual([e["id"] for e in entries], [2, 1])
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(summary["with_audio"], 1)
+            self.assertEqual(summary["providers"], ["gemini", "openai"])
+            self.assertTrue(entries[1]["audio_path"].endswith("1.wav"))
+            self.assertEqual([e["id"] for e in inspector.filter_playback_history(entries, provider="openai")], [2])
+            self.assertEqual([e["id"] for e in inspector.filter_playback_history(entries, query="kore")], [1])
+            self.assertEqual([e["id"] for e in inspector.filter_playback_history(entries, query="#2")], [2])
+
     def test_format_helpers(self):
         self.assertEqual(inspector.format_duration_ms(3461), "3.5s")
         self.assertEqual(inspector.format_duration_ms(620881), "10:21")
