@@ -99,7 +99,7 @@ rotating randomly among the 6 core voices `Puck`, `Charon`, `Kore`, `Fenrir`,
 or `~/.config/clusterfork/.env`); tap numpad `8` again
 to stop playback immediately. **Double-tap numpad `8`** to open or switch to
 the **Playback** tab in the shared GTK dialog (with provider and voice
-selection, `-5s` /
+selection persisted in `~/.local/state/hex/playback.json`, `-5s` /
 Play-Pause / `+5s`, time scrubber, editable text box, and WAV export). The
 dialog also includes a **Dictation History** tab (`hex/hex_inspector.py`) with two
 read-only views: **Transcriptions** (newest-first Hex dictation history from

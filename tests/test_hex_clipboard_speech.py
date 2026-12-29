@@ -27,6 +27,9 @@ class ClipboardSpeechTests(unittest.TestCase):
         pb_audio = patch.object(speech, "PLAYBACK_AUDIO_DIR", Path(self._metrics_dir.name) / "playback-audio")
         pb_audio.start()
         self.addCleanup(pb_audio.stop)
+        pb_state = patch.object(speech, "PLAYBACK_STATE_PATH", Path(self._metrics_dir.name) / "playback.json")
+        pb_state.start()
+        self.addCleanup(pb_state.stop)
 
     def test_choose_voice_rotates_within_core_six_without_repeating_previous(self):
         for prev in speech.VOICES:
@@ -278,6 +281,16 @@ class ClipboardSpeechTests(unittest.TestCase):
         # Invalid voice for OpenAI resets to None (random)
         reader.set_voice("Kore")
         self.assertIsNone(reader.status()["voice_choice"])
+
+        # Provider and voice choice persist across restarts.
+        reader.set_voice("cedar")
+        restarted = speech.ClipboardSpeech(notify=lambda _t, _b: None)
+        self.assertEqual(restarted.status()["provider"], "openai")
+        self.assertEqual(restarted.status()["voice_choice"], "cedar")
+        restarted.set_provider("gemini")
+        restarted_again = speech.ClipboardSpeech(notify=lambda _t, _b: None)
+        self.assertEqual(restarted_again.status()["provider"], "gemini")
+        self.assertIsNone(restarted_again.status()["voice_choice"])
 
     def test_openai_realtime_streams_pcm_to_player(self):
         pcm = b"\x02\x00" * 16

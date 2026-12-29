@@ -45,6 +45,7 @@ DOTENV_PATH = Path.home() / ".config/clusterfork/.env"
 METRICS_LOG = Path.home() / ".local/share/hex/metrics.jsonl"
 PLAYBACK_HISTORY_PATH = Path.home() / ".local/share/hex/playback-history.json"
 PLAYBACK_AUDIO_DIR = Path.home() / ".local/share/hex/playback-audio"
+PLAYBACK_STATE_PATH = Path.home() / ".local/state/hex/playback.json"
 MAX_PLAYBACK_HISTORY = 50
 CLIPBOARD_TIMEOUT_SECONDS = 3.0
 STREAM_TIMEOUT_SECONDS = 20.0
@@ -382,6 +383,41 @@ def _terminate_player(player):
                 pass
 
 
+def _playback_state_path():
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg and PLAYBACK_STATE_PATH == Path.home() / ".local/state/hex/playback.json":
+        return Path(xdg) / "hex/playback.json"
+    return PLAYBACK_STATE_PATH
+
+
+def _load_playback_state():
+    path = _playback_state_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return "gemini", None
+    except (OSError, ValueError):
+        return "gemini", None
+    provider = data.get("provider") if data.get("provider") in PROVIDERS else "gemini"
+    voice_choice = data.get("voice_choice")
+    if voice_choice not in PROVIDER_VOICES[provider]:
+        voice_choice = None
+    return provider, voice_choice
+
+
+def _save_playback_state(provider, voice_choice):
+    path = _playback_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"provider": provider, "voice_choice": voice_choice}, handle, indent=2)
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 class ClipboardSpeech:
     """Streaming TTS reader with in-memory PCM buffering for seek, pause, and WAV export."""
 
@@ -389,8 +425,9 @@ class ClipboardSpeech:
         self._lock = threading.Lock()
         self._data_ready = threading.Condition(self._lock)
         self._notify = notify
-        self._provider = "gemini"
-        self._voice_choice = None
+        saved_provider, saved_voice = _load_playback_state()
+        self._provider = saved_provider
+        self._voice_choice = saved_voice
         self._last_voices = {}
         self._active_voice = None
         self._text = ""
@@ -416,11 +453,15 @@ class ClipboardSpeech:
                 return
             self._provider = provider
             self._voice_choice = None
+            saved = (self._provider, self._voice_choice)
+        _save_playback_state(*saved)
 
     def set_voice(self, choice):
         with self._lock:
             voices = PROVIDER_VOICES.get(self._provider, VOICES)
             self._voice_choice = choice if choice in voices else None
+            saved = (self._provider, self._voice_choice)
+        _save_playback_state(*saved)
 
     def _duration_locked(self):
         return len(self._pcm) / PCM_BYTES_PER_SECOND
