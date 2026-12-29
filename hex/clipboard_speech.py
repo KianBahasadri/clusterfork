@@ -41,6 +41,8 @@ PROVIDER_LABELS = {item[0]: item[1] for item in PROVIDER_OPTIONS}
 PROVIDER_API = {item[0]: item[2] for item in PROVIDER_OPTIONS}
 PROVIDER_MODELS = {item[0]: item[3] for item in PROVIDER_OPTIONS}
 PROVIDER_VOICES = {item[0]: item[4] for item in PROVIDER_OPTIONS}
+# Pricing per 1M tokens (USD): (text_in, text_out, audio_out, audio_tokens_per_sec)
+GEMINI_INTRO_END_MS = int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
 PCM_RATE = 24000
 PCM_CHANNELS = 1
 PCM_SAMPLE_WIDTH = 2
@@ -279,7 +281,39 @@ def _record_metric(record):
         pass
 
 
-def _save_playback_history(*, provider, model, voice, text, pcm=b"", audio_s=0.0, ttfa_ms=None, total_ms=0, ok=True, error=""):
+def estimate_tts_cost_usd(model, *, chars=0, audio_s=0.0, usage=None, timestamp_ms=None):
+    """Calculate USD cost for a TTS run from API token usage or text/audio duration."""
+    if model == OPENAI_TTS_FULL_MODEL:
+        in_rate, out_text_rate, out_audio_rate, audio_tps = 4.00, 24.00, 64.00, 20.0
+    elif model == OPENAI_TTS_MINI_MODEL:
+        in_rate, out_text_rate, out_audio_rate, audio_tps = 0.60, 2.40, 20.00, 20.0
+    else:
+        ts = int(timestamp_ms if timestamp_ms is not None else time.time() * 1000)
+        if ts < GEMINI_INTRO_END_MS:
+            in_rate, out_text_rate, out_audio_rate, audio_tps = 0.50, 0.0, 6.00, 25.0
+        else:
+            in_rate, out_text_rate, out_audio_rate, audio_tps = 1.00, 0.0, 12.00, 25.0
+
+    if isinstance(usage, dict):
+        if "input_token_details" in usage or "output_token_details" in usage:
+            in_det = usage.get("input_token_details") or {}
+            out_det = usage.get("output_token_details") or {}
+            text_in = float(in_det.get("text_tokens") or 0)
+            text_out = float(out_det.get("text_tokens") or 0)
+            audio_out = float(out_det.get("audio_tokens") or 0)
+            return round((text_in * in_rate + text_out * out_text_rate + audio_out * out_audio_rate) / 1e6, 6)
+        if "promptTokenCount" in usage or "candidatesTokenCount" in usage:
+            text_in = float(usage.get("promptTokenCount") or 0)
+            audio_out = float(usage.get("candidatesTokenCount") or 0)
+            return round((text_in * in_rate + audio_out * out_audio_rate) / 1e6, 6)
+
+    text_in = max(0.0, float(chars)) / 4.0
+    text_out = text_in if out_text_rate > 0 else 0.0
+    audio_out = max(0.0, float(audio_s)) * audio_tps
+    return round((text_in * in_rate + text_out * out_text_rate + audio_out * out_audio_rate) / 1e6, 6)
+
+
+def _save_playback_history(*, provider, model, voice, text, pcm=b"", audio_s=0.0, ttfa_ms=None, total_ms=0, ok=True, error="", cost_usd=0.0, usage=None):
     """Persist a completed TTS run (metadata + WAV) under ~/.local/share/hex/, capped at 50."""
     try:
         PLAYBACK_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -308,7 +342,7 @@ def _save_playback_history(*, provider, model, voice, text, pcm=b"", audio_s=0.0
                 wav_path.chmod(0o600)
             except OSError:
                 pass
-        entries.append({
+        entry = {
             "id": entry_id,
             "timestamp_ms": int(time.time() * 1000),
             "provider": provider,
@@ -319,10 +353,15 @@ def _save_playback_history(*, provider, model, voice, text, pcm=b"", audio_s=0.0
             "audio_s": round(float(audio_s), 2),
             "ttfa_ms": ttfa_ms,
             "total_ms": total_ms,
+            "cost_usd": round(float(cost_usd), 6),
+            "cost_exact": bool(usage),
             "ok": bool(ok),
             "error": error,
             "audio_path": audio_file,
-        })
+        }
+        if isinstance(usage, dict) and usage:
+            entry["usage"] = usage
+        entries.append(entry)
         if len(entries) > MAX_PLAYBACK_HISTORY:
             evicted = entries[:-MAX_PLAYBACK_HISTORY]
             entries = entries[-MAX_PLAYBACK_HISTORY:]
@@ -724,6 +763,7 @@ class ClipboardSpeech:
             print(f"Clipboard speech started ({provider}/{voice}, {len(text)} chars).", flush=True)
             started_playback = False
             chunk_count = 0
+            api_usage = None
 
             def push_pcm(pcm):
                 nonlocal started_playback, ttfa_ms, chunk_count
@@ -797,6 +837,9 @@ class ClipboardSpeech:
                             if not push_pcm(base64.b64decode(delta)):
                                 return
                     elif mtype == "response.done":
+                        resp_obj = msg.get("response")
+                        if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
+                            api_usage = resp_obj["usage"]
                         break
             else:
                 connection = http.client.HTTPSConnection(GEMINI_HOST, 443, timeout=STREAM_TIMEOUT_SECONDS)
@@ -824,6 +867,12 @@ class ClipboardSpeech:
                     payload_text = line[5:].strip()
                     if not payload_text or payload_text == "[DONE]":
                         continue
+                    try:
+                        parsed_event = json.loads(payload_text)
+                        if isinstance(parsed_event, dict) and isinstance(parsed_event.get("usageMetadata"), dict):
+                            api_usage = parsed_event["usageMetadata"]
+                    except ValueError:
+                        pass
                     chunks = extract_pcm_chunks(payload_text)
                     for pcm in chunks:
                         if not push_pcm(pcm):
@@ -833,6 +882,9 @@ class ClipboardSpeech:
                 with self._lock:
                     audio_s = self._duration_locked()
                     pcm_bytes = bytes(self._pcm)
+                cost_usd = estimate_tts_cost_usd(
+                    model, chars=len(text), audio_s=audio_s, usage=api_usage,
+                )
                 _record_metric({
                     "kind": "tts",
                     "ts": datetime.now(timezone.utc).isoformat(),
@@ -843,6 +895,7 @@ class ClipboardSpeech:
                     "ttfa_ms": ttfa_ms,
                     "total_ms": total_ms,
                     "audio_s": round(audio_s, 2),
+                    "cost_usd": cost_usd,
                     "ok": True,
                 })
                 _save_playback_history(
@@ -854,6 +907,8 @@ class ClipboardSpeech:
                     audio_s=audio_s,
                     ttfa_ms=ttfa_ms,
                     total_ms=total_ms,
+                    cost_usd=cost_usd,
+                    usage=api_usage,
                     ok=True,
                 )
                 print(

@@ -250,11 +250,12 @@ fake_pb_entries = [
         "id": 7, "timestamp_ms": 1_700_000_300_000, "provider": "openai",
         "model": "gpt-realtime-2.1-mini", "voice": "cedar",
         "text": "Saved playback sample.", "chars": 22, "audio_ms": 1900,
-        "ttfa_ms": 680, "total_ms": 1200, "ok": True, "error": "",
+        "ttfa_ms": 680, "total_ms": 1200, "cost_usd": 0.0045, "cost_exact": True,
+        "ok": True, "error": "",
         "audio_path": "/tmp/fake-pb-7.wav",
     },
 ]
-fake_pb_summary = {"total": 1, "with_audio": 1, "total_audio_ms": 1900, "total_disk_bytes": 512 * 1024, "providers": ["openai"]}
+fake_pb_summary = {"total": 1, "with_audio": 1, "total_audio_ms": 1900, "total_disk_bytes": 512 * 1024, "total_cost_usd": 0.0045, "providers": ["openai"]}
 hist_submitted = []
 with patch.object(reply, "load_cached_projects", return_value=projects), \
      patch.object(reply, "fetch_linear_projects", return_value=projects), \
@@ -333,9 +334,9 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     notebook.set_current_page(4)
     pb_page = notebook.get_nth_page(4)
     pb_sum = next(w for w in walk(pb_page) if w.get_name() == "hex-pb-history-summary")
-    assert "1 clips" in pb_sum.get_text() and "1 with audio" in pb_sum.get_text() and "512 KB on disk" in pb_sum.get_text(), pb_sum.get_text()
+    assert "1 clips" in pb_sum.get_text() and "1 with audio" in pb_sum.get_text() and "512 KB on disk" in pb_sum.get_text() and "$0.0045 credits" in pb_sum.get_text(), pb_sum.get_text()
     pb_labels = [w.get_text() for w in walk(pb_page) if isinstance(w, Gtk.Label)]
-    assert "Saved playback sample." in pb_labels and "cedar" in pb_labels
+    assert "Saved playback sample." in pb_labels and "cedar" in pb_labels and "$0.0045" in pb_labels
     pb_play_btn = next(w for w in walk(pb_page) if isinstance(w, Gtk.Button) and w.get_label() == "Play" and w.get_name() != "hex-pb-history-play-pause")
     pb_play_btn.emit("clicked")
     assert len(fake_pb_player.loaded) == 1 and fake_pb_player.loaded[0][2] == 7

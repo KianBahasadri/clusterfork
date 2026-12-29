@@ -114,7 +114,8 @@ metadata, search, status filter, sort, and inline add/edit/remove/re-add via
 `hex vocabulary`), plus a **Playback History** tab
 listing up to 50 saved TTS runs (`~/.local/share/hex/playback-history.json` and
 `playback-audio/<id>.wav`, mode `0600`) with provider/voice/model metadata,
-search, provider filter, and `pw-cat` replay.
+per-clip and total USD credit cost (exact from API usage when returned,
+otherwise estimated), search, provider filter, and `pw-cat` replay.
 
 The tabs share one draft. Press numpad `9` or double-tap numpad `/` while the
 dialog is open to select the corresponding tab in the same window. In the

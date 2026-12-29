@@ -22,7 +22,7 @@ from clipboard_speech import PROVIDER_OPTIONS, PROVIDER_VOICES, VOICES, Clipboar
 from hex_inspector import (
     WavPlayer, add_vocabulary_term, filter_dictation_history,
     filter_playback_history, filter_vocabulary_rows, format_bytes,
-    format_date_ms, format_duration_ms, format_latency_ms,
+    format_cost_usd, format_date_ms, format_duration_ms, format_latency_ms,
     format_timestamp_ms, load_dictation_history, load_playback_history,
     load_vocabulary_stats, parse_aliases, remove_vocabulary_term,
     sort_vocabulary_rows, update_vocabulary_term,
@@ -1929,13 +1929,14 @@ def playback_history_pane(player):
         summary = state["summary"]
         total_audio = format_duration_ms(summary.get("total_audio_ms", 0))
         disk_text = format_bytes(summary.get("total_disk_bytes", 0))
+        cost_text = format_cost_usd(summary.get("total_cost_usd", 0.0))
         if len(filtered) != summary.get("total", 0):
             summary_label.set_label(
-                f"Showing {len(filtered)} of {summary.get('total', 0)} clips · {total_audio} audio · {disk_text} on disk"
+                f"Showing {len(filtered)} of {summary.get('total', 0)} clips · {total_audio} audio · {disk_text} on disk · {cost_text} credits"
             )
         else:
             summary_label.set_label(
-                f"{summary.get('total', 0)} clips · {summary.get('with_audio', 0)} with audio · {total_audio} total · {disk_text} on disk"
+                f"{summary.get('total', 0)} clips · {summary.get('with_audio', 0)} with audio · {total_audio} total · {disk_text} on disk · {cost_text} credits"
             )
         if not filtered:
             empty = Gtk.Label(label="No saved playback history yet.", xalign=0)
@@ -1978,6 +1979,8 @@ def playback_history_pane(player):
                 meta.append(_history_pill(entry["model"], tooltip="TTS model"))
             meta.append(_history_pill(format_duration_ms(entry.get("audio_ms")), tooltip="Audio length"))
             meta.append(_history_pill(f"{entry['chars']} chars", tooltip="Character count"))
+            cost_tip = "Exact API credit cost (USD)" if entry.get("cost_exact") else "Estimated credit cost (USD)"
+            meta.append(_history_pill(format_cost_usd(entry.get("cost_usd")), tooltip=cost_tip))
             if entry.get("ttfa_ms") is not None:
                 meta.append(_history_pill(f"TTFA {format_latency_ms(entry['ttfa_ms'])}", tooltip="Time to first audio"))
             card.append(meta)

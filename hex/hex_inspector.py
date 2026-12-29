@@ -1,6 +1,6 @@
 """Read-only Hex dictation history and vocabulary analytics helpers, plus WAV playback."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -149,6 +149,52 @@ def format_bytes(num_bytes):
     if num_bytes < 1024 * 1024:
         return f"{num_bytes / 1024.0:.0f} KB"
     return f"{num_bytes / (1024.0 * 1024.0):.1f} MB"
+
+
+def format_cost_usd(cost_usd):
+    if not isinstance(cost_usd, (int, float)) or cost_usd < 0:
+        return "—"
+    if cost_usd == 0:
+        return "$0.00"
+    if cost_usd < 0.01:
+        return f"${cost_usd:.4f}"
+    if cost_usd < 1.0:
+        return f"${cost_usd:.3f}"
+    return f"${cost_usd:.2f}"
+
+
+_GEMINI_INTRO_END_MS = int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def _estimate_playback_cost_usd(model, *, chars=0, audio_s=0.0, usage=None, timestamp_ms=0):
+    if model == "gpt-realtime-2.1":
+        in_rate, out_text_rate, out_audio_rate, audio_tps = 4.00, 24.00, 64.00, 20.0
+    elif model == "gpt-realtime-2.1-mini":
+        in_rate, out_text_rate, out_audio_rate, audio_tps = 0.60, 2.40, 20.00, 20.0
+    else:
+        if timestamp_ms and timestamp_ms < _GEMINI_INTRO_END_MS:
+            in_rate, out_text_rate, out_audio_rate, audio_tps = 0.50, 0.0, 6.00, 25.0
+        else:
+            in_rate, out_text_rate, out_audio_rate, audio_tps = 1.00, 0.0, 12.00, 25.0
+    if isinstance(usage, dict):
+        if "input_token_details" in usage or "output_token_details" in usage:
+            in_det = usage.get("input_token_details") or {}
+            out_det = usage.get("output_token_details") or {}
+            return round(
+                (float(in_det.get("text_tokens") or 0) * in_rate
+                 + float(out_det.get("text_tokens") or 0) * out_text_rate
+                 + float(out_det.get("audio_tokens") or 0) * out_audio_rate) / 1e6,
+                6,
+            )
+        if "promptTokenCount" in usage or "candidatesTokenCount" in usage:
+            return round(
+                (float(usage.get("promptTokenCount") or 0) * in_rate
+                 + float(usage.get("candidatesTokenCount") or 0) * out_audio_rate) / 1e6,
+                6,
+            )
+    text_in = max(0.0, float(chars)) / 4.0
+    text_out = text_in if out_text_rate > 0 else 0.0
+    return round((text_in * in_rate + text_out * out_text_rate + max(0.0, float(audio_s)) * audio_tps * out_audio_rate) / 1e6, 6)
 
 
 def _read_json(path):
@@ -353,12 +399,13 @@ def load_playback_history(history_path=None, audio_dir=None):
     payload = _read_json(source)
     raw_entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(raw_entries, list):
-        return [], {"total": 0, "with_audio": 0, "total_audio_ms": 0, "total_disk_bytes": 0, "providers": []}
+        return [], {"total": 0, "with_audio": 0, "total_audio_ms": 0, "total_disk_bytes": 0, "total_cost_usd": 0.0, "providers": []}
 
     entries = []
     providers = set()
     with_audio = 0
     total_audio_ms = 0
+    total_cost_usd = 0.0
     total_disk_bytes = _file_size(source)
     for item in raw_entries:
         if not isinstance(item, dict):
@@ -380,17 +427,33 @@ def load_playback_history(history_path=None, audio_dir=None):
         audio_s = item.get("audio_s") if isinstance(item.get("audio_s"), (int, float)) else 0.0
         audio_ms = int(round(audio_s * 1000)) if audio_s > 0 else (_wav_duration_ms(audio_path) if audio_path else 0)
         total_audio_ms += audio_ms
+        model = str(item.get("model") or "")
+        chars = int(item.get("chars") or len(str(item.get("text") or "")))
+        timestamp_ms = int(item.get("timestamp_ms") or 0) if isinstance(item.get("timestamp_ms"), (int, float)) else 0
+        raw_cost = item.get("cost_usd")
+        if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+            cost_usd = float(raw_cost)
+            cost_exact = bool(item.get("cost_exact"))
+        else:
+            cost_usd = _estimate_playback_cost_usd(
+                model, chars=chars, audio_s=audio_ms / 1000.0,
+                usage=item.get("usage"), timestamp_ms=timestamp_ms,
+            )
+            cost_exact = bool(item.get("usage"))
+        total_cost_usd += cost_usd
         entries.append({
             "id": entry_id,
-            "timestamp_ms": int(item.get("timestamp_ms") or 0) if isinstance(item.get("timestamp_ms"), (int, float)) else 0,
+            "timestamp_ms": timestamp_ms,
             "provider": provider,
-            "model": str(item.get("model") or ""),
+            "model": model,
             "voice": str(item.get("voice") or ""),
             "text": str(item.get("text") or ""),
-            "chars": int(item.get("chars") or len(str(item.get("text") or ""))),
+            "chars": chars,
             "audio_ms": audio_ms,
             "ttfa_ms": item.get("ttfa_ms") if isinstance(item.get("ttfa_ms"), (int, float)) else None,
             "total_ms": item.get("total_ms") if isinstance(item.get("total_ms"), (int, float)) else None,
+            "cost_usd": cost_usd,
+            "cost_exact": cost_exact,
             "ok": bool(item.get("ok", True)),
             "error": str(item.get("error") or ""),
             "audio_path": audio_path,
@@ -405,6 +468,7 @@ def load_playback_history(history_path=None, audio_dir=None):
         "with_audio": with_audio,
         "total_audio_ms": total_audio_ms,
         "total_disk_bytes": total_disk_bytes,
+        "total_cost_usd": round(total_cost_usd, 6),
         "providers": sorted(providers),
     }
 

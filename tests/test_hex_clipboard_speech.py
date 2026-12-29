@@ -378,6 +378,40 @@ class ClipboardSpeechTests(unittest.TestCase):
         self.assertEqual([m["type"] for m in ws.sent], ["session.update", "conversation.item.create", "response.create"])
         self.assertEqual(ws.sent[0]["session"]["audio"]["output"]["voice"], "marin")
         self.assertEqual(bytes(player.captured), pcm)
+
+        # Cost helper: exact OpenAI usage and Gemini intro/standard estimates.
+        self.assertAlmostEqual(
+            speech.estimate_tts_cost_usd(
+                speech.OPENAI_TTS_MINI_MODEL,
+                usage={
+                    "input_token_details": {"text_tokens": 100},
+                    "output_token_details": {"text_tokens": 100, "audio_tokens": 250},
+                },
+            ),
+            (100 * 0.60 + 100 * 2.40 + 250 * 20.0) / 1e6,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            speech.estimate_tts_cost_usd(
+                speech.OPENAI_TTS_FULL_MODEL,
+                usage={
+                    "input_token_details": {"text_tokens": 100},
+                    "output_token_details": {"text_tokens": 100, "audio_tokens": 250},
+                },
+            ),
+            (100 * 4.00 + 100 * 24.00 + 250 * 64.0) / 1e6,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            speech.estimate_tts_cost_usd(
+                speech.TTS_MODEL,
+                chars=400,
+                audio_s=60.0,
+                timestamp_ms=1_798_000_000_000,  # Dec 2026 intro pricing
+            ),
+            (100 * 0.50 + 1500 * 6.00) / 1e6,
+            places=6,
+        )
         self.assertEqual(reader.status()["active_voice"], "marin")
 
 
