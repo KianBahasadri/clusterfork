@@ -14,9 +14,10 @@ description: >
 
 The user only runs `/ask-antigravity` (optionally with a short note). **You**
 decide how to use the Antigravity CLI (`agy`) from the conversation and task
-context. Do not ask the user to pick modes, permission flags, models, or
-session options. A bare call is not a preset — infer intent from what is going
-on.
+context. Do not ask the user to pick modes, permission flags, or session
+options — only ask which model to use when they have not specified one (and
+pick one yourself for the task if the user is unavailable). A bare call is not
+a preset — infer intent from what is going on.
 
 Scope is general — not code-only. Use Antigravity for whatever the current work
 needs: critique, open questions, tradeoffs, writing, research, design, ops,
@@ -26,8 +27,9 @@ continuation of prior Antigravity work.
 ## Your job
 
 1. Infer from the conversation what Antigravity should do for this moment.
-2. Choose the right headless `agy` shape (new vs continue/resume, mode,
-   permissions, model) from context using the mechanics below.
+2. Determine the model (see **Models** below) and choose the right headless
+   `agy` shape (new vs continue/resume, mode, permissions) from context using
+   the mechanics below.
 3. Package a prompt that matches that choice and run Antigravity non-interactively.
 4. Read the result, summarize for the user, surface disagreement when
    relevant, and continue the task when you still own finishing it.
@@ -48,13 +50,12 @@ Preconditions:
 Shared settings every call:
 
 ```text
---print ... --model gemini-4-hydrogen-xhigh --effort xhigh
+--print ... --model "$MODEL"
 ```
 
-The pinned default is **Gemini 4 Hydrogen (XHigh)** (`gemini-4-hydrogen-xhigh`)
-with reasoning effort `xhigh`. See **Models** below for listing and switching.
-Settings may also store human-readable names like `Gemini 4 Hydrogen (XHigh)`;
-the hyphenated ids from `agy models` are preferred in scripts.
+Add `--effort <level>` when specifying reasoning effort, or omit `--model` to
+use the CLI default. See **Models** below for discovering and choosing a model.
+The hyphenated ids from `agy models` are preferred in scripts.
 
 ### Headless footguns (do not skip)
 
@@ -81,10 +82,10 @@ trap 'rm -f "$PROMPT_FILE"' EXIT
 # write the brief to $PROMPT_FILE
 cd "$REPO"
 agy --print "Read the brief at $PROMPT_FILE and respond to it fully." \
-  --model gemini-4-hydrogen-xhigh --effort xhigh \
+  --model "$MODEL" \
   --print-timeout 10m \
   < /dev/null
-# add --dangerously-skip-permissions, --mode plan|accept-edits,
+# add --effort <level>, --dangerously-skip-permissions, --mode plan|accept-edits,
 # --continue / --conversation, --add-dir, --output-format from context
 ```
 
@@ -114,14 +115,14 @@ bare-call default — pick what the situation needs.
 # Continue the most recent conversation for this workspace
 cd "$REPO"
 agy --print "Read the brief at $PROMPT_FILE and respond." \
-  --model gemini-4-hydrogen-xhigh --effort xhigh --continue \
+  --model "$MODEL" --continue \
   < /dev/null
 # add --dangerously-skip-permissions when the continued work must use tools
 
 # Resume a known conversation id (from a prior --output-format json run)
 cd "$REPO"
 agy --print "Read the brief at $PROMPT_FILE and respond." \
-  --model gemini-4-hydrogen-xhigh --effort xhigh \
+  --model "$MODEL" \
   --conversation "$CONVERSATION_ID" \
   < /dev/null
 ```
@@ -142,13 +143,13 @@ new session with the same intent and note it in the summary.
 # Judgment-oriented (plan mode; no permission bypass)
 cd "$REPO"
 agy --print "Read the brief at $PROMPT_FILE and respond. Do not modify files." \
-  --model gemini-4-hydrogen-xhigh --effort xhigh --mode plan \
+  --model "$MODEL" --mode plan \
   < /dev/null
 
 # Implementation / tools / images (auto-approve)
 cd "$REPO"
 agy --print "Read the brief at $PROMPT_FILE and respond." \
-  --model gemini-4-hydrogen-xhigh --effort xhigh \
+  --model "$MODEL" \
   --dangerously-skip-permissions \
   --print-timeout 15m \
   < /dev/null
@@ -171,8 +172,16 @@ judgment.
 
 ## Models
 
-Default: `--model gemini-4-hydrogen-xhigh --effort xhigh`. Keep this unless the
-user asks for a different model/effort or context clearly calls for it.
+Do not hardcode a model.
+
+- **If the user already specified a model (or effort):** resolve it against
+  `agy models` and use it.
+- **If the user is available and did not specify a model:** run `agy models`
+  if helpful and ask the user which model to use.
+- **If the user is not available** (unattended, background, or subagent run):
+  inspect `agy models` and pick an appropriate model and effort for the task
+  (stronger reasoning for hard architecture/review/debugging, faster/lighter
+  for simpler checks), or omit `--model` to use the CLI default.
 
 List available models for this account:
 
@@ -180,21 +189,14 @@ List available models for this account:
 agy models
 ```
 
-Switch with `--model <id>`. Effort is a separate flag: `--effort low|medium|high|xhigh|max`.
-Ids currently look like:
+Pass the chosen model with `--model <id>` and, when appropriate, effort with
+`--effort low|medium|high|xhigh|max`. If the user names a model you cannot
+resolve cleanly, run `agy models` and pick the closest match; confirm only when
+the choice is genuinely ambiguous.
 
-- `gemini-4-hydrogen-xhigh` / `gemini-4-hydrogen-high` / `gemini-4-hydrogen-medium` / `gemini-4-hydrogen-low`
-- `gemini-4-argon-high` / `gemini-4-argon-medium` / `gemini-4-argon-low`
-- `gemini-3.8-flash-high` / `gemini-3.8-flash-medium` / `gemini-3.8-flash-low`
-- `claude-sonnet-5-5-high` / `claude-sonnet-5-5-medium` / `claude-sonnet-5-5-low`
-- `claude-opus-5-5-high` / `claude-opus-5-5-medium` / `claude-opus-5-5-low`
-- `gpt-oss-120b-medium`
-
-If the user names a model you cannot resolve, run `agy models` and pick the
-closest match; confirm only when the choice is genuinely ambiguous.
-
-Image generation does **not** use the reasoning-model flag. The generative
-image tool uses **Nano Banana 2** (fixed, not customizable via `--model`).
+Image generation does **not** use the reasoning-model flag — the built-in
+`generate_image` tool uses its fixed image model (not customizable via
+`--model`).
 
 ## Brief to send
 
@@ -226,7 +228,7 @@ answer fits better.
 ## Image generation
 
 Antigravity can create and edit images via the built-in **`generate_image`**
-tool (Nano Banana 2). When the task needs visuals — or the user asks
+tool. When the task needs visuals — or the user asks
 Antigravity for images — put an explicit image brief in the prompt and run
 headless with tool approval enabled (`--dangerously-skip-permissions`).
 
@@ -297,7 +299,7 @@ PROMPT
 
 cd "$REPO"
 agy --print "Read the brief at $PROMPT_FILE and respond to it fully." \
-  --model gemini-4-hydrogen-xhigh --effort xhigh \
+  --model "$MODEL" \
   --dangerously-skip-permissions \
   --print-timeout 10m \
   --output-format json \

@@ -12,8 +12,10 @@ description: >
 
 The user only runs `/ask-codex` (optionally with a short note). **You** decide
 how to use the Codex CLI from the conversation and task context. Do not ask
-the user to pick modes, sandboxes, or session options. A bare call is not a
-preset — infer intent from what is going on.
+the user to pick modes, sandboxes, or session options — only ask which model
+to use when they have not specified one (and pick one yourself for the task if
+the user is unavailable). A bare call is not a preset — infer intent from what
+is going on.
 
 Scope is general — not code-only. Use Codex for whatever the current work
 needs: critique, open questions, tradeoffs, writing, research, design, ops,
@@ -22,8 +24,9 @@ debugging strategy, code, implementation, or continuation of prior Codex work.
 ## Your job
 
 1. Infer from the conversation what Codex should do for this moment.
-2. Choose the right `codex exec` shape (new vs resume, sandbox, approval) from
-   context using the mechanics below.
+2. Determine the model (see **Models** below) and choose the right `codex exec`
+   shape (new vs resume, sandbox, approval) from context using the mechanics
+   below.
 3. Package a prompt that matches that choice and run Codex non-interactively.
 4. Read the output file, summarize for the user, surface disagreement when
    relevant, and continue the task when you still own finishing it.
@@ -41,8 +44,11 @@ Preconditions:
 Shared settings every call:
 
 ```text
--m gpt-6.1-sol -c model_reasoning_effort=max -c approval_policy=never
+-c approval_policy=never
 ```
+
+Add `-m "$MODEL"` and `-c model_reasoning_effort="$EFFORT"` based on **Models**
+below (or omit `-m` to use Codex's configured default).
 
 I/O pattern:
 
@@ -97,9 +103,10 @@ Resume constraints (verified on current `codex exec resume`):
 ```bash
 # Resume (sandbox via -c; shell cwd = repo)
 cd "$REPO"
-codex exec resume --last -m gpt-6.1-sol -c model_reasoning_effort=max \
+codex exec resume --last -m "$MODEL" \
   -c approval_policy=never -c 'sandbox_mode="read-only"' \
   -o "$OUT_FILE" - < "$PROMPT_FILE"
+# add -c model_reasoning_effort="$EFFORT" when appropriate;
 # or sandbox_mode="workspace-write" / "danger-full-access" from context
 ```
 
@@ -116,24 +123,37 @@ Codex sandboxes (new session: `-s`; resume: `-c 'sandbox_mode="..."'`):
 | Implementation / edits inside the workspace | `workspace-write` (usual pick for handoffs that should change the tree) |
 | Needs broader FS/network or unrestricted shell | `danger-full-access` (only when the task actually requires it) |
 
-New session forms:
+New session forms (add `-c model_reasoning_effort="$EFFORT"` when appropriate,
+or omit `-m "$MODEL"` to use Codex's configured default):
 
 ```bash
 # Read-only
-codex exec -m gpt-6.1-sol -c model_reasoning_effort=max \
+codex exec -m "$MODEL" \
   -c approval_policy=never -s read-only \
   -C "$REPO" -o "$OUT_FILE" - < "$PROMPT_FILE"
 
 # Workspace writes (typical implementation)
-codex exec -m gpt-6.1-sol -c model_reasoning_effort=max \
+codex exec -m "$MODEL" \
   -c approval_policy=never -s workspace-write \
   -C "$REPO" -o "$OUT_FILE" - < "$PROMPT_FILE"
 
 # Full access (only when broader access is required)
-codex exec -m gpt-6.1-sol -c model_reasoning_effort=max \
+codex exec -m "$MODEL" \
   -c approval_policy=never -s danger-full-access \
   -C "$REPO" -o "$OUT_FILE" - < "$PROMPT_FILE"
 ```
+
+## Models
+
+Do not hardcode a model.
+
+- **If the user already specified a model (or reasoning effort):** use it via
+  `-m <id>` and/or `-c model_reasoning_effort=<level>`.
+- **If the user is available and did not specify a model:** ask the user which
+  model (and effort, if relevant) to use.
+- **If the user is not available** (unattended, background, or subagent run):
+  choose an appropriate model and reasoning effort for the task (or omit `-m`
+  to use Codex's configured default) without blocking.
 
 ## Brief to send
 

@@ -13,8 +13,10 @@ description: >
 
 The user only runs `/ask-cursor` (optionally with a short note). **You** decide
 how to use the Cursor Agent CLI from the conversation and task context. Do not
-ask the user to pick modes, approval flags, models, or session options. A bare
-call is not a preset — infer intent from what is going on.
+ask the user to pick modes, approval flags, or session options — only ask which
+model to use when they have not specified one (and pick one yourself for the
+task if the user is unavailable). A bare call is not a preset — infer intent
+from what is going on.
 
 Scope is general — not code-only. Use Cursor Agent for whatever the current
 work needs: critique, open questions, tradeoffs, writing, research, design,
@@ -24,8 +26,9 @@ Cursor work.
 ## Your job
 
 1. Infer from the conversation what Cursor should do for this moment.
-2. Choose the right headless `cursor-agent` shape (new vs continue/resume,
-   mode, approval posture, model) from context using the mechanics below.
+2. Determine the model (see **Models** below) and choose the right headless
+   `cursor-agent` shape (new vs continue/resume, mode, approval posture) from
+   context using the mechanics below.
 3. Package a prompt that matches that choice and run the agent non-interactively.
 4. Read the result, summarize for the user, surface disagreement when
    relevant, and continue the task when you still own finishing it.
@@ -50,11 +53,11 @@ Preconditions:
 Shared settings every call:
 
 ```text
---print --model grok-4.7-high --trust
+--print --model "$MODEL" --trust
 ```
 
-The pinned default is **Grok 4.7 High** (`grok-4.7-high`). See
-**Models** below for how to list models and switch when the user asks.
+See **Models** below for discovering and choosing a model (or omit `--model`
+to use the CLI default).
 
 I/O pattern (file-first — the prompt is a positional arg, and `--print` mode
 has read tools so a workspace brief can be read rather than stuffed into
@@ -66,7 +69,7 @@ REPO="$(pwd)"
 PROMPT_FILE="$(mktemp "${REPO}/.ask-cursor-brief.XXXXXX")"
 trap 'rm -f "$PROMPT_FILE"' EXIT
 # write the brief to $PROMPT_FILE
-cursor-agent --print --model grok-4.7-high --trust \
+cursor-agent --print --model "$MODEL" --trust \
   --workspace "$REPO" \
   "Read the brief at $PROMPT_FILE and respond to it fully."
 # add --yolo, --mode ask|--mode plan|--plan, --resume|--continue,
@@ -95,11 +98,11 @@ bare-call default — pick what the situation needs.
 
 ```bash
 # Continue previous session (most recent chat for this workspace)
-cursor-agent --print --model grok-4.7-high --trust \
+cursor-agent --print --model "$MODEL" --trust \
   --workspace "$REPO" --continue "Read the brief at $PROMPT_FILE and respond."
 
 # Resume a known session id (from a prior --output-format json run's session_id)
-cursor-agent --print --model grok-4.7-high --trust \
+cursor-agent --print --model "$MODEL" --trust \
   --workspace "$REPO" --resume "$SESSION_ID" "Read the brief at $PROMPT_FILE and respond."
 ```
 
@@ -128,12 +131,12 @@ approval. For any run that must write or run shell unattended, add `--yolo`.
 
 ```bash
 # Judgment-oriented (read-only; no force-approve)
-cursor-agent --print --model grok-4.7-high --trust --mode ask \
+cursor-agent --print --model "$MODEL" --trust --mode ask \
   --workspace "$REPO" \
   "Read the brief at $PROMPT_FILE and respond. Do not modify files."
 
 # Implementation handoff (write/shell auto-approved)
-cursor-agent --print --model grok-4.7-high --trust --yolo \
+cursor-agent --print --model "$MODEL" --trust --yolo \
   --workspace "$REPO" \
   "Read the brief at $PROMPT_FILE and implement the requested changes."
 ```
@@ -154,9 +157,16 @@ judgment.
 
 ## Models
 
-Default: `grok-4.7-high` (Cursor Grok 4.7, high reasoning effort). Keep
-this unless the user asks for a different model/effort or context clearly
-calls for it.
+Do not hardcode a model.
+
+- **If the user already specified a model:** resolve it against
+  `cursor-agent --list-models` and use it.
+- **If the user is available and did not specify a model:** run
+  `cursor-agent --list-models` if helpful and ask the user which model to use.
+- **If the user is not available** (unattended, background, or subagent run):
+  inspect `cursor-agent --list-models` and pick an appropriate model for the
+  task (stronger reasoning for hard architecture/review/debugging,
+  faster/lighter for simpler checks), or omit `--model` to use the CLI default.
 
 List available models for this account:
 
@@ -165,18 +175,12 @@ cursor-agent --list-models      # flag form, exits after printing
 cursor-agent models             # subcommand form, same output
 ```
 
-Switch the model with `--model <id>`. Cursor model ids carry the effort tier
-in the name, e.g.:
-
-- `grok-4.7-medium` / `grok-4.7-low` — same Grok 4.7, lower effort
-- `gpt-5.6-sol-high` / `gpt-5.6-sol-xhigh` / `gpt-5.6-sol-max` — GPT-5.6 Sol tiers
-- `claude-opus-5-thinking-high` / `claude-opus-5-thinking-xhigh` — thinking models
-- `kimi-k3-high` — Kimi K3
-
-Parameterized models also accept quoted bracket overrides for finer control:
+Pass the chosen model with `--model <id>` (Cursor model ids typically carry the
+effort tier in the id itself). Parameterized models also accept quoted bracket
+overrides for finer control:
 
 ```bash
-cursor-agent --print --model 'claude-opus-4-8[context=1m,effort=high,fast=false]' --trust ...
+cursor-agent --print --model '<model-id>[context=1m,effort=high,fast=false]' --trust ...
 ```
 
 If the user names a model you cannot map to an id, run `--list-models` and pick

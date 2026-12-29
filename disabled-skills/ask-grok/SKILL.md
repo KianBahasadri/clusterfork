@@ -13,8 +13,10 @@ description: >
 
 The user only runs `/ask-grok` (optionally with a short note). **You** decide
 how to use the Grok CLI from the conversation and task context. Do not ask the
-user to pick modes, sandboxes, or session options. A bare call is not a
-preset — infer intent from what is going on.
+user to pick modes, sandboxes, or session options — only ask which model to use
+when they have not specified one (and pick one yourself for the task if the
+user is unavailable). A bare call is not a preset — infer intent from what is
+going on.
 
 Scope is general — not code-only. Use Grok for whatever the current work
 needs: critique, open questions, tradeoffs, writing, research, design, ops,
@@ -146,6 +148,18 @@ Shape the brief to the need, for example:
 When a structured second opinion fits, ask Grok to end with something
 parseable, e.g. `VERDICT: AGREE|REVISE|REJECT`. Skip rigid formats when
 free-form is better.
+
+## Models
+
+Do not hardcode a model.
+
+- **If the user already specified a model (or effort):** pass `-m <id>` and/or
+  `--effort <level>`.
+- **If the user is available and did not specify a model:** ask the user which
+  model to use.
+- **If the user is not available** (unattended, background, or subagent run):
+  pick an appropriate model and effort for the task (or omit `-m` to use the
+  CLI default) without blocking.
 
 ## Brief to send
 

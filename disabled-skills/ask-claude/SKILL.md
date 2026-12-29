@@ -13,8 +13,9 @@ description: >
 
 The user only runs `/ask-claude` (optionally with a short note). **You** decide
 how to use the Claude CLI from the conversation and task context. Do not ask
-the user to pick modes, flags, or templates. A bare call is not a preset —
-infer intent from what is going on.
+the user to pick modes, flags, or templates — only ask which model to use when
+they have not specified one (and pick one yourself for the task if the user is
+unavailable). A bare call is not a preset — infer intent from what is going on.
 
 Scope is general — not code-only. Use Claude for whatever the current work
 needs: critique, open questions, tradeoffs, writing, research, design, ops,
@@ -114,6 +115,18 @@ claude -p "Read the brief at $PROMPT_FILE and respond." \
 
 Prefer evidence over rubber-stamp agreement whenever you are asking for
 judgment.
+
+## Models
+
+Do not hardcode a model.
+
+- **If the user already specified a model (or effort):** pass `--model <id>`
+  and/or `--effort <level>`.
+- **If the user is available and did not specify a model:** ask the user which
+  model to use.
+- **If the user is not available** (unattended, background, or subagent run):
+  pick an appropriate model and effort for the task (or omit `--model` to use
+  the CLI default) without blocking.
 
 ## Brief to send
 
