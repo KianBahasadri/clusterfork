@@ -1451,15 +1451,16 @@ def history_inspector_pane(player):
         )
         summary = state["history_summary"]
         total_audio = format_duration_ms(summary.get("total_audio_ms", 0))
+        disk_text = format_bytes(summary.get("total_disk_bytes", 0))
         if len(filtered) != summary.get("total", 0):
             trans_summary.set_label(
                 f"Showing {len(filtered)} of {summary.get('total', 0)} dictations · "
-                f"{summary.get('modified', 0)} modified · {total_audio} audio"
+                f"{summary.get('modified', 0)} modified · {total_audio} audio · {disk_text} on disk"
             )
         else:
             trans_summary.set_label(
                 f"{summary.get('total', 0)} dictations · {summary.get('modified', 0)} modified · "
-                f"{summary.get('with_audio', 0)} with audio · {total_audio} total"
+                f"{summary.get('with_audio', 0)} with audio · {total_audio} total · {disk_text} on disk"
             )
         if not filtered:
             empty = Gtk.Label(label="No matching transcriptions.", xalign=0)
@@ -1801,13 +1802,14 @@ def playback_history_pane(player):
         )
         summary = state["summary"]
         total_audio = format_duration_ms(summary.get("total_audio_ms", 0))
+        disk_text = format_bytes(summary.get("total_disk_bytes", 0))
         if len(filtered) != summary.get("total", 0):
             summary_label.set_label(
-                f"Showing {len(filtered)} of {summary.get('total', 0)} clips · {total_audio} audio"
+                f"Showing {len(filtered)} of {summary.get('total', 0)} clips · {total_audio} audio · {disk_text} on disk"
             )
         else:
             summary_label.set_label(
-                f"{summary.get('total', 0)} clips · {summary.get('with_audio', 0)} with audio · {total_audio} total"
+                f"{summary.get('total', 0)} clips · {summary.get('with_audio', 0)} with audio · {total_audio} total · {disk_text} on disk"
             )
         if not filtered:
             empty = Gtk.Label(label="No saved playback history yet.", xalign=0)

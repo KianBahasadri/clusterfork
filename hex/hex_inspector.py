@@ -158,6 +158,13 @@ def _match_rewrite_metric(timestamp_ms, raw_words, final_words, rewrites):
     return best
 
 
+def _file_size(path):
+    try:
+        return Path(path).stat().st_size
+    except OSError:
+        return 0
+
+
 def load_dictation_history(history_path=None, audio_dir=None, metrics_path=None):
     """Return normalized dictation history entries sorted newest-first plus summary stats."""
     source = Path(history_path) if history_path is not None else HISTORY_PATH
@@ -167,7 +174,7 @@ def load_dictation_history(history_path=None, audio_dir=None, metrics_path=None)
     raw_entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(raw_entries, list):
         return [], {
-            "total": 0, "modified": 0, "total_audio_ms": 0, "with_audio": 0, "models": [],
+            "total": 0, "modified": 0, "total_audio_ms": 0, "total_disk_bytes": 0, "with_audio": 0, "models": [],
         }
     rewrites = _load_rewrite_metrics(metrics_file)
 
@@ -175,6 +182,7 @@ def load_dictation_history(history_path=None, audio_dir=None, metrics_path=None)
     models = set()
     modified_count = 0
     total_audio_ms = 0
+    total_disk_bytes = _file_size(source)
     with_audio = 0
 
     for item in raw_entries:
@@ -197,6 +205,7 @@ def load_dictation_history(history_path=None, audio_dir=None, metrics_path=None)
             if candidate.is_file():
                 audio_path = str(candidate)
                 with_audio += 1
+                total_disk_bytes += _file_size(candidate)
 
         audio_ms = item.get("audio_ms")
         if not isinstance(audio_ms, (int, float)) or audio_ms < 0:
@@ -235,6 +244,7 @@ def load_dictation_history(history_path=None, audio_dir=None, metrics_path=None)
         "total": len(entries),
         "modified": modified_count,
         "total_audio_ms": total_audio_ms,
+        "total_disk_bytes": total_disk_bytes,
         "with_audio": with_audio,
         "models": sorted(models),
     }
@@ -272,12 +282,13 @@ def load_playback_history(history_path=None, audio_dir=None):
     payload = _read_json(source)
     raw_entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(raw_entries, list):
-        return [], {"total": 0, "with_audio": 0, "total_audio_ms": 0, "providers": []}
+        return [], {"total": 0, "with_audio": 0, "total_audio_ms": 0, "total_disk_bytes": 0, "providers": []}
 
     entries = []
     providers = set()
     with_audio = 0
     total_audio_ms = 0
+    total_disk_bytes = _file_size(source)
     for item in raw_entries:
         if not isinstance(item, dict):
             continue
@@ -294,6 +305,7 @@ def load_playback_history(history_path=None, audio_dir=None):
                 audio_path = str(candidate)
         if audio_path:
             with_audio += 1
+            total_disk_bytes += _file_size(audio_path)
         audio_s = item.get("audio_s") if isinstance(item.get("audio_s"), (int, float)) else 0.0
         audio_ms = int(round(audio_s * 1000)) if audio_s > 0 else (_wav_duration_ms(audio_path) if audio_path else 0)
         total_audio_ms += audio_ms
@@ -321,6 +333,7 @@ def load_playback_history(history_path=None, audio_dir=None):
         "total": len(entries),
         "with_audio": with_audio,
         "total_audio_ms": total_audio_ms,
+        "total_disk_bytes": total_disk_bytes,
         "providers": sorted(providers),
     }
 

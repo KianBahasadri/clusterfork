@@ -199,7 +199,7 @@ fake_entries = [
         "audio_path": "",
     },
 ]
-fake_hist_summary = {"total": 2, "modified": 1, "total_audio_ms": 6300, "with_audio": 1, "models": ["Model Alpha", "Model Beta"]}
+fake_hist_summary = {"total": 2, "modified": 1, "total_audio_ms": 6300, "total_disk_bytes": 2 * 1024 * 1024, "with_audio": 1, "models": ["Model Alpha", "Model Beta"]}
 fake_vocab = [
     {
         "key": "widgetops", "term": "WidgetOps", "sounds_like": ["widget ops"], "live": True,
@@ -254,7 +254,7 @@ fake_pb_entries = [
         "audio_path": "/tmp/fake-pb-7.wav",
     },
 ]
-fake_pb_summary = {"total": 1, "with_audio": 1, "total_audio_ms": 1900, "providers": ["openai"]}
+fake_pb_summary = {"total": 1, "with_audio": 1, "total_audio_ms": 1900, "total_disk_bytes": 512 * 1024, "providers": ["openai"]}
 hist_submitted = []
 with patch.object(reply, "load_cached_projects", return_value=projects), \
      patch.object(reply, "fetch_linear_projects", return_value=projects), \
@@ -273,7 +273,7 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     assert notebook.get_current_page() == 3
     hist_page = notebook.get_nth_page(3)
     summary_lbl = next(w for w in walk(hist_page) if w.get_name() == "hex-inspector-summary")
-    assert "2 dictations" in summary_lbl.get_text() and "1 modified" in summary_lbl.get_text(), summary_lbl.get_text()
+    assert "2 dictations" in summary_lbl.get_text() and "1 modified" in summary_lbl.get_text() and "2.0 MB on disk" in summary_lbl.get_text(), summary_lbl.get_text()
     labels_text = [w.get_text() for w in walk(hist_page) if isinstance(w, Gtk.Label)]
     assert "Deploy the widget service." in labels_text
     assert "um deploy the widget service" in labels_text
@@ -303,7 +303,7 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     notebook.set_current_page(4)
     pb_page = notebook.get_nth_page(4)
     pb_sum = next(w for w in walk(pb_page) if w.get_name() == "hex-pb-history-summary")
-    assert "1 clips" in pb_sum.get_text() and "1 with audio" in pb_sum.get_text(), pb_sum.get_text()
+    assert "1 clips" in pb_sum.get_text() and "1 with audio" in pb_sum.get_text() and "512 KB on disk" in pb_sum.get_text(), pb_sum.get_text()
     pb_labels = [w.get_text() for w in walk(pb_page) if isinstance(w, Gtk.Label)]
     assert "Saved playback sample." in pb_labels and "cedar" in pb_labels
     pb_play_btn = next(w for w in walk(pb_page) if isinstance(w, Gtk.Button) and w.get_label() == "Play" and w.get_name() != "hex-pb-history-play-pause")
