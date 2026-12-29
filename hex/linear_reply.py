@@ -20,10 +20,12 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from clipboard_speech import PROVIDER_VOICES, VOICES, ClipboardSpeech, read_clipboard
 from hex_inspector import (
-    WavPlayer, filter_dictation_history, filter_playback_history,
-    filter_vocabulary_rows, format_bytes, format_date_ms, format_duration_ms,
-    format_latency_ms, format_timestamp_ms, load_dictation_history,
-    load_playback_history, load_vocabulary_stats, sort_vocabulary_rows,
+    WavPlayer, add_vocabulary_term, filter_dictation_history,
+    filter_playback_history, filter_vocabulary_rows, format_bytes,
+    format_date_ms, format_duration_ms, format_latency_ms,
+    format_timestamp_ms, load_dictation_history, load_playback_history,
+    load_vocabulary_stats, parse_aliases, remove_vocabulary_term,
+    sort_vocabulary_rows, update_vocabulary_term,
 )
 from linear_images import MAX_IMAGES, MAX_IMAGE_BYTES, MAX_PIXELS, MAX_SIDE, MAX_TOTAL_BYTES, ImageContextError, validate_image
 from linear_issue import (
@@ -1394,6 +1396,24 @@ def history_inspector_pane(player):
     vocab_filters.append(sort_dropdown)
     vocab_view.append(vocab_filters)
 
+    add_row = Gtk.Box(spacing=6)
+    add_term_entry = Gtk.Entry(placeholder_text="New term…", width_chars=16)
+    add_term_entry.set_name("hex-vocab-add-term")
+    add_aliases_entry = Gtk.Entry(placeholder_text="Aliases (comma-separated)…", hexpand=True)
+    add_aliases_entry.set_name("hex-vocab-add-aliases")
+    add_btn = Gtk.Button(label="Add", sensitive=False)
+    add_btn.set_name("hex-vocab-add-btn")
+    add_btn.add_css_class("suggested-action")
+    add_row.append(add_term_entry)
+    add_row.append(add_aliases_entry)
+    add_row.append(add_btn)
+    vocab_view.append(add_row)
+
+    vocab_error = Gtk.Label(xalign=0, wrap=True, visible=False)
+    vocab_error.set_name("hex-vocab-error")
+    vocab_error.add_css_class("error")
+    vocab_view.append(vocab_error)
+
     vocab_summary = Gtk.Label(xalign=0, wrap=True)
     vocab_summary.set_name("hex-vocab-summary")
     vocab_summary.add_css_class("dim-label")
@@ -1613,6 +1633,69 @@ def history_inspector_pane(player):
             counts = Gtk.Label(label=f"30d: {row['hits_30d']} · Total: {row['hits_total']}", xalign=1)
             counts.add_css_class("hex-history-id")
             top.append(counts)
+
+            if row["live"]:
+                edit_popover = Gtk.Popover()
+                edit_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                                   margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
+                edit_term = Gtk.Entry(text=row["term"], placeholder_text="Term", width_chars=22)
+                edit_term.set_name("hex-vocab-edit-term")
+                edit_aliases = Gtk.Entry(
+                    text=", ".join(row["sounds_like"]),
+                    placeholder_text="Aliases (comma-separated)",
+                    width_chars=26,
+                )
+                edit_aliases.set_name("hex-vocab-edit-aliases")
+                edit_actions = Gtk.Box(spacing=6, halign=Gtk.Align.END)
+                edit_cancel = Gtk.Button(label="Cancel")
+                edit_save = Gtk.Button(label="Save")
+                edit_save.add_css_class("suggested-action")
+                edit_save.set_name("hex-vocab-edit-save")
+                edit_actions.append(edit_cancel)
+                edit_actions.append(edit_save)
+                edit_box.append(Gtk.Label(label="Term", xalign=0))
+                edit_box.append(edit_term)
+                edit_box.append(Gtk.Label(label="Aliases (comma-separated)", xalign=0))
+                edit_box.append(edit_aliases)
+                edit_box.append(edit_actions)
+                edit_popover.set_child(edit_box)
+
+                def save_edit(_btn, r=row, te=edit_term, ae=edit_aliases, pop=edit_popover):
+                    vocab_error.set_visible(False)
+                    try:
+                        update_vocabulary_term(
+                            r["term"], te.get_text(), parse_aliases(ae.get_text()),
+                            old_sounds_like=r["sounds_like"],
+                        )
+                    except ValueError as failure:
+                        vocab_error.set_label(str(failure))
+                        vocab_error.set_visible(True)
+                        return
+                    pop.popdown()
+                    refresh_all()
+
+                edit_cancel.connect("clicked", lambda _btn, pop=edit_popover: pop.popdown())
+                edit_save.connect("clicked", save_edit)
+                edit_term.connect("activate", save_edit)
+                edit_aliases.connect("activate", save_edit)
+
+                edit_btn = Gtk.MenuButton(label="Edit", popover=edit_popover, tooltip_text="Edit term or aliases")
+                edit_btn.add_css_class("hex-project-chip")
+                top.append(edit_btn)
+
+                remove_btn = Gtk.Button(
+                    icon_name="edit-delete-symbolic",
+                    tooltip_text="Remove term from Hex vocabulary",
+                )
+                remove_btn.add_css_class("hex-project-chip")
+                remove_btn.connect("clicked", lambda _btn, r=row: on_remove_vocab(r))
+                top.append(remove_btn)
+            else:
+                readd_btn = Gtk.Button(label="Re-add", tooltip_text="Add term back to Hex vocabulary")
+                readd_btn.add_css_class("hex-project-chip")
+                readd_btn.connect("clicked", lambda _btn, r=row: on_readd_vocab(r))
+                top.append(readd_btn)
+
             card.append(top)
 
             bar = Gtk.LevelBar.new_for_interval(0.0, float(max_hits))
@@ -1673,6 +1756,44 @@ def history_inspector_pane(player):
     def on_vocab_filter_changed(*_args):
         render_vocabulary()
 
+    def on_add_term_changed(*_args):
+        add_btn.set_sensitive(bool(add_term_entry.get_text().strip()))
+
+    def on_add_vocab(*_args):
+        term = add_term_entry.get_text().strip()
+        if not term:
+            return
+        vocab_error.set_visible(False)
+        try:
+            add_vocabulary_term(term, parse_aliases(add_aliases_entry.get_text()))
+        except ValueError as failure:
+            vocab_error.set_label(str(failure))
+            vocab_error.set_visible(True)
+            return
+        add_term_entry.set_text("")
+        add_aliases_entry.set_text("")
+        refresh_all()
+
+    def on_remove_vocab(row):
+        vocab_error.set_visible(False)
+        try:
+            remove_vocabulary_term(row["term"])
+        except ValueError as failure:
+            vocab_error.set_label(str(failure))
+            vocab_error.set_visible(True)
+            return
+        refresh_all()
+
+    def on_readd_vocab(row):
+        vocab_error.set_visible(False)
+        try:
+            add_vocabulary_term(row["term"], row["sounds_like"])
+        except ValueError as failure:
+            vocab_error.set_label(str(failure))
+            vocab_error.set_visible(True)
+            return
+        refresh_all()
+
     def on_seek(_scale, _scroll, value):
         player.seek(value)
         refresh_player()
@@ -1686,6 +1807,10 @@ def history_inspector_pane(player):
     vocab_search.connect("search-changed", on_vocab_filter_changed)
     status_dropdown.connect("notify::selected", on_vocab_filter_changed)
     sort_dropdown.connect("notify::selected", on_vocab_filter_changed)
+    add_term_entry.connect("changed", on_add_term_changed)
+    add_term_entry.connect("activate", on_add_vocab)
+    add_aliases_entry.connect("activate", on_add_vocab)
+    add_btn.connect("clicked", on_add_vocab)
     back_btn.connect("clicked", lambda _: (player.skip(-5), refresh_player()))
     play_pause_btn.connect("clicked", lambda _: (player.toggle_play_pause(), refresh_player()))
     fwd_btn.connect("clicked", lambda _: (player.skip(5), refresh_player()))

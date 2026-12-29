@@ -272,6 +272,52 @@ class HexInspectorDataTests(unittest.TestCase):
             self.assertEqual([e["id"] for e in inspector.filter_playback_history(entries, query="kore")], [1])
             self.assertEqual([e["id"] for e in inspector.filter_playback_history(entries, query="#2")], [2])
 
+    def test_vocabulary_cli_helpers(self):
+        from subprocess import CompletedProcess
+
+        self.assertEqual(inspector.parse_aliases(" foo, bar ,FOO,, baz "), ["foo", "bar", "baz"])
+
+        calls = []
+
+        def ok_runner(args, **_kwargs):
+            calls.append(args)
+            return CompletedProcess(args, 0, stdout='{"status": "done"}', stderr="")
+
+        inspector.add_vocabulary_term("WidgetOps", ["widget ops", "Widget Ops"], runner=ok_runner)
+        self.assertEqual(calls[-1], ["hex", "vocabulary", "add", "WidgetOps", "--sounds-like", "widget ops", "--json"])
+
+        inspector.remove_vocabulary_term("WidgetOps", runner=ok_runner)
+        self.assertEqual(calls[-1], ["hex", "vocabulary", "remove", "WidgetOps", "--json"])
+
+        # Same term + adding alias: add only (no remove)
+        calls.clear()
+        inspector.update_vocabulary_term("WidgetOps", "WidgetOps", ["widget ops", "widgit"], old_sounds_like=["widget ops"], runner=ok_runner)
+        self.assertEqual(calls, [["hex", "vocabulary", "add", "WidgetOps", "--sounds-like", "widget ops,widgit", "--json"]])
+
+        # Removing an alias or renaming: remove old, then add new
+        calls.clear()
+        inspector.update_vocabulary_term("WidgetOps", "WidgetOps", ["widgit"], old_sounds_like=["widget ops"], runner=ok_runner)
+        self.assertEqual(calls, [
+            ["hex", "vocabulary", "remove", "WidgetOps", "--json"],
+            ["hex", "vocabulary", "add", "WidgetOps", "--sounds-like", "widgit", "--json"],
+        ])
+
+        calls.clear()
+        inspector.update_vocabulary_term("WidgetOps", "WidgetHub", ["widget hub"], old_sounds_like=["widget ops"], runner=ok_runner)
+        self.assertEqual(calls, [
+            ["hex", "vocabulary", "remove", "WidgetOps", "--json"],
+            ["hex", "vocabulary", "add", "WidgetHub", "--sounds-like", "widget hub", "--json"],
+        ])
+
+        with self.assertRaises(ValueError):
+            inspector.add_vocabulary_term("   ", runner=ok_runner)
+
+        def fail_runner(args, **_kwargs):
+            return CompletedProcess(args, 1, stdout='{"status": "error", "message": "Hex is stopped"}', stderr="")
+
+        with self.assertRaisesRegex(ValueError, "Hex is stopped"):
+            inspector.remove_vocabulary_term("WidgetOps", runner=fail_runner)
+
     def test_format_helpers(self):
         self.assertEqual(inspector.format_duration_ms(3461), "3.5s")
         self.assertEqual(inspector.format_duration_ms(620881), "10:21")

@@ -30,6 +30,77 @@ def term_key(term):
     return "".join(ch for ch in str(term).casefold() if ch.isalnum())
 
 
+def parse_aliases(raw):
+    """Split comma-separated aliases, stripping whitespace and deduplicating case-insensitively."""
+    aliases = []
+    seen = set()
+    for part in str(raw or "").split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        folded = cleaned.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        aliases.append(cleaned)
+    return aliases
+
+
+def _run_hex_vocabulary(*arguments, runner=subprocess.run):
+    try:
+        result = runner(
+            ["hex", "vocabulary", *arguments, "--json"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Could not run hex vocabulary: {error}") from error
+    payload = {}
+    if result.stdout:
+        try:
+            payload = json.loads(result.stdout)
+        except ValueError:
+            payload = {}
+    if result.returncode != 0 or payload.get("status") == "error":
+        detail = payload.get("message") or (result.stderr or "").strip() or f"exit {result.returncode}"
+        raise ValueError(str(detail))
+    return payload
+
+
+def add_vocabulary_term(term, sounds_like=(), *, runner=subprocess.run):
+    cleaned = str(term or "").strip()
+    if not cleaned:
+        raise ValueError("Term cannot be empty.")
+    aliases = parse_aliases(",".join(sounds_like)) if not isinstance(sounds_like, str) else parse_aliases(sounds_like)
+    args = ["add", cleaned]
+    if aliases:
+        args.extend(["--sounds-like", ",".join(aliases)])
+    return _run_hex_vocabulary(*args, runner=runner)
+
+
+def remove_vocabulary_term(term, *, runner=subprocess.run):
+    cleaned = str(term or "").strip()
+    if not cleaned:
+        raise ValueError("Term cannot be empty.")
+    return _run_hex_vocabulary("remove", cleaned, runner=runner)
+
+
+def update_vocabulary_term(old_term, new_term, sounds_like=(), *, old_sounds_like=(), runner=subprocess.run):
+    old_clean = str(old_term or "").strip()
+    new_clean = str(new_term or "").strip()
+    if not old_clean or not new_clean:
+        raise ValueError("Term cannot be empty.")
+    new_aliases = parse_aliases(",".join(sounds_like)) if not isinstance(sounds_like, str) else parse_aliases(sounds_like)
+    old_folded = {a.casefold() for a in parse_aliases(",".join(old_sounds_like))}
+    new_folded = {a.casefold() for a in new_aliases}
+    needs_remove = new_clean != old_clean or bool(old_folded - new_folded)
+    if needs_remove:
+        remove_vocabulary_term(old_clean, runner=runner)
+    args = ["add", new_clean]
+    if new_aliases:
+        args.extend(["--sounds-like", ",".join(new_aliases)])
+    return _run_hex_vocabulary(*args, runner=runner)
+
+
 def format_timestamp_ms(timestamp_ms):
     if not isinstance(timestamp_ms, (int, float)) or timestamp_ms <= 0:
         return ""

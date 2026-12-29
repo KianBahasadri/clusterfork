@@ -110,7 +110,8 @@ available), and shared `pw-cat` audio playback with `-5s` / Play-Pause / `+5s` /
 Stop and seek from `history-audio/<id>.wav`) and **Vocabulary** (active, pruned, and removed terms
 merged from `settings.json` and `vocabulary-lifecycle.json` with `sounds_like`
 aliases, 30-day and total hit frequencies, last-seen/added dates, cooldown
-metadata, search, status filter, and sort), plus a **Playback History** tab
+metadata, search, status filter, sort, and inline add/edit/remove/re-add via
+`hex vocabulary`), plus a **Playback History** tab
 listing up to 50 saved TTS runs (`~/.local/share/hex/playback-history.json` and
 `playback-audio/<id>.wav`, mode `0600`) with provider/voice/model metadata,
 search, provider filter, and `pw-cat` replay.

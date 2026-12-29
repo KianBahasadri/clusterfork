@@ -299,6 +299,36 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     vocab_labels = [w.get_text() for w in walk(hist_page) if isinstance(w, Gtk.Label)]
     assert "WidgetOps" in vocab_labels and "30d: 4 · Total: 9" in vocab_labels
     assert any("Aliases: widget ops" in t for t in vocab_labels)
+    # Vocabulary add/edit/remove/re-add controls call hex vocabulary wrappers.
+    vocab_calls = []
+    with patch.object(reply, "add_vocabulary_term", side_effect=lambda t, a=(): vocab_calls.append(("add", t, list(a)))), \
+         patch.object(reply, "update_vocabulary_term", side_effect=lambda o, n, a=(), **kw: vocab_calls.append(("update", o, n, list(a)))), \
+         patch.object(reply, "remove_vocabulary_term", side_effect=lambda t: vocab_calls.append(("remove", t))):
+        add_term = next(w for w in walk(hist_page) if w.get_name() == "hex-vocab-add-term")
+        add_aliases = next(w for w in walk(hist_page) if w.get_name() == "hex-vocab-add-aliases")
+        add_btn = next(w for w in walk(hist_page) if w.get_name() == "hex-vocab-add-btn")
+        assert not add_btn.get_sensitive()
+        add_term.set_text("DemoTool")
+        add_aliases.set_text("demo tool, d-tool")
+        assert add_btn.get_sensitive()
+        add_btn.emit("clicked")
+        assert vocab_calls[-1] == ("add", "DemoTool", ["demo tool", "d-tool"]), vocab_calls
+        assert add_term.get_text() == "" and add_aliases.get_text() == ""
+        edit_btn = next(w for w in walk(hist_page) if isinstance(w, Gtk.MenuButton) and w.get_label() == "Edit")
+        pop = edit_btn.get_popover()
+        pop_term = next(w for w in walk(pop.get_child()) if w.get_name() == "hex-vocab-edit-term")
+        pop_aliases = next(w for w in walk(pop.get_child()) if w.get_name() == "hex-vocab-edit-aliases")
+        pop_save = next(w for w in walk(pop.get_child()) if w.get_name() == "hex-vocab-edit-save")
+        pop_term.set_text("WidgetHub")
+        pop_aliases.set_text("widget hub")
+        pop_save.emit("clicked")
+        assert vocab_calls[-1] == ("update", "WidgetOps", "WidgetHub", ["widget hub"]), vocab_calls
+        remove_btn = next(w for w in walk(hist_page) if isinstance(w, Gtk.Button) and w.get_icon_name() == "edit-delete-symbolic")
+        remove_btn.emit("clicked")
+        assert vocab_calls[-1] == ("remove", "WidgetOps"), vocab_calls
+        readd_btn = next(w for w in walk(hist_page) if isinstance(w, Gtk.Button) and w.get_label() == "Re-add")
+        readd_btn.emit("clicked")
+        assert vocab_calls[-1] == ("add", "OldTerm", []), vocab_calls
     # Switch to Playback History tab (page 4).
     notebook.set_current_page(4)
     pb_page = notebook.get_nth_page(4)
