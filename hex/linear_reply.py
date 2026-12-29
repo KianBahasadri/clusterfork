@@ -18,7 +18,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from clipboard_speech import VOICES, ClipboardSpeech, read_clipboard
+from clipboard_speech import PROVIDER_VOICES, VOICES, ClipboardSpeech, read_clipboard
 from hex_inspector import (
     WavPlayer, filter_dictation_history, filter_vocabulary_rows,
     format_bytes, format_date_ms, format_duration_ms, format_latency_ms,
@@ -1121,17 +1121,50 @@ def playback_options(window, speech, show_error):
     pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=10)
 
     top_row = Gtk.Box(spacing=8)
+    top_row.append(Gtk.Label(label="Provider", valign=Gtk.Align.CENTER))
+    provider_keys = ("gemini", "openai")
+    provider_labels = ["Gemini", "OpenAI"]
+    provider_dropdown = Gtk.DropDown.new_from_strings(provider_labels)
+    provider_dropdown.set_name("hex-playback-provider")
+    initial_status = speech.status()
+    initial_provider = initial_status.get("provider") if initial_status.get("provider") in provider_keys else "gemini"
+    provider_dropdown.set_selected(provider_keys.index(initial_provider))
+    top_row.append(provider_dropdown)
+
     top_row.append(Gtk.Label(label="Voice", valign=Gtk.Align.CENTER))
-    voice_items = ["Random (Core 6)", *VOICES]
-    voice_dropdown = Gtk.DropDown.new_from_strings(voice_items)
+    voice_state = {"voices": list(PROVIDER_VOICES.get(initial_provider, VOICES)), "syncing": False}
+
+    def voice_items_for(voices):
+        return [f"Random ({len(voices)})", *voices]
+
+    voice_dropdown = Gtk.DropDown.new_from_strings(voice_items_for(voice_state["voices"]))
     voice_dropdown.set_name("hex-playback-voice")
-    current_choice = speech.status().get("voice_choice")
-    voice_dropdown.set_selected(voice_items.index(current_choice) if current_choice in VOICES else 0)
+    current_choice = initial_status.get("voice_choice")
+    voice_dropdown.set_selected(
+        voice_state["voices"].index(current_choice) + 1 if current_choice in voice_state["voices"] else 0
+    )
 
     def on_voice_changed(dropdown, _param):
+        if voice_state["syncing"]:
+            return
         idx = dropdown.get_selected()
-        speech.set_voice(VOICES[idx - 1] if 1 <= idx <= len(VOICES) else None)
+        voices = voice_state["voices"]
+        speech.set_voice(voices[idx - 1] if 1 <= idx <= len(voices) else None)
 
+    def on_provider_changed(dropdown, _param):
+        idx = dropdown.get_selected()
+        selected_provider = provider_keys[idx] if 0 <= idx < len(provider_keys) else "gemini"
+        speech.set_provider(selected_provider)
+        voices = list(PROVIDER_VOICES.get(selected_provider, VOICES))
+        voice_state["voices"] = voices
+        voice_state["syncing"] = True
+        try:
+            voice_dropdown.set_model(Gtk.StringList.new(voice_items_for(voices)))
+            voice_dropdown.set_selected(0)
+        finally:
+            voice_state["syncing"] = False
+
+    provider_dropdown.connect("notify::selected", on_provider_changed)
     voice_dropdown.connect("notify::selected", on_voice_changed)
     top_row.append(voice_dropdown)
 

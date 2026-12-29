@@ -286,6 +286,49 @@ with patch.object(reply, "load_cached_projects", return_value=projects), \
     assert any("Aliases: widget ops" in t for t in vocab_labels)
     win_h.close()
     assert fake_player.stopped >= 1
+
+# Playback tab: Provider dropdown switches Voice dropdown between Gemini and OpenAI pools.
+class FakeSpeech:
+    def __init__(self):
+        self.provider = "gemini"
+        self.voice_choice = None
+    def status(self):
+        return {
+            "text": "", "provider": self.provider, "voice_choice": self.voice_choice,
+            "active_voice": None, "playing": False, "streaming": False,
+            "position": 0.0, "duration": 0.0, "has_audio": False,
+        }
+    def set_provider(self, provider):
+        if provider != self.provider:
+            self.provider = provider
+            self.voice_choice = None
+    def set_voice(self, choice):
+        self.voice_choice = choice
+    def speak(self, _text):
+        pass
+
+fake_speech = FakeSpeech()
+with patch.object(reply, "load_cached_projects", return_value=projects), \
+     patch.object(reply, "fetch_linear_projects", return_value=projects):
+    before_p = set(Gtk.Window.list_toplevels())
+    reply.open_request("playback", None, lambda *a: None, lambda: None, speech=fake_speech)
+    win_p = next(w for w in Gtk.Window.list_toplevels() if w not in before_p)
+    provider_dd = next(w for w in walk(win_p) if w.get_name() == "hex-playback-provider")
+    voice_dd = next(w for w in walk(win_p) if w.get_name() == "hex-playback-voice")
+    assert voice_dd.get_model().get_n_items() == 7  # Random (6) + 6 Gemini voices
+    assert voice_dd.get_model().get_string(0) == "Random (6)"
+    provider_dd.set_selected(1)  # OpenAI
+    assert fake_speech.provider == "openai"
+    assert voice_dd.get_model().get_n_items() == 11  # Random (10) + 10 OpenAI voices
+    assert voice_dd.get_model().get_string(0) == "Random (10)"
+    assert voice_dd.get_model().get_string(1) == "marin"
+    voice_dd.set_selected(2)  # cedar
+    assert fake_speech.voice_choice == "cedar"
+    provider_dd.set_selected(0)  # back to Gemini resets voice to Random
+    assert fake_speech.provider == "gemini"
+    assert fake_speech.voice_choice is None
+    assert voice_dd.get_selected() == 0
+    win_p.close()
 '''
         with TemporaryDirectory() as directory:
             env = {**os.environ, "XDG_RUNTIME_DIR": directory, "XDG_STATE_HOME": directory, "GDK_BACKEND": "broadway",

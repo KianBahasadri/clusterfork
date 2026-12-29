@@ -92,9 +92,14 @@ immediately. **Tap numpad `8`** (`speak-clipboard`, `KP_Up` / `KP_8`,
 working with Num Lock on or off) to stream the current Wayland clipboard text
 aloud via Google AI Studio `gemini-3.8-flash-lite-tts` (`hex/clipboard_speech.py`,
 rotating randomly among the 6 core voices `Puck`, `Charon`, `Kore`, `Fenrir`,
-`Aoede`, `Zephyr` into `pw-cat` at 24 kHz s16le mono); tap numpad `8` again
+`Aoede`, `Zephyr` into `pw-cat` at 24 kHz s16le mono) or OpenAI Realtime
+`gpt-realtime-2.1-mini` (rotating randomly among the 10 Realtime voices
+`marin`, `cedar`, `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`,
+`verse` over a stdlib TLS WebSocket using `OPENAI_API_KEY` from the environment
+or `~/.config/clusterfork/.env`); tap numpad `8` again
 to stop playback immediately. **Double-tap numpad `8`** to open or switch to
-the **Playback** tab in the shared GTK dialog (with voice selection, `-5s` /
+the **Playback** tab in the shared GTK dialog (with provider and voice
+selection, `-5s` /
 Play-Pause / `+5s`, time scrubber, editable text box, and WAV export). The
 dialog also includes a **History** tab (`hex/hex_inspector.py`) with two
 read-only views: **Transcriptions** (newest-first Hex dictation history from
