@@ -497,7 +497,7 @@ slot (`>= 14` days old, idle `>= 14` days with `<= 1` recent hit) is available
 to swap out.
 All 50 vocabulary slots rotate through a unified lifecycle tracked in
 `~/.local/share/hex/vocabulary-lifecycle.json` (mode `0600`, metadata only).
-Every active term (seed, manual, or auto-added) gets a 14-day grace period,
+Every active term (seed, manual, or auto-added) gets a 7-day grace period,
 increments usage stats locally on each dictation (matching its term or
 `sounds_like` aliases with zero LLM calls), and is statistically pruned if idle
 for 30 days or evicted coldest-first when above the 50-term cap. Auto-pruned

@@ -156,7 +156,7 @@ class BackgroundVocabularyTests(unittest.TestCase):
             self.assertEqual(review.review_entry(entries[-1], entries, now_ms=now_ms), 0)
             generate.assert_not_called()
 
-        # Exactly at cap with all terms still inside 14-day grace period -> no Gemini call.
+        # Exactly at cap with all terms still inside 7-day grace period -> no Gemini call.
         full = over[:rewrite.MAX_VOCABULARY_TERMS]
         self.settings.write_text(json.dumps({"vocabulary": full}))
         self.lifecycle.unlink(missing_ok=True)
