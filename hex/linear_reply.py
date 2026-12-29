@@ -18,7 +18,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from clipboard_speech import PROVIDER_VOICES, VOICES, ClipboardSpeech, read_clipboard
+from clipboard_speech import PROVIDER_OPTIONS, PROVIDER_VOICES, VOICES, ClipboardSpeech, read_clipboard
 from hex_inspector import (
     WavPlayer, add_vocabulary_term, filter_dictation_history,
     filter_playback_history, filter_vocabulary_rows, format_bytes,
@@ -1153,9 +1153,9 @@ def playback_options(window, speech, show_error):
     pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=10)
 
     top_row = Gtk.Box(spacing=8)
-    top_row.append(Gtk.Label(label="Provider", valign=Gtk.Align.CENTER))
-    provider_keys = ("gemini", "openai")
-    provider_labels = ["Gemini", "OpenAI"]
+    top_row.append(Gtk.Label(label="Model", valign=Gtk.Align.CENTER))
+    provider_keys = tuple(item[0] for item in PROVIDER_OPTIONS)
+    provider_labels = [item[1] for item in PROVIDER_OPTIONS]
     provider_dropdown = Gtk.DropDown.new_from_strings(provider_labels)
     provider_dropdown.set_name("hex-playback-provider")
     initial_status = speech.status()
@@ -1188,11 +1188,12 @@ def playback_options(window, speech, show_error):
         selected_provider = provider_keys[idx] if 0 <= idx < len(provider_keys) else "gemini"
         speech.set_provider(selected_provider)
         voices = list(PROVIDER_VOICES.get(selected_provider, VOICES))
+        keep_choice = speech.status().get("voice_choice")
         voice_state["voices"] = voices
         voice_state["syncing"] = True
         try:
             voice_dropdown.set_model(Gtk.StringList.new(voice_items_for(voices)))
-            voice_dropdown.set_selected(0)
+            voice_dropdown.set_selected(voices.index(keep_choice) + 1 if keep_choice in voices else 0)
         finally:
             voice_state["syncing"] = False
 

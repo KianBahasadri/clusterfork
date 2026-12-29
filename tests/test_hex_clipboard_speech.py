@@ -265,7 +265,7 @@ class ClipboardSpeechTests(unittest.TestCase):
 
         for prev in speech.OPENAI_VOICES:
             for _ in range(10):
-                picked = speech.choose_voice(prev, provider="openai")
+                picked = speech.choose_voice(prev, provider="openai-mini")
                 self.assertIn(picked, speech.OPENAI_VOICES)
                 self.assertNotEqual(picked, prev)
 
@@ -273,10 +273,14 @@ class ClipboardSpeechTests(unittest.TestCase):
         self.assertEqual(reader.status()["provider"], "gemini")
         reader.set_voice("Kore")
         self.assertEqual(reader.status()["voice_choice"], "Kore")
-        reader.set_provider("openai")
-        self.assertEqual(reader.status()["provider"], "openai")
+        reader.set_provider("openai-mini")
+        self.assertEqual(reader.status()["provider"], "openai-mini")
         self.assertIsNone(reader.status()["voice_choice"])
         reader.set_voice("cedar")
+        self.assertEqual(reader.status()["voice_choice"], "cedar")
+        # Switching between OpenAI Mini and OpenAI Full preserves a valid OpenAI voice.
+        reader.set_provider("openai-full")
+        self.assertEqual(reader.status()["provider"], "openai-full")
         self.assertEqual(reader.status()["voice_choice"], "cedar")
         # Invalid voice for OpenAI resets to None (random)
         reader.set_voice("Kore")
@@ -285,7 +289,7 @@ class ClipboardSpeechTests(unittest.TestCase):
         # Provider and voice choice persist across restarts.
         reader.set_voice("cedar")
         restarted = speech.ClipboardSpeech(notify=lambda _t, _b: None)
-        self.assertEqual(restarted.status()["provider"], "openai")
+        self.assertEqual(restarted.status()["provider"], "openai-full")
         self.assertEqual(restarted.status()["voice_choice"], "cedar")
         restarted.set_provider("gemini")
         restarted_again = speech.ClipboardSpeech(notify=lambda _t, _b: None)
@@ -351,7 +355,7 @@ class ClipboardSpeechTests(unittest.TestCase):
         player = FakePlayer()
         notifications = []
         reader = speech.ClipboardSpeech(notify=lambda t, b: notifications.append((t, b)))
-        reader.set_provider("openai")
+        reader.set_provider("openai-full")
 
         with (
             patch.object(speech, "read_clipboard", return_value="Read this aloud."),
@@ -369,7 +373,7 @@ class ClipboardSpeechTests(unittest.TestCase):
         ws = holder["ws"]
         self.assertTrue(ws.closed)
         self.assertEqual(ws.host, speech.OPENAI_HOST)
-        self.assertEqual(ws.path, speech.OPENAI_REALTIME_PATH)
+        self.assertEqual(ws.path, f"/v1/realtime?model={speech.OPENAI_TTS_FULL_MODEL}")
         self.assertEqual(ws.headers["Authorization"], "Bearer sk-fixture")
         self.assertEqual([m["type"] for m in ws.sent], ["session.update", "conversation.item.create", "response.create"])
         self.assertEqual(ws.sent[0]["session"]["audio"]["output"]["voice"], "marin")

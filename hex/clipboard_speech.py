@@ -23,17 +23,24 @@ TTS_MODEL = "gemini-3.8-flash-lite-tts"
 TTS_STREAM_PATH = f"/v1beta/models/{TTS_MODEL}:streamGenerateContent?alt=sse"
 VOICES = ("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Zephyr")
 OPENAI_HOST = "api.openai.com"
-OPENAI_TTS_MODEL = "gpt-realtime-2.1-mini"
-OPENAI_REALTIME_PATH = f"/v1/realtime?model={OPENAI_TTS_MODEL}"
+OPENAI_TTS_MINI_MODEL = "gpt-realtime-2.1-mini"
+OPENAI_TTS_FULL_MODEL = "gpt-realtime-2.1"
 OPENAI_VOICES = ("marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse")
 OPENAI_TTS_INSTRUCTIONS = (
     "You are a verbatim text-to-speech reader. Read the exact user text aloud word-for-word, "
     "naturally and clearly. Do not add commentary, greetings, or changes, and do not skip or "
     "paraphrase any words."
 )
-PROVIDERS = ("gemini", "openai")
-PROVIDER_VOICES = {"gemini": VOICES, "openai": OPENAI_VOICES}
-PROVIDER_MODELS = {"gemini": TTS_MODEL, "openai": OPENAI_TTS_MODEL}
+PROVIDER_OPTIONS = (
+    ("gemini", "Gemini", "gemini", TTS_MODEL, VOICES),
+    ("openai-mini", "OpenAI Mini", "openai", OPENAI_TTS_MINI_MODEL, OPENAI_VOICES),
+    ("openai-full", "OpenAI Full", "openai", OPENAI_TTS_FULL_MODEL, OPENAI_VOICES),
+)
+PROVIDERS = tuple(item[0] for item in PROVIDER_OPTIONS)
+PROVIDER_LABELS = {item[0]: item[1] for item in PROVIDER_OPTIONS}
+PROVIDER_API = {item[0]: item[2] for item in PROVIDER_OPTIONS}
+PROVIDER_MODELS = {item[0]: item[3] for item in PROVIDER_OPTIONS}
+PROVIDER_VOICES = {item[0]: item[4] for item in PROVIDER_OPTIONS}
 PCM_RATE = 24000
 PCM_CHANNELS = 1
 PCM_SAMPLE_WIDTH = 2
@@ -452,7 +459,8 @@ class ClipboardSpeech:
             if provider == self._provider:
                 return
             self._provider = provider
-            self._voice_choice = None
+            if self._voice_choice not in PROVIDER_VOICES[provider]:
+                self._voice_choice = None
             saved = (self._provider, self._voice_choice)
         _save_playback_state(*saved)
 
@@ -684,6 +692,7 @@ class ClipboardSpeech:
 
     def _stream_worker(self, gen, explicit_text, voice, cancel, provider="gemini"):
         connection = None
+        api_provider = PROVIDER_API.get(provider, "gemini")
         model = PROVIDER_MODELS.get(provider, TTS_MODEL)
         started_at = time.monotonic()
         ttfa_ms = None
@@ -695,7 +704,7 @@ class ClipboardSpeech:
                 return
             if len(text) > MAX_CHARS:
                 text = text[:MAX_CHARS]
-            if provider == "openai":
+            if api_provider == "openai":
                 api_key = openai_api_key()
                 if not api_key:
                     self._notify("Clipboard speech", "OPENAI_API_KEY is missing.")
@@ -731,10 +740,10 @@ class ClipboardSpeech:
                     self.play_from(0.0)
                 return True
 
-            if provider == "openai":
+            if api_provider == "openai":
                 ws = _SimpleWebSocket(
                     OPENAI_HOST,
-                    OPENAI_REALTIME_PATH,
+                    f"/v1/realtime?model={model}",
                     headers={"Authorization": f"Bearer {api_key}"},
                     timeout=STREAM_TIMEOUT_SECONDS,
                 )
@@ -827,7 +836,7 @@ class ClipboardSpeech:
                 _record_metric({
                     "kind": "tts",
                     "ts": datetime.now(timezone.utc).isoformat(),
-                    "provider": provider,
+                    "provider": api_provider,
                     "model": model,
                     "voice": voice,
                     "chars": len(text),
@@ -837,7 +846,7 @@ class ClipboardSpeech:
                     "ok": True,
                 })
                 _save_playback_history(
-                    provider=provider,
+                    provider=api_provider,
                     model=model,
                     voice=voice,
                     text=text,
@@ -855,7 +864,7 @@ class ClipboardSpeech:
                 _record_metric({
                     "kind": "tts",
                     "ts": datetime.now(timezone.utc).isoformat(),
-                    "provider": provider,
+                    "provider": api_provider,
                     "model": model,
                     "voice": voice,
                     "chars": len(text),
@@ -865,13 +874,13 @@ class ClipboardSpeech:
                     "ok": False,
                     "error": "NoAudio",
                 })
-                self._notify("Clipboard speech", f"{provider.title()} TTS returned no audio.")
+                self._notify("Clipboard speech", f"{PROVIDER_LABELS.get(provider, api_provider.title())} TTS returned no audio.")
         except Exception as error:
             if not cancel.is_set():
                 _record_metric({
                     "kind": "tts",
                     "ts": datetime.now(timezone.utc).isoformat(),
-                    "provider": provider,
+                    "provider": api_provider,
                     "model": model,
                     "voice": voice,
                     "chars": len(text) if isinstance(text, str) else 0,
